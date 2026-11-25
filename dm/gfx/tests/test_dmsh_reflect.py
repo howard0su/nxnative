@@ -178,6 +178,21 @@ class PoolTable(unittest.TestCase):
         self.assertEqual([(b['kind'], b['rw']) for b in got], [('gmem_map', True), ('gmem_log', True)])
 
 
+class DirectMetalBindings(unittest.TestCase):
+    def test_typed_bindings_do_not_depend_on_emitted_source(self):
+        res = {
+            'sbufs': [{'binding': 43, 'slot': 0, 'cb_slot': 0, 'cb_offset': 0x510 // 4, 'flags': 1}],
+            'metal': {'arguments': [
+                {'binding': 43, 'arg_id': 0, 'msl_name': 'fp_s3', 'msl_type': 'device uint*', 'atomic': False},
+                {'binding': 44, 'arg_id': 1, 'msl_name': 'fp_i_tcb_48',
+                 'msl_type': 'texture2d<uint, access::read_write>', 'atomic': True},
+            ]},
+        }
+        sb, image = REFLECT('synthetic', 'ps', '', res)
+        self.assertEqual((sb['kind'], sb['reg'], sb['rw']), (dmsh_abi.KIND_SBUF, 0, True))
+        self.assertEqual((image['kind'], image['reg'], image['atomic']), (dmsh_abi.KIND_IMG, 0, True))
+
+
 class DriverTableBindings(unittest.TestCase):
     def reflect(self, members):
         source = 'struct spvDescriptorSetBuffer0\n{\n' + ''.join(f'    {t} {n} [[id({i})]];\n' for t, n, i in members) + '};\n'
