@@ -11,12 +11,14 @@ namespace Ryujinx.Graphics.Shader.Translation
         private readonly List<Function> _functionList;
         private readonly Dictionary<int, int> _functionIds;
         private readonly ShaderStage _stage;
+        private readonly TargetLanguage _language;
 
-        public HelperFunctionManager(List<Function> functionList, ShaderStage stage)
+        public HelperFunctionManager(List<Function> functionList, ShaderStage stage, TargetLanguage language = TargetLanguage.Spirv)
         {
             _functionList = functionList;
             _functionIds = new Dictionary<int, int>();
             _stage = stage;
+            _language = language;
         }
 
         public int AddFunction(Function function)
@@ -283,11 +285,11 @@ namespace Ryujinx.Graphics.Shader.Translation
         // with a simdgroup-scope fence on threadgroup memory (dmsh_rewrite.py tg_fence), which is what a warp's own order needs: the name and the empty parameter list are the contract
         public const string SharedFenceName = "dmsh_tg_fence";
 
-        private static Function GenerateSharedFence()
+        private Function GenerateSharedFence()
         {
             EmitterContext context = new();
 
-            context.GroupMemoryBarrier();
+            context.Add(_language == TargetLanguage.Metal ? Instruction.SubgroupMemoryBarrier : Instruction.GroupMemoryBarrier);
             context.Return();
 
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, SharedFenceName, false, 0, 0);

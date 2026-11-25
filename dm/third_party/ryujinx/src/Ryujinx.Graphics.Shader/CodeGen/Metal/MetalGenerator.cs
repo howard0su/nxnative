@@ -247,6 +247,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.SubgroupBarrier:
                     Line(depth, "simdgroup_barrier(mem_flags::mem_threadgroup);");
                     break;
+                case Instruction.SubgroupMemoryBarrier:
+                    Line(depth, "atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);");
+                    break;
+                case Instruction.GroupMemoryBarrier:
+                case Instruction.MemoryBarrier:
+                    string scope = op.Inst == Instruction.GroupMemoryBarrier ? "threadgroup" : "device";
+                    Line(depth, $"atomic_thread_fence(mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_{scope});");
+                    break;
                 case Instruction.Call:
                     Line(depth, $"{Call(op).Item1};");
                     break;
@@ -367,6 +375,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.BitfieldExtractS32 or Instruction.BitfieldExtractU32 => $"extract_bits({Arg(0)}, {Unsigned(1)}, {Unsigned(2)})",
                 Instruction.BitfieldInsert => $"as_type<int>(insert_bits({Unsigned(0)}, {Unsigned(1)}, {Unsigned(2)}, {Unsigned(3)}))",
                 Instruction.BitfieldReverse => $"as_type<int>(reverse_bits({Unsigned(0)}))",
+                Instruction.Ballot when op.Index == 0 => $"uint((simd_vote::vote_t)simd_ballot({Arg(0)}))",
+                Instruction.Ballot when op.Index is > 0 and < 4 => "0u",
                 Instruction.ShiftLeft => Wrap("<<"),
                 Instruction.ShiftRightS32 or Instruction.ShiftRightU32 => Binary(">>"),
                 Instruction.CompareEqual => Compare("=="),

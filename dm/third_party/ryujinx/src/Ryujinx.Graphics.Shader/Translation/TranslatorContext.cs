@@ -315,7 +315,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 funcs.Add(null);
             }
 
-            HelperFunctionManager hfm = new(funcs, Definitions.Stage);
+            HelperFunctionManager hfm = new(funcs, Definitions.Stage, Options.TargetLanguage);
             // Raw memory helpers share one cache across the shader. If any function writes,
             // the loads must also cache the pool index used to log writes on a cache hit.
             bool hasGlobalWrite = GlobalToStorage.HasGlobalWrites(cfgs);

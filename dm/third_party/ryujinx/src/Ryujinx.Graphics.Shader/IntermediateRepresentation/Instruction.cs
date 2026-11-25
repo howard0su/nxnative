@@ -139,6 +139,7 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         Sam,
         Ram,
 
+        SubgroupMemoryBarrier,
         Count,
 
         FP32 = 1 << 16,

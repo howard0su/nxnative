@@ -77,6 +77,11 @@ static class Program
             Operand packed = main.PackHalf2x16(fp, other);
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(21), packed);
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(22), main.UnpackHalf2x16High(packed));
+            main.Add(Instruction.SubgroupMemoryBarrier);
+            main.GroupMemoryBarrier();
+            main.MemoryBarrier();
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(23), main.Ballot(different, 0));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(24), main.Ballot(different, 1));
         }
         main.Return();
 
