@@ -47,7 +47,7 @@ static int graphics(id<MTLDevice> device, NSString *directory, BOOL zeroDepth) {
     [target getBytes:rgba bytesPerRow:sizeof rgba fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
     printf("direct graphics RGBA: %u %u %u %u\n", rgba[0], rgba[1], rgba[2], rgba[3]);
     if (zeroDepth) return rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0 || rgba[3] != 0;
-    return rgba[0] != 64 || rgba[1] != 0 || rgba[2] != 0 || rgba[3] != 255;
+    return rgba[0] != 64 || rgba[1] != 255 || rgba[2] != 255 || rgba[3] != 255;
 }
 
 int main(int argc, const char **argv) { @autoreleasepool {

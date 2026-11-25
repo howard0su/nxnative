@@ -260,6 +260,10 @@ static class Program
             Operand value = main.Load(StorageKind.Input, IoVariable.UserDefined, null, Const(0), Const(0));
             main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(0),
                 main.FPFusedMultiplyAdd(value, ConstF(0.03125f), ConstF(0f)));
+            Operand unwrittenComponent = main.Load(StorageKind.Input, IoVariable.UserDefined, null, Const(0), Const(3));
+            Operand unwrittenVarying = main.Load(StorageKind.Input, IoVariable.UserDefined, null, Const(7), Const(3));
+            main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(1), unwrittenComponent);
+            main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(2), unwrittenVarying);
             main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(3), ConstF(1f));
         }
         main.Return();
@@ -267,7 +271,8 @@ static class Program
             usage, definitions, resources, TargetLanguage.Metal, false);
         HostCapabilities capabilities = new(false, false, false, false, false, false, false, false, false, false, false);
         CodeGenParameters parameters = new(usage, definitions, resources.Properties, capabilities, accessor, TargetApi.Vulkan);
-        File.WriteAllText(Path.Combine(directory, vertex ? "direct_vs.metal" : "direct_ps.metal"), MetalGenerator.Generate(info, parameters));
+        File.WriteAllText(Path.Combine(directory, vertex ? "direct_vs.metal" : "direct_ps.metal"),
+            MetalGenerator.Generate(info, parameters, requiredVaryings: 1u << 7));
     }
 
     static int Main(string[] args)

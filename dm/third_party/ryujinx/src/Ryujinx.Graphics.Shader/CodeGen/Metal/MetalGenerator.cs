@@ -41,10 +41,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _functions = functions;
         }
 
-        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters) =>
-            Generate(info, parameters, out _);
+        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, uint requiredVaryings = 0) =>
+            Generate(info, parameters, out _, requiredVaryings);
 
-        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, out MetalReflection reflection)
+        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, out MetalReflection reflection, uint requiredVaryings)
         {
             if (parameters.Definitions.Stage is not (ShaderStage.Compute or ShaderStage.Vertex or ShaderStage.Fragment) ||
                 parameters.Definitions.TransformFeedbackEnabled)
@@ -52,7 +52,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 throw Unsupported("shader stage or transform feedback");
             }
 
-            return new MetalGenerator(parameters, info.Functions).Generate(out reflection);
+            return new MetalGenerator(parameters, info.Functions).Generate(out reflection, requiredVaryings);
         }
 
         private string EmitBody(StructuredFunction function)
@@ -71,9 +71,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return _body.ToString();
         }
 
-        private string Generate(out MetalReflection reflection)
+        private string Generate(out MetalReflection reflection, uint requiredVaryings)
         {
             string[] bodies = _functions.Select(EmitBody).ToArray();
+            if (Stage == ShaderStage.Vertex)
+            {
+                for (int location = 0; location < 32; location++)
+                {
+                    if ((requiredVaryings & (1u << location)) != 0)
+                    {
+                        _stageOutputs.TryAdd($"v{location}", (AggregateType.Vector4 | AggregateType.FP32, $"user(locn{location})"));
+                    }
+                }
+            }
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
             foreach (var (name, symbol) in _preciseArithmetic)
             {
@@ -250,6 +260,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 else
                 {
+                    if (Stage == ShaderStage.Vertex)
+                    {
+                        foreach (var field in outputs.Where(f => f.Attribute.StartsWith("user(locn", StringComparison.Ordinal)))
+                        {
+                            output.AppendLine($"    ctx.stageOut.{field.Name}.w = 1.0f;");
+                        }
+                    }
                     output.AppendLine("    dm_stage_body(ctx);");
                     if (remapDepth)
                     {

@@ -436,7 +436,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             if (Options.TargetLanguage == TargetLanguage.Metal)
             {
-                string code = CodeGen.Metal.MetalGenerator.Generate(sInfo, parameters, out var reflection);
+                string code = CodeGen.Metal.MetalGenerator.Generate(sInfo, parameters, out var reflection, GpuAccessor.QueryMetalRequiredVaryings());
                 return new ShaderProgram(info, code, reflection);
             }
 
