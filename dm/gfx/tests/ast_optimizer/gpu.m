@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
-static int graphics(id<MTLDevice> device, NSString *directory) {
+static int graphics(id<MTLDevice> device, NSString *directory, BOOL zeroDepth) {
     NSError *error = nil;
     MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
     for (NSString *stage in @[@"vs", @"ps"]) {
@@ -12,7 +12,8 @@ static int graphics(id<MTLDevice> device, NSString *directory) {
         NSURL *url = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:file]];
         id<MTLLibrary> library = [device newLibraryWithURL:url error:&error];
         if (!library) { fprintf(stderr, "%s\n", error.description.UTF8String); return 2; }
-        id<MTLFunction> function = [library newFunctionWithName:@"main0"];
+        id<MTLFunction> function = [library newFunctionWithName:zeroDepth && [stage isEqualToString:@"vs"] ? @"main0_z" : @"main0"];
+        if (!function) return 2;
         if ([stage isEqualToString:@"vs"]) pipelineDesc.vertexFunction = function;
         else pipelineDesc.fragmentFunction = function;
     }
@@ -31,11 +32,12 @@ static int graphics(id<MTLDevice> device, NSString *directory) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLCommandBuffer> command = [queue commandBuffer];
     id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
-    const float positions[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    const float positions[3][4] = {{-1, -1, -.5f, 1}, {3, -1, -.5f, 1}, {-1, 3, -.5f, 1}};
     [encoder setRenderPipelineState:pipeline];
     [encoder setVertexBytes:positions length:sizeof positions atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:4];
@@ -44,6 +46,7 @@ static int graphics(id<MTLDevice> device, NSString *directory) {
     uint8_t rgba[4];
     [target getBytes:rgba bytesPerRow:sizeof rgba fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
     printf("direct graphics RGBA: %u %u %u %u\n", rgba[0], rgba[1], rgba[2], rgba[3]);
+    if (zeroDepth) return rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0 || rgba[3] != 0;
     return rgba[0] != 64 || rgba[1] != 0 || rgba[2] != 0 || rgba[3] != 255;
 }
 
@@ -51,7 +54,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 2 && !(argc == 3 && strcmp(argv[2], "graphics") == 0)) return 2;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) return 77;
-    if (argc == 3) return graphics(device, @(argv[1]));
+    if (argc == 3) return graphics(device, @(argv[1]), NO) || graphics(device, @(argv[1]), YES);
     id<MTLCommandQueue> queue = [device newCommandQueue];
     enum { GUARD = 16, WORDS = 64 };
     uint32_t initial[WORDS], expected[WORDS];

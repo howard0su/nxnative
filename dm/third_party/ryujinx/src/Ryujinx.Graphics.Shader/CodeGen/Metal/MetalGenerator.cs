@@ -215,28 +215,43 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("inline void dm_stage_body(thread DmContext& ctx)");
                 output.AppendLine("{").Append(bodies[0]).AppendLine("}");
             }
-            if (Stage == ShaderStage.Fragment && def.EarlyZForce)
+            void EmitEntry(string name, bool remapDepth)
             {
-                output.AppendLine("[[early_fragment_tests]]");
+                if (Stage == ShaderStage.Fragment && def.EarlyZForce)
+                {
+                    output.AppendLine("[[early_fragment_tests]]");
+                }
+                output.AppendLine($"{qualifier} {returnType} {name}({string.Join(", ", args)})");
+                output.AppendLine("{");
+                foreach (var (id, memory) in _shared)
+                {
+                    output.AppendLine($"    threadgroup {TypeName(memory.Type & AggregateType.ElementTypeMask)} shared{id}[{memory.ArrayLength}];");
+                }
+                foreach (var (id, memory) in _private)
+                {
+                    string size = (memory.Type & AggregateType.Array) != 0 ? $"[{memory.ArrayLength}]" : "";
+                    string init = memory.ZeroInit ? " = {}" : "";
+                    output.AppendLine($"    {TypeName(memory.Type & ~AggregateType.Array)} local{id}{size}{init};");
+                }
+                output.AppendLine($"    DmContext ctx = {{{string.Join(", ", state)}}};");
+                if (_stageOutputs.Count == 0)
+                {
+                    output.Append(bodies[0]);
+                }
+                else
+                {
+                    output.AppendLine("    dm_stage_body(ctx);");
+                    if (remapDepth)
+                    {
+                        output.AppendLine("    ctx.stageOut.position.z = fma(ctx.stageOut.position.z, 0.5f, ctx.stageOut.position.w * 0.5f);");
+                    }
+                    output.AppendLine("    return ctx.stageOut;");
+                }
+                output.AppendLine("}");
             }
-            output.AppendLine($"{qualifier} {returnType} main0({string.Join(", ", args)})");
-            output.AppendLine("{");
-            foreach (var (id, memory) in _shared)
-            {
-                output.AppendLine($"    threadgroup {TypeName(memory.Type & AggregateType.ElementTypeMask)} shared{id}[{memory.ArrayLength}];");
-            }
-            foreach (var (id, memory) in _private)
-            {
-                string size = (memory.Type & AggregateType.Array) != 0 ? $"[{memory.ArrayLength}]" : "";
-                string init = memory.ZeroInit ? " = {}" : "";
-                output.AppendLine($"    {TypeName(memory.Type & ~AggregateType.Array)} local{id}{size}{init};");
-            }
-            output.AppendLine($"    DmContext ctx = {{{string.Join(", ", state)}}};");
-            if (_stageOutputs.Count != 0)
-            {
-                return output.AppendLine("    dm_stage_body(ctx);").AppendLine("    return ctx.stageOut;").AppendLine("}").ToString();
-            }
-            return output.Append(bodies[0]).AppendLine("}").ToString();
+            EmitEntry("main0", remapDepth: Stage == ShaderStage.Vertex);
+            if (Stage == ShaderStage.Vertex) EmitEntry("main0_z", remapDepth: false);
+            return output.ToString();
         }
 
         private static void EmitInterface(StringBuilder output, string name, SortedDictionary<string, (AggregateType Type, string Attribute)> fields)
