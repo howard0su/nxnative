@@ -276,6 +276,24 @@ static partial class SwshXlate
                     ["geometry_stride"] = geometry ? ctx.GetResourceReservations().OutputSizePerInvocation : 0,
                     ["uses_frag_coord"] = p.Info.UsesFragCoord, ["frag_out_map"] = p.Info.FragmentOutputMap,
                 };
+                if (p.MetalReflection is { } metal)
+                {
+                    static JsonArray Interface(Ryujinx.Graphics.Shader.CodeGen.Metal.MetalInterfaceField[] fields) =>
+                        new(fields.Select(f => (JsonNode)new JsonObject
+                        {
+                            ["name"] = f.Name, ["type"] = f.Type, ["attribute"] = f.Attribute,
+                        }).ToArray());
+                    res["metal"] = new JsonObject
+                    {
+                        ["entry"] = metal.Entry, ["entry_z"] = metal.EntryZeroDepth,
+                        ["arguments"] = new JsonArray(metal.Arguments.Select(a => (JsonNode)new JsonObject
+                        {
+                            ["arg_id"] = a.Id, ["binding"] = a.Binding, ["msl_name"] = a.Name, ["msl_type"] = a.Type,
+                            ["atomic"] = a.Atomic,
+                        }).ToArray()),
+                        ["inputs"] = Interface(metal.Inputs), ["outputs"] = Interface(metal.Outputs),
+                    };
+                }
                 if (rt != null) res["rt"] = new JsonObject
                 {
                     ["version"] = 1, ["scene_binding"] = RayTracingProgram.SceneBinding,

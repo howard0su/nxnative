@@ -38,6 +38,23 @@ class MetalCodeGen(unittest.TestCase):
             self.assertFalse((root / 'metal.spv').exists())
             self.assertFalse((root / 'metal.metal').exists())
 
+    def test_direct_metadata_names_the_emitted_bindings(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate(root, 'metal')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            res = json.loads((root / 'metal.res.json').read_text())
+            metal = res['metal']
+            source = (root / 'metal.metal').read_text()
+            self.assertIn(f"kernel void {metal['entry']}(", source)
+            self.assertIsNone(metal['entry_z'])
+            self.assertEqual(metal['inputs'], [])
+            self.assertEqual(metal['outputs'], [])
+            storage = next(a for a in metal['arguments'] if a['msl_type'] == 'device uint*')
+            self.assertEqual(storage['binding'], res['sbufs'][0]['binding'])
+            for arg in metal['arguments']:
+                self.assertIn(f"{arg['msl_type']} {arg['msl_name']} [[id({arg['arg_id']})]];", source)
+
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_bounded_copy_matches_legacy_gpu_result(self):
         import dmsh_chain

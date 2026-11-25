@@ -30,6 +30,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _boundedRead;
         private readonly SortedSet<string> _boundedAtomics = new();
         private readonly SortedSet<string> _imageAdds = new();
+        private readonly HashSet<int> _atomicImages = new();
         private readonly SortedDictionary<string, string> _preciseArithmetic = new(StringComparer.Ordinal);
         private bool _boundedUniform;
         private ShaderStage Stage => _parameters.Definitions.Stage;
@@ -40,7 +41,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _functions = functions;
         }
 
-        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters)
+        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters) =>
+            Generate(info, parameters, out _);
+
+        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, out MetalReflection reflection)
         {
             if (parameters.Definitions.Stage is not (ShaderStage.Compute or ShaderStage.Vertex or ShaderStage.Fragment) ||
                 parameters.Definitions.TransformFeedbackEnabled)
@@ -48,7 +52,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 throw Unsupported("shader stage or transform feedback");
             }
 
-            return new MetalGenerator(parameters, info.Functions).Generate();
+            return new MetalGenerator(parameters, info.Functions).Generate(out reflection);
         }
 
         private string EmitBody(StructuredFunction function)
@@ -67,7 +71,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return _body.ToString();
         }
 
-        private string Generate()
+        private string Generate(out MetalReflection reflection)
         {
             string[] bodies = _functions.Select(EmitBody).ToArray();
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
@@ -116,19 +120,23 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             List<string> args = new();
+            List<MetalArgument> resources = new();
             bool hasResources = _buffers.Count != 0 || _images.Count != 0;
             if (hasResources)
             {
                 output.AppendLine("struct spvDescriptorSetBuffer0\n{");
-                int id = 0;
                 foreach (BufferDefinition buffer in _buffers.Values.OrderBy(b => !_parameters.Properties.ConstantBuffers.ContainsKey(b.Binding)).ThenBy(b => b.Binding))
                 {
                     string pointer = _parameters.Properties.ConstantBuffers.ContainsKey(buffer.Binding) ? "constant uint4*" : "device uint*";
-                    output.AppendLine($"    {pointer} {buffer.Name} [[id({id++})]];");
+                    resources.Add(new(resources.Count, buffer.Binding, buffer.Name, pointer, false));
                 }
-                foreach (var (type, name) in _images.Values)
+                foreach (var ((binding, part), (type, name)) in _images)
                 {
-                    output.AppendLine($"    {type} {name} [[id({id++})]];");
+                    resources.Add(new(resources.Count, binding, name, type, part == 0 && _atomicImages.Contains(binding)));
+                }
+                foreach (MetalArgument resource in resources)
+                {
+                    output.AppendLine($"    {resource.Type} {resource.Name} [[id({resource.Id})]];");
                 }
                 output.AppendLine("};");
                 args.Add("constant spvDescriptorSetBuffer0& resources [[buffer(0)]]");
@@ -137,12 +145,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (_groupId) args.Add("uint3 gid [[threadgroup_position_in_grid]]");
             if (_laneId) args.Add("uint lane [[thread_index_in_simdgroup]]");
             foreach (string name in _vertexBuiltins) args.Add($"uint {name} [[{name}]]");
-            if (_stageInputs.Count != 0)
+            MetalInterfaceField[] inputs = InterfaceFields(_stageInputs);
+            MetalInterfaceField[] outputs = InterfaceFields(_stageOutputs);
+            if (inputs.Length != 0)
             {
-                EmitInterface(output, "DmStageIn", _stageInputs);
+                EmitInterface(output, "DmStageIn", inputs);
                 args.Add("DmStageIn stageIn [[stage_in]]");
             }
-            if (_stageOutputs.Count != 0) EmitInterface(output, "DmStageOut", _stageOutputs);
+            if (outputs.Length != 0) EmitInterface(output, "DmStageOut", outputs);
 
             output.AppendLine("struct DmContext\n{");
             List<string> state = new();
@@ -249,17 +259,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 output.AppendLine("}");
             }
-            EmitEntry("main0", remapDepth: Stage == ShaderStage.Vertex);
-            if (Stage == ShaderStage.Vertex) EmitEntry("main0_z", remapDepth: false);
+            reflection = new("main0", Stage == ShaderStage.Vertex ? "main0_z" : null, resources.ToArray(), inputs, outputs);
+            EmitEntry(reflection.Entry, remapDepth: reflection.EntryZeroDepth != null);
+            if (reflection.EntryZeroDepth != null) EmitEntry(reflection.EntryZeroDepth, remapDepth: false);
             return output.ToString();
         }
 
-        private static void EmitInterface(StringBuilder output, string name, SortedDictionary<string, (AggregateType Type, string Attribute)> fields)
+        private static MetalInterfaceField[] InterfaceFields(SortedDictionary<string, (AggregateType Type, string Attribute)> fields) =>
+            fields.Select(f => new MetalInterfaceField(f.Key, TypeName(f.Value.Type), f.Value.Attribute)).ToArray();
+
+        private static void EmitInterface(StringBuilder output, string name, MetalInterfaceField[] fields)
         {
             output.AppendLine($"struct {name}\n{{");
-            foreach (var (field, (type, attribute)) in fields)
+            foreach (var (field, type, attribute) in fields)
             {
-                output.AppendLine($"    {TypeName(type)} {field} [[{attribute}]];");
+                output.AppendLine($"    {type} {field} [[{attribute}]];");
             }
             output.AppendLine("};");
         }
@@ -972,6 +986,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             AggregateType type = op.Format.GetComponentType();
             string element = TypeName(type);
             _imageAdds.Add(element);
+            _atomicImages.Add(def.Binding);
             _imageAccess[def.Binding] = (true, true);
             _images[(def.Binding, 0)] = ($"texture2d<{element}, access::read_write>", def.Name);
             string coord = $"uint2({As(op.GetSource(0), AggregateType.U32)}, {As(op.GetSource(1), AggregateType.U32)})";

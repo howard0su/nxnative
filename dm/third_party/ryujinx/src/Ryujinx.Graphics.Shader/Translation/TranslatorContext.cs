@@ -434,11 +434,16 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             CodeGenParameters parameters = new CodeGenParameters(attributeUsage, definitions, resourceManager.Properties, hostCapabilities, GpuAccessor, Options.TargetApi);
 
+            if (Options.TargetLanguage == TargetLanguage.Metal)
+            {
+                string code = CodeGen.Metal.MetalGenerator.Generate(sInfo, parameters, out var reflection);
+                return new ShaderProgram(info, code, reflection);
+            }
+
             return Options.TargetLanguage switch
             {
                 TargetLanguage.Glsl => new ShaderProgram(info, TargetLanguage.Glsl, GlslGenerator.Generate(sInfo, parameters)),
                 TargetLanguage.Spirv => new ShaderProgram(info, TargetLanguage.Spirv, SpirvGenerator.Generate(sInfo, parameters)),
-                TargetLanguage.Metal => new ShaderProgram(info, TargetLanguage.Metal, CodeGen.Metal.MetalGenerator.Generate(sInfo, parameters)),
                 _ => throw new NotImplementedException(Options.TargetLanguage.ToString()),
             };
         }
