@@ -24,6 +24,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _groupId;
         private bool _boundedRead;
         private bool _boundedAtomic;
+        private bool _boundedUniform;
 
         private MetalGenerator(CodeGenParameters parameters, IReadOnlyList<StructuredFunction> functions)
         {
@@ -61,6 +62,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         {
             string[] bodies = _functions.Select(EmitBody).ToArray();
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
+            if (_boundedUniform)
+            {
+                output.AppendLine("inline uint dm_uniform_read(constant uint4* words, uint row, uint lane, uint bytes, uint rows)");
+                output.AppendLine("{");
+                output.AppendLine("    bool valid = row < min(bytes >> 4, rows) && lane < 4u;");
+                output.AppendLine("    uint word = words[select(0u, row, valid)][lane & 3u];");
+                output.AppendLine("    return select(0u, word, valid);");
+                output.AppendLine("}");
+            }
             if (_boundedRead)
             {
                 output.AppendLine("inline uint dm_storage_read(device const uint* words, int index, uint before, uint total)");
@@ -297,7 +307,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 throw Unsupported($"precision of {op.Inst}");
             }
             if (inst == Instruction.Copy) return Expression(op.GetSource(0));
-            if (inst is Instruction.ImageLoad or Instruction.TextureSample) return Image((AstTextureOperation)op);
+            if (inst is Instruction.ImageLoad or Instruction.TextureSample or Instruction.TextureQuerySize) return Image((AstTextureOperation)op);
             if (inst == Instruction.Load) return Load(op);
             if (inst == Instruction.Call) return Call(op);
             if (inst == Instruction.AtomicAdd && op.StorageKind == StorageKind.StorageBuffer)
@@ -346,6 +356,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.PackHalf2x16 => $"as_type<uint>(half2({Arg(0)}, {Arg(1)}))",
                 Instruction.UnpackHalf2x16 when op.Index is 0 or 1 => $"float(as_type<half2>({Arg(0)})[{op.Index}])",
                 Instruction.Absolute when fp32 => $"fabs({Arg(0)})",
+                Instruction.Absolute => $"as_type<int>(abs({Arg(0)}))",
                 Instruction.Minimum or Instruction.MinimumU32 => $"{(fp32 ? "precise::min" : "min")}({Arg(0)}, {Arg(1)})",
                 Instruction.Maximum or Instruction.MaximumU32 => $"{(fp32 ? "precise::max" : "max")}({Arg(0)}, {Arg(1)})",
                 Instruction.Clamp or Instruction.ClampU32 => $"{(fp32 ? "precise::clamp" : "clamp")}({Arg(0)}, {Arg(1)}, {Arg(2)})",
@@ -406,9 +417,30 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (op.StorageKind == StorageKind.ConstantBuffer && op.SourcesCount == 4 && Constant(op.GetSource(1)) == 0)
             {
                 int binding = Constant(op.GetSource(0));
-                int row = Constant(op.GetSource(2));
-                int component = Constant(op.GetSource(3));
-                return (UniformWord(binding, row, component), AggregateType.U32);
+                var props = _parameters.Properties;
+                bool bounded = props.BoundedConstantBuffers.TryGetValue(binding, out int slot);
+                if (op.GetSource(2) is AstOperand { Type: OperandType.Constant } row &&
+                    op.GetSource(3) is AstOperand { Type: OperandType.Constant } lane)
+                {
+                    if (bounded && (long)row.Value * 4 + lane.Value >= props.FixedUniformWords[slot])
+                    {
+                        throw Unsupported("uniform offset past fixed binding extent");
+                    }
+                    return (UniformWord(binding, row.Value, lane.Value), AggregateType.U32);
+                }
+
+                BufferDefinition buffer = GetUniform(binding);
+                string vec = As(op.GetSource(2), AggregateType.U32);
+                string elem = As(op.GetSource(3), AggregateType.U32);
+                string words = UseBuffer(buffer);
+                if (!bounded)
+                {
+                    return ($"{words}[{vec}][{elem}]", AggregateType.U32);
+                }
+                if (props.UniformSizesBinding < 0) throw Unsupported("bounded uniform without size table");
+                string bytes = UniformWord(props.UniformSizesBinding, slot / 4, slot % 4);
+                _boundedUniform = true;
+                return ($"dm_uniform_read({words}, {vec}, {elem}, {bytes}, {buffer.Type.Fields[0].ArrayLength}u)", AggregateType.U32);
             }
             throw Unsupported($"{op.Inst} ({op.StorageKind})");
         }
@@ -433,7 +465,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private (string, AggregateType) Image(AstTextureOperation op)
         {
-            bool sampled = op.Inst == Instruction.TextureSample;
+            bool query = op.Inst == Instruction.TextureQuerySize;
+            bool sampled = query || op.Inst == Instruction.TextureSample;
             bool write = op.Inst == Instruction.ImageStore;
             bool fetch = sampled && op.Flags.HasFlag(TextureFlags.IntCoords);
             bool explicitLod = sampled && op.Flags.HasFlag(TextureFlags.LodLevel);
@@ -460,6 +493,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             int dims = op.Type.Dimensions;
+            if (query)
+            {
+                _images[(def.Binding, 0)] = ($"texture{dims}d<float, access::sample>", def.Name);
+                string texture = $"ctx.resources->{def.Name}";
+                if (op.Index == 3) return ($"as_type<int>({texture}.get_num_mip_levels())", AggregateType.S32);
+                if ((uint)op.Index >= dims || op.SourcesCount != 1) throw Unsupported("texture size query operands");
+                string lod = As(op.GetSource(0), AggregateType.U32);
+                string dimension = op.Index switch { 0 => "width", 1 => "height", _ => "depth" };
+                return ($"as_type<int>({texture}.get_{dimension}({lod}))", AggregateType.S32);
+            }
             int offsetIndex = dims + (explicitLod ? 1 : 0);
             int componentIndex = offsetIndex + (offset ? dims : 0);
             int expected = componentIndex + (gather ? 1 : 0);
@@ -583,15 +626,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private string UniformWord(int binding, int row, int component)
         {
+            BufferDefinition buffer = GetUniform(binding);
+            if (row < 0 || row >= buffer.Type.Fields[0].ArrayLength || (uint)component >= 4)
+            {
+                throw Unsupported("uniform buffer offset");
+            }
+            return $"{UseBuffer(buffer)}[{row}].{"xyzw"[component]}";
+        }
+
+        private BufferDefinition GetUniform(int binding)
+        {
             BufferDefinition buffer = _parameters.Properties.ConstantBuffers[binding];
             if (buffer.Type.Fields.Length != 1 ||
                 (buffer.Type.Fields[0].Type & ~AggregateType.ElementTypeMask) != (AggregateType.Array | AggregateType.Vector4) ||
-                (buffer.Type.Fields[0].Type & AggregateType.ElementTypeMask) is not (AggregateType.FP32 or AggregateType.U32) ||
-                row < 0 || row >= buffer.Type.Fields[0].ArrayLength || (uint)component >= 4)
+                (buffer.Type.Fields[0].Type & AggregateType.ElementTypeMask) is not (AggregateType.FP32 or AggregateType.U32))
             {
-                throw Unsupported("uniform buffer layout or offset");
+                throw Unsupported("uniform buffer layout");
             }
-            return $"{UseBuffer(buffer)}[{row}].{"xyzw"[component]}";
+            return buffer;
         }
 
         private string UseBuffer(BufferDefinition buffer)

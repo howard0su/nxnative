@@ -30,8 +30,19 @@ int main(int ac, char **av) { @autoreleasepool {
             ((unsigned *)sb.contents)[1] = (unsigned)(n > 4 ? n : 4);
             [ae setBuffer:sb offset:0 atIndex:0]; [ae setBuffer:b offset:0 atIndex:1];
             [ce useResource:sb usage:MTLResourceUsageRead];
-        } else [ae setBuffer:b offset:0 atIndex:0];
+        } else if (mode != 3) [ae setBuffer:b offset:0 atIndex:0];
         if (mode == 3) {
+            uint32_t words[64] = {0};
+            words[5] = 1234;
+            words[9] = 5678;
+            const uint32_t size[4] = {32};
+            id<MTLBuffer> uniform = [d newBufferWithBytes:words length:sizeof words options:MTLResourceStorageModeShared];
+            id<MTLBuffer> sizes = [d newBufferWithBytes:size length:sizeof size options:MTLResourceStorageModeShared];
+            [ae setBuffer:uniform offset:0 atIndex:0];
+            [ae setBuffer:sizes offset:0 atIndex:1];
+            [ae setBuffer:b offset:0 atIndex:2];
+            [ce useResource:uniform usage:MTLResourceUsageRead];
+            [ce useResource:sizes usage:MTLResourceUsageRead];
             MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:2 height:1 mipmapped:NO];
             desc.storageMode = MTLStorageModeShared;
             desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -46,9 +57,9 @@ int main(int ac, char **av) { @autoreleasepool {
             [texture replaceRegion:region mipmapLevel:0 withBytes:texels bytesPerRow:sizeof texels];
             MTLSamplerDescriptor *sampler = [MTLSamplerDescriptor new];
             sampler.supportArgumentBuffers = YES;
-            [ae setTexture:image atIndex:1];
-            [ae setTexture:texture atIndex:2];
-            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:3];
+            [ae setTexture:image atIndex:3];
+            [ae setTexture:texture atIndex:4];
+            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:5];
             [ce useResource:image usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             [ce useResource:texture usage:MTLResourceUsageRead];
         }
