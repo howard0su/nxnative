@@ -249,7 +249,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
             AstOperation op = (AstOperation)node;
             Instruction inst = op.Inst & Instruction.Mask;
-            if (op.ForcePrecise || (op.Inst & (Instruction.FP32 | Instruction.FP64)) != 0)
+            bool fp32 = (op.Inst & Instruction.FP32) != 0;
+            if ((op.Inst & Instruction.FP64) != 0)
             {
                 throw Unsupported($"precision of {op.Inst}");
             }
@@ -269,12 +270,29 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             string Arg(int i) => As(op.GetSource(i), InstructionInfo.GetSrcVarType(op.Inst, i));
             string Binary(string symbol) => $"({Arg(0)} {symbol} {Arg(1)})";
             string Wrap(string symbol) => $"as_type<int>({As(op.GetSource(0), AggregateType.U32)} {symbol} {As(op.GetSource(1), AggregateType.U32)})";
+            bool contract = _parameters.HostCapabilities.ReducedPrecision && !op.ForcePrecise;
             string expr = inst switch
             {
-                Instruction.Add => Wrap("+"),
-                Instruction.Subtract => Wrap("-"),
-                Instruction.Multiply => Wrap("*"),
-                Instruction.Negate => $"as_type<int>(0u - {As(op.GetSource(0), AggregateType.U32)})",
+                Instruction.Add when !fp32 => Wrap("+"),
+                Instruction.Subtract when !fp32 => Wrap("-"),
+                Instruction.Multiply when !fp32 => Wrap("*"),
+                Instruction.Add when contract => Binary("+"),
+                Instruction.Subtract when contract => Binary("-"),
+                Instruction.Multiply when contract => Binary("*"),
+                Instruction.Divide when fp32 && contract => Binary("/"),
+                Instruction.Negate => fp32 ? $"(-{Arg(0)})" : $"as_type<int>(0u - {As(op.GetSource(0), AggregateType.U32)})",
+                Instruction.FusedMultiplyAdd when fp32 => $"fma({Arg(0)}, {Arg(1)}, {Arg(2)})",
+                Instruction.ConvertS32ToFP32 or Instruction.ConvertU32ToFP32 => $"float({Arg(0)})",
+                Instruction.ConvertFP32ToS32 => $"int({Arg(0)})",
+                Instruction.ConvertFP32ToU32 => $"uint({Arg(0)})",
+                Instruction.Truncate when fp32 => $"trunc({Arg(0)})",
+                Instruction.Floor when fp32 => $"floor({Arg(0)})",
+                Instruction.Ceiling when fp32 => $"ceil({Arg(0)})",
+                Instruction.Round when fp32 => $"rint({Arg(0)})",
+                Instruction.Absolute when fp32 => $"fabs({Arg(0)})",
+                Instruction.Minimum or Instruction.MinimumU32 => $"{(fp32 ? "precise::min" : "min")}({Arg(0)}, {Arg(1)})",
+                Instruction.Maximum or Instruction.MaximumU32 => $"{(fp32 ? "precise::max" : "max")}({Arg(0)}, {Arg(1)})",
+                Instruction.Clamp or Instruction.ClampU32 => $"{(fp32 ? "precise::clamp" : "clamp")}({Arg(0)}, {Arg(1)}, {Arg(2)})",
                 Instruction.BitwiseAnd => Binary("&"),
                 Instruction.BitwiseOr => Binary("|"),
                 Instruction.BitwiseExclusiveOr => Binary("^"),
@@ -282,7 +300,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.ShiftLeft => Wrap("<<"),
                 Instruction.ShiftRightS32 or Instruction.ShiftRightU32 => Binary(">>"),
                 Instruction.CompareEqual => Binary("=="),
-                Instruction.CompareNotEqual => Binary("!="),
+                Instruction.CompareNotEqual when !fp32 => Binary("!="),
                 Instruction.CompareLess or Instruction.CompareLessU32 => Binary("<"),
                 Instruction.CompareLessOrEqual or Instruction.CompareLessOrEqualU32 => Binary("<="),
                 Instruction.CompareGreater or Instruction.CompareGreaterU32 => Binary(">"),

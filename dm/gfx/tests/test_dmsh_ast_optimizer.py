@@ -85,7 +85,8 @@ class AstOptimizer(unittest.TestCase):
         for mode in ('direct_optimized', 'direct_debug'):
             with self.subTest(mode=mode):
                 initial = list(range(64))
-                expected = [42, 13, 77, 99, 10, 13, 21, 12] + initial[8:]
+                initial[10:13] = [0x40700000, 0xc0000000, 0x80000000]
+                expected = [42, 13, 77, 99, 10, 13, 21, 12, 0x40400000, 0x4f000000] + initial[10:]
                 source = (self.work / f'{mode}.metal').read_text()
                 self.assertEqual(metal_kernel.run(source, 'main0', initial, 1, per_group=1, argument_buffer=True), expected)
 

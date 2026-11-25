@@ -54,6 +54,11 @@ static class Program
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(5), outputSnapshot);
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(6), output);
         main.AtomicAdd(StorageKind.StorageBuffer, 1, Const(0), Const(7), Const(5)); // Unused atomic result.
+        Operand fp = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(10));
+        Operand other = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(11));
+        Operand unsigned = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(12));
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(8), main.FPMaximum(other, main.FPTruncate(fp)));
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(9), main.IConvertU32ToFP32(unsigned));
         main.Return();
 
         // Forward formal input values through another by-reference call. Its
