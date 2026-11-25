@@ -82,6 +82,15 @@ static class Program
             main.MemoryBarrier();
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(23), main.Ballot(different, 0));
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(24), main.Ballot(different, 1));
+            Operand lane = main.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
+            Operand mask = main.Load(StorageKind.Input, IoVariable.SubgroupLtMask, null, Const(0));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(25), main.FindMSBU32(bits));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(26), main.FindMSBU32(lane));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(27), main.BitCount(mask));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(28), main.Shuffle(fp, lane));
+            Operand old = main.AtomicMinU32(StorageKind.StorageBuffer, 1, Const(0), Const(30), Const(7));
+            main.AtomicMaxU32(StorageKind.StorageBuffer, 1, Const(0), Const(30), Const(8));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(29), old);
         }
         main.Return();
 
@@ -126,6 +135,8 @@ static class Program
             new StructureType([new(AggregateType.Array | AggregateType.U32, "words", 0)])));
         resources.Properties.AddOrUpdateImage(new TextureDefinition(0, 10, 1, false, "test_image",
             SamplerType.Texture2D, TextureFormat.R32Uint, TextureUsageFlags.ImageStore));
+        resources.Properties.AddOrUpdateImage(new TextureDefinition(0, 11, 1, false, "test_atomic_image",
+            SamplerType.Texture2D, TextureFormat.R32Sint, TextureUsageFlags.ImageStore));
         resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 20, "test_texture", SamplerType.Texture2D));
         const SamplerType depthArray = SamplerType.Texture2D | SamplerType.Array | SamplerType.Shadow;
         resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 21, "test_depth", depthArray));
@@ -173,6 +184,13 @@ static class Program
         }
         Operand scale = main.Load(StorageKind.ConstantBuffer, SupportBuffer.Binding, Const((int)SupportBufferField.RenderScale), row);
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(10), scale);
+        for (int i = 0; i < 2; i++)
+        {
+            Operand old = Local();
+            main.Add(new TextureOperation(Instruction.ImageAtomic, SamplerType.Texture2D, TextureFormat.R32Sint,
+                TextureFlags.AtomicMetal, 0, 11, 0, [old], [Const(-i), Const(0), Const(-3)]));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(11 + i), old);
+        }
         main.Return();
 
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],

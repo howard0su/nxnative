@@ -22,8 +22,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _mayHaveReturned;
         private bool _threadId;
         private bool _groupId;
+        private bool _laneId;
         private bool _boundedRead;
-        private bool _boundedAtomic;
+        private readonly SortedSet<string> _boundedAtomics = new();
+        private readonly SortedSet<string> _imageAdds = new();
         private bool _boundedUniform;
 
         private MetalGenerator(CodeGenParameters parameters, IReadOnlyList<StructuredFunction> functions)
@@ -80,12 +82,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("    return select(0u, word, valid);");
                 output.AppendLine("}");
             }
-            if (_boundedAtomic)
+            foreach (string atomic in _boundedAtomics)
             {
-                output.AppendLine("inline uint dm_storage_add(device uint* words, int index, uint before, uint total, uint value)");
+                output.AppendLine($"inline uint dm_storage_{atomic}(device uint* words, int index, uint before, uint total, uint value)");
                 output.AppendLine("{");
                 output.AppendLine("    if (as_type<uint>(index) + before >= total) return 0u;");
-                output.AppendLine("    return atomic_fetch_add_explicit((device atomic_uint*)&words[index], value, memory_order_relaxed);");
+                output.AppendLine($"    return atomic_fetch_{atomic}_explicit((device atomic_uint*)&words[index], value, memory_order_relaxed);");
+                output.AppendLine("}");
+            }
+
+            foreach (string element in _imageAdds)
+            {
+                output.AppendLine($"inline {element} dm_image_add(texture2d<{element}, access::read_write> image, uint2 coord, {element} value)");
+                output.AppendLine("{");
+                output.AppendLine("    if (!all(coord < uint2(image.get_width(), image.get_height()))) return 0;");
+                output.AppendLine("    return image.atomic_fetch_add(coord, value).x;");
                 output.AppendLine("}");
             }
 
@@ -109,6 +120,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             if (_threadId) args.Add("uint3 tid [[thread_position_in_threadgroup]]");
             if (_groupId) args.Add("uint3 gid [[threadgroup_position_in_grid]]");
+            if (_laneId) args.Add("uint lane [[thread_index_in_simdgroup]]");
 
             output.AppendLine("struct DmContext\n{");
             List<string> state = new();
@@ -126,6 +138,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 output.AppendLine("    uint3 gid;");
                 state.Add("gid");
+            }
+            if (_laneId)
+            {
+                output.AppendLine("    uint lane;");
+                state.Add("lane");
             }
             long sharedBytes = 0;
             foreach (var (id, memory) in _shared)
@@ -258,11 +275,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.Call:
                     Line(depth, $"{Call(op).Item1};");
                     break;
-                case Instruction.AtomicAdd when op.StorageKind == StorageKind.StorageBuffer:
-                    Line(depth, $"{AtomicAdd(op)};");
+                case Instruction.AtomicAdd or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32 when op.StorageKind == StorageKind.StorageBuffer:
+                    Line(depth, $"{StorageAtomic(op)};");
                     break;
                 case Instruction.ImageStore:
                     Line(depth, $"{Image((AstTextureOperation)op).Item1};");
+                    break;
+                case Instruction.ImageAtomic:
+                    Line(depth, $"{ImageAtomic((AstTextureOperation)op).Item1};");
                     break;
                 case Instruction.LoopBreak:
                     Line(depth, "break;");
@@ -316,11 +336,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             if (inst == Instruction.Copy) return Expression(op.GetSource(0));
             if (inst is Instruction.ImageLoad or Instruction.TextureSample or Instruction.TextureQuerySize) return Image((AstTextureOperation)op);
+            if (inst == Instruction.ImageAtomic) return ImageAtomic((AstTextureOperation)op);
             if (inst == Instruction.Load) return Load(op);
             if (inst == Instruction.Call) return Call(op);
-            if (inst == Instruction.AtomicAdd && op.StorageKind == StorageKind.StorageBuffer)
+            if ((inst is Instruction.AtomicAdd or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32) && op.StorageKind == StorageKind.StorageBuffer)
             {
-                return (AtomicAdd(op), AggregateType.U32);
+                return (StorageAtomic(op), AggregateType.U32);
             }
             if (inst == Instruction.VectorExtract)
             {
@@ -375,6 +396,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.BitfieldExtractS32 or Instruction.BitfieldExtractU32 => $"extract_bits({Arg(0)}, {Unsigned(1)}, {Unsigned(2)})",
                 Instruction.BitfieldInsert => $"as_type<int>(insert_bits({Unsigned(0)}, {Unsigned(1)}, {Unsigned(2)}, {Unsigned(3)}))",
                 Instruction.BitfieldReverse => $"as_type<int>(reverse_bits({Unsigned(0)}))",
+                Instruction.FindMSBU32 => $"(31 - int(clz({Arg(0)})))",
+                Instruction.BitCount => $"int(popcount({Unsigned(0)}))",
+                Instruction.Shuffle => $"simd_shuffle({Arg(0)}, ushort({Arg(1)}))",
+                Instruction.ShuffleDown => $"simd_shuffle_down({Arg(0)}, ushort({Arg(1)}))",
+                Instruction.ShuffleUp => $"simd_shuffle_up({Arg(0)}, ushort({Arg(1)}))",
+                Instruction.ShuffleXor => $"simd_shuffle_xor({Arg(0)}, ushort({Arg(1)}))",
                 Instruction.Ballot when op.Index == 0 => $"uint((simd_vote::vote_t)simd_ballot({Arg(0)}))",
                 Instruction.Ballot when op.Index is > 0 and < 4 => "0u",
                 Instruction.ShiftLeft => Wrap("<<"),
@@ -397,18 +424,32 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private (string, AggregateType) Load(AstOperation op)
         {
-            if (op.StorageKind == StorageKind.Input && op.SourcesCount == 2)
+            if (op.StorageKind == StorageKind.Input && op.SourcesCount == 1 &&
+                (IoVariable)Constant(op.GetSource(0)) == IoVariable.SubgroupLaneId)
             {
-                string index = As(op.GetSource(1), AggregateType.S32);
-                switch ((IoVariable)Constant(op.GetSource(0)))
+                _laneId = true;
+                return ("ctx.lane", AggregateType.U32);
+            }
+            if (op.StorageKind == StorageKind.Input)
+            {
+                IoVariable input = (IoVariable)Constant(op.GetSource(0));
+                if (op.SourcesCount == 2)
                 {
-                    case IoVariable.ThreadId:
-                        _threadId = true;
-                        return ($"ctx.tid[{index}]", AggregateType.U32);
-                    case IoVariable.CtaId:
-                        _groupId = true;
-                        return ($"ctx.gid[{index}]", AggregateType.U32);
+                    switch (input)
+                    {
+                        case IoVariable.ThreadId:
+                            _threadId = true;
+                            return ($"ctx.tid[{As(op.GetSource(1), AggregateType.S32)}]", AggregateType.U32);
+                        case IoVariable.CtaId:
+                            _groupId = true;
+                            return ($"ctx.gid[{As(op.GetSource(1), AggregateType.S32)}]", AggregateType.U32);
+                        case IoVariable.SubgroupLtMask:
+                            if (Constant(op.GetSource(1)) != 0) throw Unsupported("subgroup mask above lane 31");
+                            _laneId = true;
+                            return ("((1u << ctx.lane) - 1u)", AggregateType.U32);
+                    }
                 }
+                throw Unsupported($"compute input {input}");
             }
             if (op.StorageKind == StorageKind.StorageBuffer)
             {
@@ -656,16 +697,47 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return ($"{expr}.{swizzle}", op.GetVectorType(element));
         }
 
-        private string AtomicAdd(AstOperation op)
+        private (string, AggregateType) ImageAtomic(AstTextureOperation op)
         {
+            const TextureFlags supported = TextureFlags.AtomicMetal | TextureFlags.AtomicDiscardResult;
+            if (op.Type != SamplerType.Texture2D || op.Set != 0 ||
+                op.Format is not (TextureFormat.R32Sint or TextureFormat.R32Uint) ||
+                (op.Flags & ~supported) != 0 || op.SourcesCount != 3)
+            {
+                throw Unsupported($"image atomic {op.Type}, {op.Format}, {op.Flags}, {op.SourcesCount} operands");
+            }
+            TextureDefinition def = _parameters.Properties.Images[op.GetTextureSetAndBinding()];
+            if (def.ArrayLength != 1 || def.Flags.HasFlag(TextureUsageFlags.ImageCoherent))
+            {
+                throw Unsupported("indexed or coherent image atomic");
+            }
+
+            AggregateType type = op.Format.GetComponentType();
+            string element = TypeName(type);
+            _imageAdds.Add(element);
+            _imageAccess[def.Binding] = (true, true);
+            _images[(def.Binding, 0)] = ($"texture2d<{element}, access::read_write>", def.Name);
+            string coord = $"uint2({As(op.GetSource(0), AggregateType.U32)}, {As(op.GetSource(1), AggregateType.U32)})";
+            return ($"dm_image_add(ctx.resources->{def.Name}, {coord}, {As(op.GetSource(2), type)})", type);
+        }
+
+        private string StorageAtomic(AstOperation op)
+        {
+            string atomic = op.Inst switch
+            {
+                Instruction.AtomicAdd => "add",
+                Instruction.AtomicMinU32 => "min",
+                Instruction.AtomicMaxU32 => "max",
+                _ => throw Unsupported(op.Inst),
+            };
             (string buffer, string index, int binding) = Storage(op, 4);
             string value = As(op.GetSource(3), AggregateType.U32);
             if (StorageBounds(binding) is { } bounds)
             {
-                _boundedAtomic = true;
-                return $"dm_storage_add({buffer}, {index}, {bounds.Before}, {bounds.Total}, {value})";
+                _boundedAtomics.Add(atomic);
+                return $"dm_storage_{atomic}({buffer}, {index}, {bounds.Before}, {bounds.Total}, {value})";
             }
-            return $"atomic_fetch_add_explicit((device atomic_uint*)&{buffer}[{index}], {value}, memory_order_relaxed)";
+            return $"atomic_fetch_{atomic}_explicit((device atomic_uint*)&{buffer}[{index}], {value}, memory_order_relaxed)";
         }
 
         private (string, string, int) Storage(AstOperation op, int count)

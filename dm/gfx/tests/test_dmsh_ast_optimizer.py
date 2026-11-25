@@ -92,6 +92,7 @@ class AstOptimizer(unittest.TestCase):
                 expected[14] = 0x543
                 expected[17:23] = [0xffffffff, 0, 0xffffffff, 0, 0xc0004380, 0xc0000000]
                 expected[23:25] = [1, 0]
+                expected[25:31] = [31, 0xffffffff, 0, 0x40700000, 30, 8]
                 source = (self.work / f'{mode}.metal').read_text()
                 self.assertEqual(metal_kernel.run(source, 'main0', initial, 1, per_group=1, argument_buffer=True), expected)
 
@@ -102,9 +103,10 @@ class AstOptimizer(unittest.TestCase):
         sys.path.insert(0, str(HERE))
         import metal_kernel
         source = (self.work / 'direct_textures.metal').read_text()
-        initial = [0, 0, 0x7fc00000, 0, 0, 1, 2, 0, 0, 0, 0]
+        initial = [0, 0, 0x7fc00000, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0]
         self.assertEqual(metal_kernel.run(source, 'main0', initial, 1, per_group=1, texture_fixture=True),
-                         [0x3f400000, 0x3e800000, 0x7fc00000, 0x3e800000, 0x3f400000, 1234, 0, 2, 0, 0x3f800000, 0x3f800000])
+                         [0x3f400000, 0x3e800000, 0x7fc00000, 0x3e800000, 0x3f400000, 1234, 0, 2,
+                          0, 0x3f800000, 0x3f800000, 0xfffffffc, 0])
 
 
 if __name__ == '__main__':

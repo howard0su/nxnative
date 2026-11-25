@@ -22,6 +22,7 @@ int main(int ac, char **av) { @autoreleasepool {
     id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
     [ce setComputePipelineState:ps];
     id<MTLTexture> image = nil;
+    id<MTLTexture> atomicImage = nil;
     if (mode) {
         id<MTLArgumentEncoder> ae = [f newArgumentEncoderWithBufferIndex:0];
         id<MTLBuffer> ab = [d newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared]; [ae setArgumentBuffer:ab offset:0];
@@ -55,6 +56,11 @@ int main(int ac, char **av) { @autoreleasepool {
             image = [d newTextureWithDescriptor:desc];
             const uint32_t pixels[] = {29, 100};
             [image replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof pixels];
+            desc.pixelFormat = MTLPixelFormatR32Sint;
+            desc.usage |= MTLTextureUsageShaderAtomic;
+            atomicImage = [d newTextureWithDescriptor:desc];
+            const int32_t atomicPixels[] = {-4, 99};
+            [atomicImage replaceRegion:region mipmapLevel:0 withBytes:atomicPixels bytesPerRow:sizeof atomicPixels];
             desc.pixelFormat = MTLPixelFormatR32Float;
             desc.usage = MTLTextureUsageShaderRead;
             id<MTLTexture> texture = [d newTextureWithDescriptor:desc];
@@ -63,8 +69,9 @@ int main(int ac, char **av) { @autoreleasepool {
             MTLSamplerDescriptor *sampler = [MTLSamplerDescriptor new];
             sampler.supportArgumentBuffers = YES;
             [ae setTexture:image atIndex:4];
-            [ae setTexture:texture atIndex:5];
-            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:6];
+            [ae setTexture:atomicImage atIndex:5];
+            [ae setTexture:texture atIndex:6];
+            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:7];
             desc.textureType = MTLTextureType2DArray;
             desc.width = 1;
             desc.arrayLength = 2;
@@ -75,9 +82,10 @@ int main(int ac, char **av) { @autoreleasepool {
                 [depth replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 slice:i withBytes:&depths[i]
                          bytesPerRow:sizeof(float) bytesPerImage:sizeof(float)];
             sampler.compareFunction = MTLCompareFunctionLess;
-            [ae setTexture:depth atIndex:7];
-            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:8];
+            [ae setTexture:depth atIndex:8];
+            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:9];
             [ce useResource:image usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [ce useResource:atomicImage usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             [ce useResource:texture usage:MTLResourceUsageRead];
             [ce useResource:depth usage:MTLResourceUsageRead];
         }
@@ -90,6 +98,12 @@ int main(int ac, char **av) { @autoreleasepool {
         [image getBytes:pixels bytesPerRow:sizeof pixels fromRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0];
         if (pixels[0] != 29 || pixels[1] != 42) {
             fprintf(stderr, "image readback: %u %u (expected 29 42)\n", pixels[0], pixels[1]);
+            return 2;
+        }
+        int32_t atomicPixels[2];
+        [atomicImage getBytes:atomicPixels bytesPerRow:sizeof atomicPixels fromRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0];
+        if (atomicPixels[0] != -7 || atomicPixels[1] != 99) {
+            fprintf(stderr, "atomic image readback: %d %d (expected -7 99)\n", atomicPixels[0], atomicPixels[1]);
             return 2;
         }
     }
