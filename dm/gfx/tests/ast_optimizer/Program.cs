@@ -100,6 +100,11 @@ static class Program
             Operand rounded = main.FPAdd(main.FPMultiply(a, b), ConstF(-1f));
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(35), rounded);
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(36), main.FPFusedMultiplyAdd(a, b, ConstF(-1f)));
+            Operand prior = main.AtomicOr(StorageKind.StorageBuffer, 1, Const(0), Const(37), Const(128));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(38), prior);
+            Operand dividend = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(10));
+            Operand divisor = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(11));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(39), main.FPModulo(dividend, divisor));
         }
         main.Return();
 
@@ -206,6 +211,15 @@ static class Program
         main.TextureSample(cubeArray, TextureFlags.LodLevel, new(0, 22), 1, [cubeSample],
             [ConstF(-1f), ConstF(0f), ConstF(0f), Const(1), ConstF(1f)]);
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(13), cubeSample);
+        Operand[] gatheredOffsets = [Local(), Local(), Local(), Local()];
+        main.TextureSample(SamplerType.Texture2D, TextureFlags.Gather | TextureFlags.Offsets,
+            new(0, 20), 15, gatheredOffsets,
+            [ConstF(0.5f), ConstF(0.5f), Const(1), Const(0), Const(0), Const(0),
+                Const(0), Const(0), Const(1), Const(0), Const(0)]);
+        for (int i = 0; i < 4; i++)
+        {
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(14 + i), gatheredOffsets[i]);
+        }
         main.Return();
 
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],
@@ -220,7 +234,7 @@ static class Program
         Accessor accessor = new();
         AttributeUsage usage = new(accessor);
         bool vertex = stage == ShaderStage.Vertex;
-        GpuGraphicsState state = new(false, InputTopology.Triangles, false, TessPatchType.Triangles, TessSpacing.EqualSpacing,
+        GpuGraphicsState state = new(!vertex, InputTopology.Triangles, false, TessPatchType.Triangles, TessSpacing.EqualSpacing,
             false, false, false, false, false, 1f, AlphaTestOp.Always, 0f, default, false, default, false, false, true, false);
         var interpolation = new ImapPixelType[32];
         interpolation[0] = new(PixelImap.ScreenLinear, PixelImap.Unused, PixelImap.Unused, PixelImap.Unused);

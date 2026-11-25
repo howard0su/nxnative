@@ -81,7 +81,7 @@ Game-specific findings; the general host changes they led to are listed under [F
 
 ### Direct Metal backend
 
-**Current: compute compilation complete; graphics bring-up.** All 71 original Switch compute shaders emit MSL directly, pass the macOS Metal frontend, and link into standalone metallibs on chain `f580a0bed065`, using production job inputs with `backend="metal"` and no SPIR-V fallback. A synthetic vertex/fragment pair links and renders on the Mac. This does not validate the game's graphics shaders, pipeline bindings, or rendering; the production build still uses the SPIR-V path.
+**Current: all original Switch shaders emit direct Metal; gameplay is open.** On chain `f2c1e79f3b35`, production job inputs with `backend="metal"` emit MSL for 71 compute, 4,857 vertex, and 11,340 fragment shaders without SPIR-V fallback. All compute shaders and samples of 65 shaders per graphics stage compile and link into standalone macOS metallibs. A synthetic vertex/fragment pair links and renders on the Mac. Standalone linkage does not validate Wonder's pipeline pairs or runtime bindings. The production build still uses the SPIR-V path.
 
 ### Offline pipeline archive probe
 
