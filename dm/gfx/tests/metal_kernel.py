@@ -32,15 +32,20 @@ int main(int ac, char **av) { @autoreleasepool {
             [ce useResource:sb usage:MTLResourceUsageRead];
         } else if (mode != 3) [ae setBuffer:b offset:0 atIndex:0];
         if (mode == 3) {
+            uint32_t support[16 * 4] = {0};
+            support[13 * 4] = 0x3f800000u;
+            id<MTLBuffer> supportBuffer = [d newBufferWithBytes:support length:sizeof support options:MTLResourceStorageModeShared];
             uint32_t words[64] = {0};
             words[5] = 1234;
             words[9] = 5678;
             const uint32_t size[4] = {32};
             id<MTLBuffer> uniform = [d newBufferWithBytes:words length:sizeof words options:MTLResourceStorageModeShared];
             id<MTLBuffer> sizes = [d newBufferWithBytes:size length:sizeof size options:MTLResourceStorageModeShared];
-            [ae setBuffer:uniform offset:0 atIndex:0];
-            [ae setBuffer:sizes offset:0 atIndex:1];
-            [ae setBuffer:b offset:0 atIndex:2];
+            [ae setBuffer:supportBuffer offset:0 atIndex:0];
+            [ae setBuffer:uniform offset:0 atIndex:1];
+            [ae setBuffer:sizes offset:0 atIndex:2];
+            [ae setBuffer:b offset:0 atIndex:3];
+            [ce useResource:supportBuffer usage:MTLResourceUsageRead];
             [ce useResource:uniform usage:MTLResourceUsageRead];
             [ce useResource:sizes usage:MTLResourceUsageRead];
             MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:2 height:1 mipmapped:NO];
@@ -57,9 +62,9 @@ int main(int ac, char **av) { @autoreleasepool {
             [texture replaceRegion:region mipmapLevel:0 withBytes:texels bytesPerRow:sizeof texels];
             MTLSamplerDescriptor *sampler = [MTLSamplerDescriptor new];
             sampler.supportArgumentBuffers = YES;
-            [ae setTexture:image atIndex:3];
-            [ae setTexture:texture atIndex:4];
-            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:5];
+            [ae setTexture:image atIndex:4];
+            [ae setTexture:texture atIndex:5];
+            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:6];
             desc.textureType = MTLTextureType2DArray;
             desc.width = 1;
             desc.arrayLength = 2;
@@ -70,8 +75,8 @@ int main(int ac, char **av) { @autoreleasepool {
                 [depth replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 slice:i withBytes:&depths[i]
                          bytesPerRow:sizeof(float) bytesPerImage:sizeof(float)];
             sampler.compareFunction = MTLCompareFunctionLess;
-            [ae setTexture:depth atIndex:6];
-            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:7];
+            [ae setTexture:depth atIndex:7];
+            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:8];
             [ce useResource:image usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             [ce useResource:texture usage:MTLResourceUsageRead];
             [ce useResource:depth usage:MTLResourceUsageRead];

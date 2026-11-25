@@ -424,10 +424,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 return Shared(op, 2);
             }
-            if (op.StorageKind == StorageKind.ConstantBuffer && op.SourcesCount == 4 && Constant(op.GetSource(1)) == 0)
+            if (op.StorageKind == StorageKind.ConstantBuffer && op.SourcesCount >= 2)
             {
                 int binding = Constant(op.GetSource(0));
+                int field = Constant(op.GetSource(1));
                 var props = _parameters.Properties;
+                BufferDefinition buffer = props.ConstantBuffers[binding];
+                if (buffer.Name == "support_buffer" && binding == SupportBuffer.Binding && buffer.Layout == BufferLayout.Std140)
+                {
+                    return LoadSupport(op, buffer, field);
+                }
+                if (op.SourcesCount != 4 || field != 0) throw Unsupported("uniform buffer access shape");
                 bool bounded = props.BoundedConstantBuffers.TryGetValue(binding, out int slot);
                 if (op.GetSource(2) is AstOperand { Type: OperandType.Constant } row &&
                     op.GetSource(3) is AstOperand { Type: OperandType.Constant } lane)
@@ -439,7 +446,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     return (UniformWord(binding, row.Value, lane.Value), AggregateType.U32);
                 }
 
-                BufferDefinition buffer = GetUniform(binding);
+                buffer = GetUniform(binding);
                 string vec = As(op.GetSource(2), AggregateType.U32);
                 string elem = As(op.GetSource(3), AggregateType.U32);
                 string words = UseBuffer(buffer);
@@ -453,6 +460,33 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 return ($"dm_uniform_read({words}, {vec}, {elem}, {bytes}, {buffer.Type.Fields[0].ArrayLength}u)", AggregateType.U32);
             }
             throw Unsupported($"{op.Inst} ({op.StorageKind})");
+        }
+
+        private (string, AggregateType) LoadSupport(AstOperation op, BufferDefinition buffer, int field)
+        {
+            StructureField[] fields = buffer.Type.Fields;
+            if ((uint)field >= fields.Length) throw Unsupported("support buffer field");
+            AggregateType type = fields[field].Type;
+            int row = fields.Take(field).Sum(f => (f.Type & AggregateType.Array) != 0 ? f.ArrayLength : 1);
+            int index = 2;
+            string vec = row.ToString();
+            if ((type & AggregateType.Array) != 0 && index < op.SourcesCount)
+            {
+                vec = $"({row}u + {As(op.GetSource(index++), AggregateType.U32)})";
+            }
+            string lane = "0";
+            if ((type & AggregateType.ElementCountMask) == AggregateType.Vector4 && index < op.SourcesCount)
+            {
+                lane = As(op.GetSource(index++), AggregateType.U32);
+            }
+            if (index != op.SourcesCount ||
+                op.SourcesCount != 2 + ((type & AggregateType.Array) != 0 ? 1 : 0) +
+                    ((type & AggregateType.ElementCountMask) == AggregateType.Vector4 ? 1 : 0))
+            {
+                throw Unsupported("support buffer access shape");
+            }
+            AggregateType element = type & AggregateType.ElementTypeMask;
+            return ($"as_type<{TypeName(element)}>({UseBuffer(buffer)}[{vec}][{lane}])", element);
         }
 
         private (string, AggregateType) Shared(AstOperation op, int count)

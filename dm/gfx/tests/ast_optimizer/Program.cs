@@ -135,6 +135,8 @@ static class Program
             new StructureType([new(AggregateType.Array | AggregateType.Vector4 | AggregateType.U32, "rows", 1)])));
         resources.Properties.AddBoundedConstantBuffer(2, 0);
         resources.Properties.UniformSizesBinding = 3;
+        resources.Properties.AddOrUpdateConstantBuffer(new BufferDefinition(BufferLayout.Std140, 0, SupportBuffer.Binding,
+            "support_buffer", SupportBuffer.GetStructureType()));
 
         EmitterContext main = new();
         Operand pixel = Local(), texel = Local(), sample = Local(), gathered = Local(), offsetSample = Local();
@@ -169,6 +171,8 @@ static class Program
                 [ConstF(0.5f), ConstF(0.5f), Const(layer), ConstF(0.5f)]);
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(8 + layer), comparison);
         }
+        Operand scale = main.Load(StorageKind.ConstantBuffer, SupportBuffer.Binding, Const((int)SupportBufferField.RenderScale), row);
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(10), scale);
         main.Return();
 
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],
