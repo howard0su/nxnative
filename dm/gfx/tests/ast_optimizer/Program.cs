@@ -122,6 +122,8 @@ static class Program
         resources.Properties.AddOrUpdateImage(new TextureDefinition(0, 10, 1, false, "test_image",
             SamplerType.Texture2D, TextureFormat.R32Uint, TextureUsageFlags.ImageStore));
         resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 20, "test_texture", SamplerType.Texture2D));
+        const SamplerType depthArray = SamplerType.Texture2D | SamplerType.Array | SamplerType.Shadow;
+        resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 21, "test_depth", depthArray));
         resources.Properties.AddOrUpdateConstantBuffer(new BufferDefinition(BufferLayout.Std140, 0, 2, "test_uniform",
             new StructureType([new(AggregateType.Array | AggregateType.Vector4 | AggregateType.U32, "rows", 16)])));
         resources.Properties.AddOrUpdateConstantBuffer(new BufferDefinition(BufferLayout.Std140, 0, 3, "test_size",
@@ -148,12 +150,20 @@ static class Program
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(1), sample);
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(3), gathered);
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(4), offsetSample);
-        Operand width = main.TextureQuerySize(SamplerType.Texture2D, TextureFlags.None, new(0, 20), 0, [Const(0)]);
+        Operand width = main.TextureQuerySize(SamplerType.Texture2D, TextureFlags.Gather | TextureFlags.Offsets,
+            new(0, 20), 0, [Const(0)]);
         Operand row = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(5));
         Operand outOfRange = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(6));
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(5), main.Load(StorageKind.ConstantBuffer, 2, Const(0), row, Const(1)));
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(6), main.Load(StorageKind.ConstantBuffer, 2, Const(0), outOfRange, Const(1)));
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(7), width);
+        for (int layer = 0; layer < 2; layer++)
+        {
+            Operand comparison = Local();
+            main.TextureSample(depthArray, TextureFlags.None, new(0, 21), 1, [comparison],
+                [ConstF(0.5f), ConstF(0.5f), Const(layer), ConstF(0.5f)]);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(8 + layer), comparison);
+        }
         main.Return();
 
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],

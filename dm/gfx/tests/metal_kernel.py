@@ -60,8 +60,21 @@ int main(int ac, char **av) { @autoreleasepool {
             [ae setTexture:image atIndex:3];
             [ae setTexture:texture atIndex:4];
             [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:5];
+            desc.textureType = MTLTextureType2DArray;
+            desc.width = 1;
+            desc.arrayLength = 2;
+            desc.pixelFormat = MTLPixelFormatDepth32Float;
+            id<MTLTexture> depth = [d newTextureWithDescriptor:desc];
+            const float depths[] = {0.25f, 0.75f};
+            for (NSUInteger i = 0; i < 2; i++)
+                [depth replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 slice:i withBytes:&depths[i]
+                         bytesPerRow:sizeof(float) bytesPerImage:sizeof(float)];
+            sampler.compareFunction = MTLCompareFunctionLess;
+            [ae setTexture:depth atIndex:6];
+            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:7];
             [ce useResource:image usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             [ce useResource:texture usage:MTLResourceUsageRead];
+            [ce useResource:depth usage:MTLResourceUsageRead];
         }
         [ce setBuffer:ab offset:0 atIndex:0]; [ce useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     } else [ce setBuffer:b offset:0 atIndex:0];
