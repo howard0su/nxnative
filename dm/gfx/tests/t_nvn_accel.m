@@ -463,7 +463,18 @@ static int run(void) { @autoreleasepool {
     return failed!=0;
 } }
 
+static int check_instance_sizes(void) {
+    nvn_as_geometry geometry={.type=3,.instances={.count=32}};
+    nvn_as_build build={.count=1,.geometries=&geometry,.flags=NVN_AS_ALLOW_UPDATE};
+    uint64_t storage=0,scratch=0,update=0;
+    mtl_as_sizes(&build,&storage,&scratch,&update);
+    CHECK(storage && scratch && update,"refittable TLAS has storage, build and refit sizes");
+    printf("t_nvn_accel: %d sizing checks, %d failed\n",checks,failed);
+    return failed!=0;
+}
+
 int main(int argc,char **argv) {
+    if (argc>1 && !strcmp(argv[1],"--sizes")) return check_instance_sizes();
     if (argc>1) { setenv("DM_NVN_ENC_THREAD",argv[1],1); if (argc>2) g_as_mtl3_force=atoi(argv[2]); return run(); }
     extern char **environ;
     int result=0;

@@ -236,9 +236,23 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
     if(mtl3) { MTLPrimitiveAccelerationStructureDescriptor *d=[MTLPrimitiveAccelerationStructureDescriptor descriptor]; d.usage=usage; d.geometryDescriptors=geometries; return d; }
     MTL4PrimitiveAccelerationStructureDescriptor *d=[MTL4PrimitiveAccelerationStructureDescriptor new]; d.usage=usage; d.geometryDescriptors=geometries; return d;
 }
+static MTLAccelerationStructureSizes as_sizes(MTLAccelerationStructureDescriptor *d) {
+    // The pre-Apple9 software BVH size query mistakes a Metal 4 instance
+    // descriptor for a primitive descriptor and asks it for motion keyframes.
+    if (![g_dev supportsFamily:MTLGPUFamilyApple9] && [d isKindOfClass:MTL4InstanceAccelerationStructureDescriptor.class]) {
+        MTL4InstanceAccelerationStructureDescriptor *instances=(MTL4InstanceAccelerationStructureDescriptor *)d;
+        MTLIndirectInstanceAccelerationStructureDescriptor *count=[MTLIndirectInstanceAccelerationStructureDescriptor new];
+        count.usage=instances.usage;
+        count.maxInstanceCount=instances.instanceCount;
+        count.instanceDescriptorType=instances.instanceDescriptorType;
+        count.instanceDescriptorStride=instances.instanceDescriptorStride;
+        return [g_dev accelerationStructureSizesWithDescriptor:count];
+    }
+    return [g_dev accelerationStructureSizesWithDescriptor:d];
+}
 void mtl_as_sizes(const nvn_as_build *b,uint64_t *storage,uint64_t *scratch,uint64_t *update) { @autoreleasepool {
     mtl_init(); if(!g_dev.supportsRaytracing)MDIE("[RED] this Metal device does not support acceleration structures");
-    MTLAccelerationStructureSizes s=[g_dev accelerationStructureSizesWithDescriptor:as_descriptor(b,0,NULL,NULL)];
+    MTLAccelerationStructureSizes s=as_sizes(as_descriptor(b,0,NULL,NULL));
     if(storage)*storage=s.accelerationStructureSize;if(scratch)*scratch=s.buildScratchBufferSize;if(update)*update=s.refitScratchBufferSize;
 } }
 static NvAccel *as_new(uint64_t address,uint64_t size) {
@@ -320,7 +334,7 @@ static void as_exec_build(const p_as_build *p) {
         const nvn_as_build *b=&p->builds[i];as_validate(b);
         blit_raw(); // land inline updates before input conversion or AS build
         NSArray<NvAccel *> *children=nil;NvAsSbt *sbt=nil;MTLAccelerationStructureDescriptor *d=as_descriptor(b,1,&children,&sbt);
-        MTLAccelerationStructureSizes s=[g_dev accelerationStructureSizesWithDescriptor:d];
+        MTLAccelerationStructureSizes s=as_sizes(d);
         uint64_t need=b->operation?s.refitScratchBufferSize:s.buildScratchBufferSize;
         if(b->scratch_size<need)MDIE("[RED] AS scratch has %llu bytes, needs %llu",(unsigned long long)b->scratch_size,(unsigned long long)need);
         NvAccel *source=b->operation?as_find(b->source?b->source:b->destination):nil;
