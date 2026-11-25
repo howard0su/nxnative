@@ -17,6 +17,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedDictionary<(int Binding, int Part), (string Type, string Name)> _images = new();
         private readonly Dictionary<int, (bool Read, bool Write)> _imageAccess = new();
         private readonly SortedDictionary<int, MemoryDefinition> _shared = new();
+        private readonly SortedDictionary<int, MemoryDefinition> _private = new();
         private readonly SortedDictionary<string, (AggregateType Type, string Attribute)> _stageInputs = new(StringComparer.Ordinal);
         private readonly SortedDictionary<string, (AggregateType Type, string Attribute)> _stageOutputs = new(StringComparer.Ordinal);
         private readonly SortedSet<string> _vertexBuiltins = new(StringComparer.Ordinal);
@@ -179,6 +180,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 state.Add($"shared{id}");
             }
             if (sharedBytes > 32768) throw Unsupported("threadgroup memory beyond 32 KiB");
+            foreach (var (id, memory) in _private)
+            {
+                output.AppendLine($"    thread {TypeName(memory.Type & ~AggregateType.Array)}* local{id};");
+                state.Add((memory.Type & AggregateType.Array) != 0 ? $"local{id}" : $"&local{id}");
+            }
             output.AppendLine("};");
             for (int i = 1; i < _functions.Count; i++) output.AppendLine(Signature(i) + ";");
             for (int i = 1; i < _functions.Count; i++)
@@ -206,6 +212,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             foreach (var (id, memory) in _shared)
             {
                 output.AppendLine($"    threadgroup {TypeName(memory.Type & AggregateType.ElementTypeMask)} shared{id}[{memory.ArrayLength}];");
+            }
+            foreach (var (id, memory) in _private)
+            {
+                string size = (memory.Type & AggregateType.Array) != 0 ? $"[{memory.ArrayLength}]" : "";
+                string init = memory.ZeroInit ? " = {}" : "";
+                output.AppendLine($"    {TypeName(memory.Type & ~AggregateType.Array)} local{id}{size}{init};");
             }
             output.AppendLine($"    DmContext ctx = {{{string.Join(", ", state)}}};");
             if (_stageOutputs.Count != 0)
@@ -353,6 +365,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.Store when op.StorageKind == StorageKind.SharedMemory:
                     (string shared, AggregateType sharedType) = Shared(op, 3);
                     Line(depth, $"{shared} = {As(op.GetSource(2), sharedType)};");
+                    break;
+                case Instruction.Store when op.StorageKind == StorageKind.LocalMemory:
+                    var (local, localType) = PrivateMemory(op, op.SourcesCount - 1);
+                    Line(depth, $"{local} = {As(op.GetSource(op.SourcesCount - 1), localType)};");
                     break;
                 case Instruction.Store when op.StorageKind == StorageKind.StorageBuffer:
                     (string buffer, string index, int binding) = Storage(op, 4);
@@ -529,6 +545,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 return Shared(op, 2);
             }
+            if (op.StorageKind == StorageKind.LocalMemory)
+            {
+                return PrivateMemory(op, op.SourcesCount);
+            }
             if (op.StorageKind == StorageKind.ConstantBuffer && op.SourcesCount >= 2)
             {
                 int binding = Constant(op.GetSource(0));
@@ -664,6 +684,22 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             AggregateType element = type & AggregateType.ElementTypeMask;
             return ($"as_type<{TypeName(element)}>({UseBuffer(buffer)}[{vec}][{lane}])", element);
+        }
+
+        private (string, AggregateType) PrivateMemory(AstOperation op, int count)
+        {
+            int id = Constant(op.GetSource(0));
+            MemoryDefinition memory = _parameters.Properties.LocalMemories[id];
+            bool array = (memory.Type & AggregateType.Array) != 0;
+            AggregateType type = memory.Type & AggregateType.ElementTypeMask;
+            if (memory.Type != (array ? AggregateType.Array | type : type) ||
+                count != (array ? 2 : 1) || memory.ArrayLength <= 0)
+            {
+                throw Unsupported("thread-private memory layout or access shape");
+            }
+            _private[id] = memory;
+            string index = array ? As(op.GetSource(1), AggregateType.S32) : "0";
+            return ($"ctx.local{id}[{index}]", type);
         }
 
         private (string, AggregateType) Shared(AstOperation op, int count)

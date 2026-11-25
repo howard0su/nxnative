@@ -37,6 +37,7 @@ static class Program
         resources.Properties.AddOrUpdateStorageBuffer(new BufferDefinition(BufferLayout.Std430, 0, 1, "test_data",
             new StructureType([new(AggregateType.Array | AggregateType.U32, "words", 0)])));
         int shared = resources.Properties.AddSharedMemory(new MemoryDefinition("test_shared", AggregateType.Array | AggregateType.U32, 4));
+        int threadMemory = resources.Properties.AddLocalMemory(new MemoryDefinition("test_private", AggregateType.Array | AggregateType.U32, 2, zeroInit: true));
 
         EmitterContext main = new(), outer = new(), inner = new(), effect = new();
         Operand result = Local(), output = Local(), unusedOutput = Local();
@@ -91,6 +92,9 @@ static class Program
             Operand old = main.AtomicMinU32(StorageKind.StorageBuffer, 1, Const(0), Const(30), Const(7));
             main.AtomicMaxU32(StorageKind.StorageBuffer, 1, Const(0), Const(30), Const(8));
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(29), old);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(31), main.Load(StorageKind.LocalMemory, Const(threadMemory), Const(1)));
+            main.Store(StorageKind.LocalMemory, Const(threadMemory), Const(1), bits);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(32), main.Load(StorageKind.LocalMemory, Const(threadMemory), Const(1)));
         }
         main.Return();
 
