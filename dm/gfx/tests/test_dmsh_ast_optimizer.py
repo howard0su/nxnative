@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ordinary IR calls and memory snapshots through AST optimization and SPIR-V.
+"""Ordinary IR calls and memory snapshots through the SPIR-V and Metal backends.
 
 Needs .NET SDK 10+, spirv-val and SPIRV-Cross. DMSH_TEST_GPU=1 also checks every
 data/guard word on Metal. Build artifacts live in a temporary directory. Optional
@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -74,6 +75,19 @@ class AstOptimizer(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('optimized: 64 words, 0 mismatches', result.stdout)
         self.assertIn('debug: 64 words, 0 mismatches', result.stdout)
+
+    @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1', 'set DMSH_TEST_GPU=1 for Metal execution')
+    def test_direct_calls_and_memory_order_on_gpu(self):
+        if platform.system() != 'Darwin' or not shutil.which('clang'):
+            self.skipTest('needs macOS, clang and a Metal device')
+        sys.path.insert(0, str(HERE))
+        import metal_kernel
+        for mode in ('direct_optimized', 'direct_debug'):
+            with self.subTest(mode=mode):
+                initial = list(range(64))
+                expected = [42, 13, 77, 99, 10, 13, 21, 12] + initial[8:]
+                source = (self.work / f'{mode}.metal').read_text()
+                self.assertEqual(metal_kernel.run(source, 'main0', initial, 1, per_group=1, argument_buffer=True), expected)
 
 
 if __name__ == '__main__':

@@ -11,38 +11,50 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
     sealed class MetalGenerator
     {
         private readonly CodeGenParameters _parameters;
+        private readonly IReadOnlyList<StructuredFunction> _functions;
         private readonly Dictionary<AstOperand, string> _locals = new();
         private readonly Dictionary<int, BufferDefinition> _buffers = new();
-        private readonly StringBuilder _body = new();
+        private StringBuilder _body;
+        private StructuredFunction _function;
         private bool _threadId;
         private bool _groupId;
         private bool _boundedRead;
+        private bool _boundedAtomic;
 
-        private MetalGenerator(CodeGenParameters parameters)
+        private MetalGenerator(CodeGenParameters parameters, IReadOnlyList<StructuredFunction> functions)
         {
             _parameters = parameters;
+            _functions = functions;
         }
 
         public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters)
         {
-            if (parameters.Definitions.Stage != ShaderStage.Compute || info.Functions.Count != 1)
+            if (parameters.Definitions.Stage != ShaderStage.Compute)
             {
-                throw Unsupported("stage or multiple functions");
+                throw Unsupported("non-compute stages");
             }
 
-            return new MetalGenerator(parameters).Generate(info.Functions[0]);
+            return new MetalGenerator(parameters, info.Functions).Generate();
         }
 
-        private string Generate(StructuredFunction main)
+        private string EmitBody(StructuredFunction function)
         {
-            foreach (AstOperand local in main.Locals)
+            _body = new();
+            _function = function;
+            _locals.Clear();
+            foreach (AstOperand local in function.Locals)
             {
                 string name = $"v{_locals.Count}";
                 _locals.Add(local, name);
                 Line(1, $"{TypeName(local.VarType)} {name};");
             }
-            Block(main.MainBlock, 1);
+            Block(function.MainBlock, 1);
+            return _body.ToString();
+        }
 
+        private string Generate()
+        {
+            string[] bodies = _functions.Select(EmitBody).ToArray();
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
             if (_boundedRead)
             {
@@ -51,6 +63,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("    bool valid = as_type<uint>(index) + before < total;");
                 output.AppendLine("    uint word = words[select(0, index, valid)];");
                 output.AppendLine("    return select(0u, word, valid);");
+                output.AppendLine("}");
+            }
+            if (_boundedAtomic)
+            {
+                output.AppendLine("inline uint dm_storage_add(device uint* words, int index, uint before, uint total, uint value)");
+                output.AppendLine("{");
+                output.AppendLine("    if (as_type<uint>(index) + before >= total) return 0u;");
+                output.AppendLine("    return atomic_fetch_add_explicit((device atomic_uint*)&words[index], value, memory_order_relaxed);");
                 output.AppendLine("}");
             }
 
@@ -70,13 +90,72 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (_threadId) args.Add("uint3 tid [[thread_position_in_threadgroup]]");
             if (_groupId) args.Add("uint3 gid [[threadgroup_position_in_grid]]");
 
+            output.AppendLine("struct DmContext\n{");
+            List<string> state = new();
+            if (_buffers.Count != 0)
+            {
+                output.AppendLine("    constant spvDescriptorSetBuffer0* resources;");
+                state.Add("&resources");
+            }
+            if (_threadId)
+            {
+                output.AppendLine("    uint3 tid;");
+                state.Add("tid");
+            }
+            if (_groupId)
+            {
+                output.AppendLine("    uint3 gid;");
+                state.Add("gid");
+            }
+            output.AppendLine("};");
+            for (int i = 1; i < _functions.Count; i++) output.AppendLine(Signature(i) + ";");
+            for (int i = 1; i < _functions.Count; i++)
+            {
+                output.AppendLine(Signature(i)).AppendLine("{").Append(bodies[i]).AppendLine("}");
+            }
+
             ShaderDefinitions def = _parameters.Definitions;
             int threads = checked(def.ComputeLocalSizeX * def.ComputeLocalSizeY * def.ComputeLocalSizeZ);
             output.AppendLine($"[[max_total_threads_per_threadgroup({threads})]]");
             output.AppendLine($"kernel void main0({string.Join(", ", args)})");
             output.AppendLine("{");
-            return output.Append(_body).AppendLine("}").ToString();
+            output.AppendLine($"    DmContext ctx = {{{string.Join(", ", state)}}};");
+            return output.Append(bodies[0]).AppendLine("}").ToString();
         }
+
+        private string Signature(int index)
+        {
+            StructuredFunction function = _functions[index];
+            List<string> args = new() { "DmContext ctx" };
+            foreach (AggregateType type in function.InArguments) args.Add($"{TypeName(type)} a{args.Count - 1}");
+            foreach (AggregateType type in function.OutArguments) args.Add($"thread {TypeName(type)}& a{args.Count - 1}");
+            return $"{TypeName(function.ReturnType)} dm_func{index}({string.Join(", ", args)})";
+        }
+
+        private (string, AggregateType) Call(AstOperation op)
+        {
+            int index = Constant(op.GetSource(0));
+            if (index <= 0 || index >= _functions.Count) throw Unsupported($"function {index}");
+            StructuredFunction callee = _functions[index];
+            int inputs = callee.InArguments.Length;
+            if (op.SourcesCount != 1 + inputs + callee.OutArguments.Length) throw Unsupported("function argument count");
+            List<string> args = new() { "ctx" };
+            for (int i = 0; i < inputs; i++) args.Add(As(op.GetSource(i + 1), callee.InArguments[i]));
+            for (int i = 0; i < callee.OutArguments.Length; i++)
+            {
+                var (name, type) = LValue(op.GetSource(inputs + i + 1));
+                if (type != callee.OutArguments[i]) throw Unsupported("out argument type");
+                args.Add(name);
+            }
+            return ($"dm_func{index}({string.Join(", ", args)})", callee.ReturnType);
+        }
+
+        private (string, AggregateType) LValue(IAstNode node) => node switch
+        {
+            AstOperand { Type: OperandType.LocalVariable } local => (_locals[local], local.VarType),
+            AstOperand { Type: OperandType.Argument } arg => ($"a{arg.Value}", _function.GetArgumentType(arg.Value)),
+            _ => throw Unsupported("assignment destination"),
+        };
 
         private void Block(AstBlock block, int depth)
         {
@@ -85,8 +164,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 switch (node)
                 {
                     case AstAssignment assignment:
-                        var dest = (AstOperand)assignment.Destination;
-                        Line(depth, $"{_locals[dest]} = {As(assignment.Source, dest.VarType)};");
+                        var (name, type) = LValue(assignment.Destination);
+                        Line(depth, $"{name} = {As(assignment.Source, type)};");
                         break;
                     case AstBlock nested:
                         Line(depth, nested.Type switch
@@ -120,6 +199,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.Return when op.SourcesCount == 0:
                     Line(depth, "return;");
                     break;
+                case Instruction.Return:
+                    Line(depth, $"return {As(op.GetSource(0), _function.ReturnType)};");
+                    break;
+                case Instruction.Call:
+                    Line(depth, $"{Call(op).Item1};");
+                    break;
+                case Instruction.AtomicAdd when op.StorageKind == StorageKind.StorageBuffer:
+                    Line(depth, $"{AtomicAdd(op)};");
+                    break;
                 case Instruction.LoopBreak:
                     Line(depth, "break;");
                     break;
@@ -152,7 +240,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 return operand.Type switch
                 {
-                    OperandType.LocalVariable => (_locals[operand], operand.VarType),
+                    OperandType.LocalVariable or OperandType.Argument => LValue(operand),
                     OperandType.Constant => ($"as_type<int>(0x{unchecked((uint)operand.Value):x8}u)", AggregateType.S32),
                     OperandType.Undefined => ("0", AggregateType.S32),
                     _ => throw Unsupported(operand.Type),
@@ -167,6 +255,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             if (inst == Instruction.Copy) return Expression(op.GetSource(0));
             if (inst == Instruction.Load) return Load(op);
+            if (inst == Instruction.Call) return Call(op);
+            if (inst == Instruction.AtomicAdd && op.StorageKind == StorageKind.StorageBuffer)
+            {
+                return (AtomicAdd(op), AggregateType.U32);
+            }
+            if (inst == Instruction.VectorExtract)
+            {
+                var (vector, type) = Expression(op.GetSource(0));
+                return ($"({vector})[{As(op.GetSource(1), AggregateType.S32)}]", type & AggregateType.ElementTypeMask);
+            }
 
             string Arg(int i) => As(op.GetSource(i), InstructionInfo.GetSrcVarType(op.Inst, i));
             string Binary(string symbol) => $"({Arg(0)} {symbol} {Arg(1)})";
@@ -208,10 +306,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 {
                     case IoVariable.ThreadId:
                         _threadId = true;
-                        return ($"tid[{index}]", AggregateType.U32);
+                        return ($"ctx.tid[{index}]", AggregateType.U32);
                     case IoVariable.CtaId:
                         _groupId = true;
-                        return ($"gid[{index}]", AggregateType.U32);
+                        return ($"ctx.gid[{index}]", AggregateType.U32);
                 }
             }
             if (op.StorageKind == StorageKind.StorageBuffer)
@@ -232,6 +330,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 return (UniformWord(binding, row, component), AggregateType.U32);
             }
             throw Unsupported($"{op.Inst} ({op.StorageKind})");
+        }
+
+        private string AtomicAdd(AstOperation op)
+        {
+            (string buffer, string index, int binding) = Storage(op, 4);
+            string value = As(op.GetSource(3), AggregateType.U32);
+            if (StorageBounds(binding) is { } bounds)
+            {
+                _boundedAtomic = true;
+                return $"dm_storage_add({buffer}, {index}, {bounds.Before}, {bounds.Total}, {value})";
+            }
+            return $"atomic_fetch_add_explicit((device atomic_uint*)&{buffer}[{index}], {value}, memory_order_relaxed)";
         }
 
         private (string, string, int) Storage(AstOperation op, int count)
@@ -274,7 +384,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         {
             if (buffer.Set != 0) throw Unsupported($"descriptor set {buffer.Set}");
             _buffers[buffer.Binding] = buffer;
-            return $"resources.{buffer.Name}";
+            return $"ctx.resources->{buffer.Name}";
         }
 
         private string As(IAstNode node, AggregateType target)
@@ -288,14 +398,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private static int Constant(IAstNode node) => node is AstOperand { Type: OperandType.Constant } c ? c.Value : throw Unsupported("dynamic resource or uniform index");
 
-        private static string TypeName(AggregateType type) => type switch
+        private static string TypeName(AggregateType type)
         {
-            AggregateType.Bool => "bool",
-            AggregateType.S32 => "int",
-            AggregateType.U32 => "uint",
-            AggregateType.FP32 => "float",
-            _ => throw Unsupported(type),
-        };
+            if ((type & AggregateType.Array) != 0) throw Unsupported(type);
+            string element = (type & AggregateType.ElementTypeMask) switch
+            {
+                AggregateType.Void when type == AggregateType.Void => "void",
+                AggregateType.Bool => "bool",
+                AggregateType.S32 => "int",
+                AggregateType.U32 => "uint",
+                AggregateType.FP32 => "float",
+                _ => throw Unsupported(type),
+            };
+            int count = 1 + ((int)(type & AggregateType.ElementCountMask) >> (int)AggregateType.ElementCountShift);
+            return count == 1 ? element : $"{element}{count}";
+        }
 
         private void Line(int depth, string line) => _body.Append(' ', depth * 4).AppendLine(line);
 

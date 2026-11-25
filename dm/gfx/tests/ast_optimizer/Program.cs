@@ -3,6 +3,7 @@ using System;
 using System.IO;
 using Ryujinx.Graphics.Shader;
 using Ryujinx.Graphics.Shader.CodeGen;
+using Ryujinx.Graphics.Shader.CodeGen.Metal;
 using Ryujinx.Graphics.Shader.CodeGen.Spirv;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.StructuredIr;
@@ -27,7 +28,7 @@ static class Program
     static Function Finish(EmitterContext context, string name, bool returns, int input, int output) =>
         new(ControlFlowGraph.Create(context.GetOperations()).Blocks, name, returns, input, output);
 
-    static byte[] Generate(bool debug)
+    static void Generate(string directory, string name, bool debug, TargetLanguage language)
     {
         Accessor accessor = new();
         AttributeUsage usage = new(accessor);
@@ -73,18 +74,27 @@ static class Program
         Function[] functions = [Finish(main, "main", false, 0, 0), Finish(outer, "outer", true, 2, 2),
             Finish(inner, "inner", true, 2, 2), Finish(effect, "effect", true, 0, 0)];
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram(functions, usage, definitions,
-            resources, TargetLanguage.Spirv, debug);
+            resources, language, debug);
         HostCapabilities capabilities = new(false, false, false, false, false, false, false, false, false, false, false);
-        return SpirvGenerator.Generate(info, new CodeGenParameters(usage, definitions, resources.Properties,
-            capabilities, accessor, TargetApi.Vulkan));
+        CodeGenParameters parameters = new(usage, definitions, resources.Properties, capabilities, accessor, TargetApi.Vulkan);
+        if (language == TargetLanguage.Metal)
+        {
+            File.WriteAllText(Path.Combine(directory, name + ".metal"), MetalGenerator.Generate(info, parameters));
+        }
+        else
+        {
+            File.WriteAllBytes(Path.Combine(directory, name + ".spv"), SpirvGenerator.Generate(info, parameters));
+        }
     }
 
     static int Main(string[] args)
     {
         try
         {
-            File.WriteAllBytes(Path.Combine(args[0], "optimized.spv"), Generate(false));
-            File.WriteAllBytes(Path.Combine(args[0], "debug.spv"), Generate(true));
+            Generate(args[0], "optimized", false, TargetLanguage.Spirv);
+            Generate(args[0], "debug", true, TargetLanguage.Spirv);
+            Generate(args[0], "direct_optimized", false, TargetLanguage.Metal);
+            Generate(args[0], "direct_debug", true, TargetLanguage.Metal);
             return 0;
         }
         catch (Exception error)
