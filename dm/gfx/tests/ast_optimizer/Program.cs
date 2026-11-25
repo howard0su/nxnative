@@ -156,6 +156,10 @@ static class Program
         resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 21, "test_depth", depthArray));
         const SamplerType cubeArray = SamplerType.TextureCube | SamplerType.Array;
         resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 22, "test_cube", cubeArray));
+        resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 23, 8192, false, "cp_t2d_cb4_2", SamplerType.Texture2D,
+            TextureFormat.Unknown, TextureUsageFlags.None, uniformHandleTable: true));
+        const SamplerType msaa = SamplerType.Texture2D | SamplerType.Multisample;
+        resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 24, "test_msaa", msaa));
         resources.Properties.AddOrUpdateConstantBuffer(new BufferDefinition(BufferLayout.Std140, 0, 2, "test_uniform",
             new StructureType([new(AggregateType.Array | AggregateType.Vector4 | AggregateType.U32, "rows", 16)])));
         resources.Properties.AddOrUpdateConstantBuffer(new BufferDefinition(BufferLayout.Std140, 0, 3, "test_size",
@@ -220,6 +224,17 @@ static class Program
         {
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(14 + i), gatheredOffsets[i]);
         }
+        for (int i = 0; i < 2; i++)
+        {
+            Operand indexedSample = Local();
+            Operand index = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(18 + i));
+            main.TextureSample(SamplerType.Texture2D, TextureFlags.LodLevel, new(0, 23), 1, [indexedSample],
+                [index, ConstF(0.25f), ConstF(0.5f), ConstF(0f)]);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(18 + i), indexedSample);
+        }
+        Operand msaaSample = Local();
+        main.TextureSample(msaa, TextureFlags.IntCoords, new(0, 24), 1, [msaaSample], [Const(0), Const(0), Const(2)]);
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(20), msaaSample);
         main.Return();
 
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],
@@ -251,7 +266,9 @@ static class Program
             }
             Operand instance = main.Load(StorageKind.Input, IoVariable.InstanceIndex);
             Operand baseInstance = main.Load(StorageKind.Input, IoVariable.BaseInstance);
-            Operand instancePair = main.IAdd(instance, baseInstance);
+            Operand vertexLane = main.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
+            Operand ballot = main.Ballot(main.ICompareEqual(vertexLane, Const(0)), 0);
+            Operand instancePair = main.ISubtract(main.IAdd(instance, baseInstance), ballot);
             main.Store(StorageKind.Output, IoVariable.UserDefined, null, Const(0), Const(0), main.IConvertS32ToFP32(instancePair));
             main.Store(StorageKind.Output, IoVariable.PointSize, null, ConstF(1f));
         }
@@ -264,7 +281,14 @@ static class Program
             Operand unwrittenVarying = main.Load(StorageKind.Input, IoVariable.UserDefined, null, Const(7), Const(3));
             main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(1), unwrittenComponent);
             main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(2), unwrittenVarying);
-            main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(3), ConstF(1f));
+            Operand lane = main.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
+            Operand activeLane = main.ICompareLessUnsigned(lane, Const(32));
+            Operand helper = main.Load(StorageKind.Input, IoVariable.ThreadKill);
+            Operand bary = main.Load(StorageKind.Input, IoVariable.BaryCoord, null, Const(0));
+            main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(2),
+                main.ConditionalSelect(helper, ConstF(0f), main.ConditionalSelect(activeLane, bary, ConstF(0f))));
+            main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(3),
+                ConstF(1f));
         }
         main.Return();
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],

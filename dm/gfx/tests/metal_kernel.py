@@ -67,6 +67,9 @@ int main(int ac, char **av) { @autoreleasepool {
             id<MTLTexture> texture = [d newTextureWithDescriptor:desc];
             const float texels[] = {0.25f, 0.75f};
             [texture replaceRegion:region mipmapLevel:0 withBytes:texels bytesPerRow:sizeof texels];
+            id<MTLTexture> dummyTexture = [d newTextureWithDescriptor:desc];
+            const float dummyTexels[] = {0.5f, 0.5f};
+            [dummyTexture replaceRegion:region mipmapLevel:0 withBytes:dummyTexels bytesPerRow:sizeof dummyTexels];
             MTLSamplerDescriptor *sampler = [MTLSamplerDescriptor new];
             sampler.supportArgumentBuffers = YES;
             samplers = [NSMutableArray new];
@@ -106,11 +109,39 @@ int main(int ac, char **av) { @autoreleasepool {
             [ae setTexture:cube atIndex:10];
             [samplers addObject:[d newSamplerStateWithDescriptor:sampler]];
             [ae setSamplerState:samplers.lastObject atIndex:11];
+            const uint64_t textureEntries[] = {2, 0, texture.gpuResourceID._impl, texture.gpuResourceID._impl, dummyTexture.gpuResourceID._impl};
+            const uint64_t samplerEntries[] = {2, 0, samplers[0].gpuResourceID._impl, samplers[0].gpuResourceID._impl, samplers[0].gpuResourceID._impl};
+            id<MTLBuffer> textureTable = [d newBufferWithBytes:textureEntries length:sizeof textureEntries options:MTLResourceStorageModeShared];
+            id<MTLBuffer> samplerTable = [d newBufferWithBytes:samplerEntries length:sizeof samplerEntries options:MTLResourceStorageModeShared];
+            [ae setBuffer:textureTable offset:0 atIndex:12];
+            [ae setBuffer:samplerTable offset:0 atIndex:13];
+            [ce useResource:textureTable usage:MTLResourceUsageRead];
+            [ce useResource:samplerTable usage:MTLResourceUsageRead];
+            [ce useResource:dummyTexture usage:MTLResourceUsageRead];
             [ce useResource:image usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             [ce useResource:atomicImage usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             [ce useResource:texture usage:MTLResourceUsageRead];
             [ce useResource:depth usage:MTLResourceUsageRead];
             [ce useResource:cube usage:MTLResourceUsageRead];
+            MTLTextureDescriptor *msDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                width:1 height:1 mipmapped:NO];
+            msDesc.textureType = MTLTextureType2DMultisample;
+            msDesc.sampleCount = 4;
+            msDesc.storageMode = MTLStorageModePrivate;
+            msDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> msaa = [d newTextureWithDescriptor:msDesc];
+            id<MTLCommandBuffer> clear = [[d newCommandQueue] commandBuffer];
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = msaa;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
+            [[clear renderCommandEncoderWithDescriptor:pass] endEncoding];
+            [clear commit];
+            [clear waitUntilCompleted];
+            if (clear.error) { puts(clear.error.description.UTF8String); return 2; }
+            [ae setTexture:msaa atIndex:14];
+            [ce useResource:msaa usage:MTLResourceUsageRead];
         }
         [ce setBuffer:ab offset:0 atIndex:0]; [ce useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     } else [ce setBuffer:b offset:0 atIndex:0];

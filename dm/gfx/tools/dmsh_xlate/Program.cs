@@ -299,7 +299,7 @@ static partial class SwshXlate
                         ["arguments"] = new JsonArray(metal.Arguments.Select(a => (JsonNode)new JsonObject
                         {
                             ["arg_id"] = a.Id, ["binding"] = a.Binding, ["msl_name"] = a.Name, ["msl_type"] = a.Type,
-                            ["atomic"] = a.Atomic,
+                            ["atomic"] = a.Atomic, ["table_element"] = a.TableElement,
                         }).ToArray()),
                         ["inputs"] = Interface(metal.Inputs), ["outputs"] = Interface(metal.Outputs),
                     };

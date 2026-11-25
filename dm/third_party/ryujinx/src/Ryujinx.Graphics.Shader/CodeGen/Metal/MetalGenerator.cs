@@ -16,6 +16,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly Dictionary<AstOperand, string> _locals = new();
         private readonly Dictionary<int, BufferDefinition> _buffers = new();
         private readonly SortedDictionary<(int Binding, int Part), (string Type, string Name)> _images = new();
+        private readonly Dictionary<string, string> _handleTableElements = new(StringComparer.Ordinal);
         private readonly Dictionary<int, (bool Read, bool Write)> _imageAccess = new();
         private readonly SortedDictionary<int, MemoryDefinition> _shared = new();
         private readonly SortedDictionary<int, MemoryDefinition> _private = new();
@@ -28,6 +29,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _threadId;
         private bool _groupId;
         private bool _laneId;
+        private bool _swizzleAdd;
         private bool _boundedRead;
         private readonly SortedSet<string> _boundedAtomics = new();
         private readonly SortedSet<string> _imageAdds = new();
@@ -87,6 +89,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
             }
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
+            if (_swizzleAdd)
+            {
+                output.AppendLine("inline float dm_swizzle_add(float x, float y, uint mask, uint lane)");
+                output.AppendLine("{");
+                output.AppendLine("#pragma clang fp contract(off) reassociate(off)");
+                output.AppendLine("    uint i = (mask >> ((lane & 3u) * 2u)) & 3u;");
+                output.AppendLine("    return x * float4(1, -1, 1, 0)[i] + y * float4(1, 1, -1, 1)[i];");
+                output.AppendLine("}");
+            }
             foreach (var (name, symbol) in _preciseArithmetic)
             {
                 output.AppendLine($"inline float dm_{name}(float a, float b)");
@@ -136,6 +147,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             bool hasResources = _buffers.Count != 0 || _images.Count != 0;
             if (hasResources)
             {
+                foreach (var (name, element) in _handleTableElements.OrderBy(p => p.Key, StringComparer.Ordinal))
+                {
+                    output.AppendLine($"struct DmHandleTable_{name} {{ uint n; ulong seen; array<{element}, 1> e; }};");
+                }
                 output.AppendLine("struct spvDescriptorSetBuffer0\n{");
                 foreach (BufferDefinition buffer in _buffers.Values.OrderBy(b => !_parameters.Properties.ConstantBuffers.ContainsKey(b.Binding)).ThenBy(b => b.Binding))
                 {
@@ -144,7 +159,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 foreach (var ((binding, part), (type, name)) in _images)
                 {
-                    resources.Add(new(resources.Count, binding, name, type, part == 0 && _atomicImages.Contains(binding)));
+                    resources.Add(new(resources.Count, binding, name, type, part == 0 && _atomicImages.Contains(binding),
+                        _handleTableElements.GetValueOrDefault(name)));
                 }
                 foreach (MetalArgument resource in resources)
                 {
@@ -507,11 +523,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 _preciseArithmetic["mod"] = "a - b * floor(precise::divide(a, b))";
                 return $"dm_mod({Arg(0)}, {Arg(1)})";
             }
+            if (inst == Instruction.SwizzleAdd && Stage != ShaderStage.Vertex)
+            {
+                _laneId = _swizzleAdd = true;
+                return ($"dm_swizzle_add({Arg(0)}, {Arg(1)}, {Unsigned(2)}, ctx.lane)", AggregateType.FP32);
+            }
             string expr = inst switch
             {
                 Instruction.Add when !fp32 => Wrap("+"),
                 Instruction.Subtract when !fp32 => Wrap("-"),
                 Instruction.Multiply when !fp32 => Wrap("*"),
+                Instruction.MultiplyHighS32 or Instruction.MultiplyHighU32 => $"mulhi({Arg(0)}, {Arg(1)})",
                 Instruction.Add => FloatArithmetic("add", "+"),
                 Instruction.Subtract => FloatArithmetic("sub", "-"),
                 Instruction.Multiply => FloatArithmetic("mul", "*"),
@@ -521,6 +543,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.Ddy when Stage == ShaderStage.Fragment => $"dfdy({As(op.GetSource(0), AggregateType.FP32)})",
                 Instruction.Negate => fp32 ? $"(-{Arg(0)})" : $"as_type<int>(0u - {As(op.GetSource(0), AggregateType.U32)})",
                 Instruction.FusedMultiplyAdd when fp32 => $"fma({Arg(0)}, {Arg(1)}, {Arg(2)})",
+                Instruction.HalfFusedMultiplyAdd => $"float(fma(half({Arg(0)}), half({Arg(1)}), half({Arg(2)})))",
                 Instruction.ConvertS32ToFP32 or Instruction.ConvertU32ToFP32 => $"float({Arg(0)})",
                 Instruction.ConvertFP32ToS32 => $"int({Arg(0)})",
                 Instruction.ConvertFP32ToU32 => $"uint({Arg(0)})",
@@ -552,12 +575,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.BitfieldReverse => $"as_type<int>(reverse_bits({Unsigned(0)}))",
                 Instruction.FindMSBU32 => $"(31 - int(clz({Arg(0)})))",
                 Instruction.BitCount => $"int(popcount({Unsigned(0)}))",
+                // Metal vertex functions use the same one-lane model as the legacy backend.
+                Instruction.Shuffle or Instruction.ShuffleDown or Instruction.ShuffleUp or Instruction.ShuffleXor
+                    when Stage == ShaderStage.Vertex => Arg(0),
                 Instruction.Shuffle => $"simd_shuffle({Arg(0)}, ushort({Arg(1)}))",
                 Instruction.ShuffleDown => $"simd_shuffle_down({Arg(0)}, ushort({Arg(1)}))",
                 Instruction.ShuffleUp => $"simd_shuffle_up({Arg(0)}, ushort({Arg(1)}))",
                 Instruction.ShuffleXor => $"simd_shuffle_xor({Arg(0)}, ushort({Arg(1)}))",
-                Instruction.Ballot when Stage == ShaderStage.Compute && op.Index == 0 => $"uint((simd_vote::vote_t)simd_ballot({Arg(0)}))",
-                Instruction.Ballot when Stage == ShaderStage.Compute && op.Index is > 0 and < 4 => "0u",
+                Instruction.Ballot when Stage == ShaderStage.Vertex && op.Index == 0 => $"uint({Arg(0)})",
+                Instruction.Ballot when op.Index == 0 => $"uint((simd_vote::vote_t)simd_ballot({Arg(0)}))",
+                Instruction.Ballot when op.Index is > 0 and < 4 => "0u",
+                Instruction.VoteAll or Instruction.VoteAny when Stage == ShaderStage.Vertex => Arg(0),
+                Instruction.VoteAllEqual when Stage == ShaderStage.Vertex => "true",
+                Instruction.VoteAll when Stage != ShaderStage.Vertex => $"simd_all({Arg(0)})",
+                Instruction.VoteAny when Stage != ShaderStage.Vertex => $"simd_any({Arg(0)})",
+                Instruction.VoteAllEqual when Stage != ShaderStage.Vertex => $"(simd_all({Arg(0)}) || !simd_any({Arg(0)}))",
                 Instruction.ShiftLeft => Wrap("<<"),
                 Instruction.ShiftRightS32 or Instruction.ShiftRightU32 => Binary(">>"),
                 Instruction.CompareEqual => Compare("=="),
@@ -578,15 +610,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private (string, AggregateType) Load(AstOperation op)
         {
-            if (op.StorageKind is StorageKind.Input or StorageKind.Output && Stage != ShaderStage.Compute)
-            {
-                return StageIo(op, op.StorageKind == StorageKind.Output);
-            }
-            if (op.StorageKind == StorageKind.Input && op.SourcesCount == 1 &&
+            if (Stage != ShaderStage.Vertex && op.StorageKind == StorageKind.Input && op.SourcesCount == 1 &&
                 (IoVariable)Constant(op.GetSource(0)) == IoVariable.SubgroupLaneId)
             {
                 _laneId = true;
                 return ("ctx.lane", AggregateType.U32);
+            }
+            if (op.StorageKind is StorageKind.Input or StorageKind.Output && Stage != ShaderStage.Compute)
+            {
+                return StageIo(op, op.StorageKind == StorageKind.Output);
             }
             if (op.StorageKind == StorageKind.Input)
             {
@@ -689,6 +721,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     _vertexBuiltins.Add(builtin);
                     return ($"as_type<int>(ctx.{builtin})", AggregateType.S32);
                 }
+                if (io == IoVariable.SubgroupLaneId) return ("0u", AggregateType.U32);
+            }
+            if (Stage == ShaderStage.Vertex && !output && count == 2 &&
+                io is IoVariable.SubgroupEqMask or IoVariable.SubgroupGeMask or IoVariable.SubgroupGtMask or
+                    IoVariable.SubgroupLeMask or IoVariable.SubgroupLtMask)
+            {
+                string mask = io is IoVariable.SubgroupEqMask or IoVariable.SubgroupGeMask or IoVariable.SubgroupLeMask
+                    ? $"uint({As(op.GetSource(1), AggregateType.S32)} == 0)" : "0u";
+                return (mask, AggregateType.U32);
+            }
+            if (Stage == ShaderStage.Fragment && !output && io == IoVariable.ThreadKill && count == 1)
+            {
+                return ("simd_is_helper_thread()", AggregateType.Bool);
             }
             string name;
             string attribute;
@@ -737,6 +782,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         ("frontFacing", "front_facing", AggregateType.Bool),
                     (ShaderStage.Fragment, false, IoVariable.PointCoord, 2) =>
                         ("pointCoord", "point_coord", AggregateType.FP32 | AggregateType.Vector2),
+                    (ShaderStage.Fragment, false, IoVariable.BaryCoord, 2) =>
+                        ("baryCoord", "barycentric_coord, center_perspective", AggregateType.FP32 | AggregateType.Vector3),
+                    (ShaderStage.Fragment, false, IoVariable.BaryCoordNoPersp, 2) =>
+                        ("baryCoordNoPersp", "barycentric_coord, center_no_perspective", AggregateType.FP32 | AggregateType.Vector3),
                     _ => throw Unsupported($"{Stage} {(output ? "output" : "input")} {io}"),
                 };
             }
@@ -822,7 +871,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             var props = _parameters.Properties;
             var key = op.GetTextureSetAndBinding();
             TextureDefinition def = sampled ? props.Textures[key] : props.Images[key];
-            if (def.ArrayLength != 1 || props.BufferImageBiases.ContainsKey(key) || props.BufferTextureBiases.ContainsKey(key))
+            bool table = def.UniformHandleTable;
+            if ((def.ArrayLength != 1 && !table) || table && op.IsSeparate ||
+                props.BufferImageBiases.ContainsKey(key) || props.BufferTextureBiases.ContainsKey(key))
             {
                 throw Unsupported("indexed or biased image resource");
             }
@@ -857,7 +908,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 (lodBias && (explicitLod || gather)) ||
                 (queryLod && (Stage != ShaderStage.Fragment || shadow || flags != TextureFlags.None || (uint)op.Index > 1)) ||
                 (multisample && (shape != SamplerType.Texture2D || shadow ||
-                    (!query && (op.Inst != Instruction.TextureSample || flags != (TextureFlags.IntCoords | TextureFlags.LodLevel))))) ||
+                    (!query && (op.Inst != Instruction.TextureSample || !fetch ||
+                        (flags & ~(TextureFlags.IntCoords | TextureFlags.LodLevel)) != 0)))) ||
                 ((shadow || cube) && fetch) ||
                 shape is not (SamplerType.Texture2D or SamplerType.Texture3D or SamplerType.TextureCube) ||
                 (type & ~(SamplerType.Mask | SamplerType.Array | SamplerType.Shadow | SamplerType.Multisample)) != 0 ||
@@ -868,23 +920,36 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             int dims = type.Dimensions;
+            int first = table ? 1 : 0;
+            if (op.SourcesCount < first) throw Unsupported("missing handle table index");
+            string Resource(int binding, int part, string name, string element)
+            {
+                string resource = $"ctx.resources->{name}";
+                if (table)
+                {
+                    _handleTableElements[name] = element;
+                    _images[(binding, part)] = ($"constant DmHandleTable_{name}*", name);
+                    return $"(&{resource}->e[0])[min({As(op.GetSource(0), AggregateType.U32)}, {resource}->n)]";
+                }
+                _images[(binding, part)] = (element, name);
+                return resource;
+            }
             string textureType = $"{(shadow ? "depth" : "texture")}{(cube ? "cube" : $"{dims}d")}{(multisample ? "_ms" : "")}{(array ? "_array" : "")}";
             if (query)
             {
-                _images[(def.Binding, 0)] = ($"{textureType}<float, access::{(multisample ? "read" : "sample")}>", def.Name);
-                string texture = $"ctx.resources->{def.Name}";
+                string texture = Resource(def.Binding, 0, def.Name, $"{textureType}<float, access::{(multisample ? "read" : "sample")}>");
                 if (multisample && op.Index == 3) throw Unsupported("multisample mip count");
                 if (op.Index == 3) return ($"as_type<int>({texture}.get_num_mip_levels())", AggregateType.S32);
                 int sizeDims = cube ? 2 : dims;
                 if (array && op.Index == sizeDims) return ($"as_type<int>({texture}.get_array_size())", AggregateType.S32);
-                if ((uint)op.Index >= sizeDims || (!multisample && op.SourcesCount != 1)) throw Unsupported("texture size query operands");
-                string lod = multisample ? "" : As(op.GetSource(0), AggregateType.U32);
+                if ((uint)op.Index >= sizeDims || (!multisample && op.SourcesCount != first + 1)) throw Unsupported("texture size query operands");
+                string lod = multisample ? "" : As(op.GetSource(first), AggregateType.U32);
                 string dimension = op.Index switch { 0 => "width", 1 => "height", _ => "depth" };
                 return ($"as_type<int>({texture}.get_{dimension}({lod}))", AggregateType.S32);
             }
-            int referenceIndex = dims + (array && !queryLod ? 1 : 0);
+            int referenceIndex = first + dims + (array && !queryLod ? 1 : 0);
             int lodIndex = referenceIndex + (shadow ? 1 : 0);
-            int offsetIndex = lodIndex + (explicitLod ? 1 : 0);
+            int offsetIndex = lodIndex + (multisample || explicitLod ? 1 : 0);
             int biasIndex = offsetIndex + (offsets ? dims * 4 : offset ? dims : 0);
             int componentIndex = biasIndex + (lodBias ? 1 : 0);
             int expected = componentIndex + (gather ? 1 : 0);
@@ -906,12 +971,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 _imageAccess[def.Binding] = used;
                 access = used.Read && used.Write ? "read_write" : used.Write ? "write" : "read";
             }
-            _images[(def.Binding, 0)] = ($"{textureType}<{TypeName(element)}, access::{access}>", def.Name);
-
-            string image = $"ctx.resources->{def.Name}";
+            string image = Resource(def.Binding, 0, def.Name, $"{textureType}<{TypeName(element)}, access::{access}>");
             AggregateType coordType = !sampled || fetch ? AggregateType.U32 : AggregateType.FP32;
-            string coord = $"{TypeName(coordType)}{dims}({string.Join(", ", Enumerable.Range(0, dims).Select(i => As(op.GetSource(i), coordType)))})";
-            string layer = array && !queryLod ? $", {As(op.GetSource(dims), AggregateType.U32)}" : "";
+            string coord = $"{TypeName(coordType)}{dims}({string.Join(", ", Enumerable.Range(first, dims).Select(i => As(op.GetSource(i), coordType)))})";
+            string layer = array && !queryLod ? $", {As(op.GetSource(first + dims), AggregateType.U32)}" : "";
             string OffsetAt(int index) =>
                 $"int{dims}({string.Join(", ", Enumerable.Range(index, dims).Select(i => As(op.GetSource(i), AggregateType.S32)))})";
             string delta = offset ? OffsetAt(offsetIndex) : "int2(0)";
@@ -925,7 +988,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             string expr;
             if (!sampled || fetch)
             {
-                string lod = explicitLod ? $", {As(op.GetSource(lodIndex), AggregateType.U32)}" : "";
+                string lod = multisample || explicitLod ? $", {As(op.GetSource(lodIndex), AggregateType.U32)}" : "";
                 if (offset) coord = $"({coord} + as_type<uint2>({delta}))";
                 expr = $"{image}.read({coord}{layer}{lod})";
             }
@@ -947,14 +1010,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 {
                     throw Unsupported("sampled texture without a sampler");
                 }
-                _images[(samplerBinding, part)] = ("sampler", samplerName);
+                string samplerResource = Resource(samplerBinding, part, samplerName, "sampler");
                 if (queryLod)
                 {
                     string method = op.Index == 0 ? "calculate_clamped_lod" : "calculate_unclamped_lod";
-                    return ($"{image}.{method}(ctx.resources->{samplerName}, {coord})", AggregateType.FP32);
+                    return ($"{image}.{method}({samplerResource}, {coord})", AggregateType.FP32);
                 }
                 string safeCoords = $"select({coord}, float{dims}(0.0f), {IsNan(coord, $"uint{dims}")})";
-                string args = $"ctx.resources->{samplerName}, {safeCoords}{layer}";
+                string args = $"{samplerResource}, {safeCoords}{layer}";
                 if (gather)
                 {
                     if (op.GetSource(componentIndex) is not AstOperand { Type: OperandType.Constant, Value: >= 0 and <= 3 } component)

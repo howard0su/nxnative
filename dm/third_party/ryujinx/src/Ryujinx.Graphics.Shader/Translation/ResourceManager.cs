@@ -719,7 +719,9 @@ namespace Ryujinx.Graphics.Shader.Translation
                 $"{_stagePrefix}_{nameSuffix}",
                 meta.Type,
                 info.Format,
-                meta.UsageFlags);
+                meta.UsageFlags,
+                !isImage && !separate && arrayLength >= 33 && cbufSlot is >= 3 and <= 16 &&
+                    TextureHandle.UnpackOffsets(handle).Item3 == TextureHandleType.CombinedSampler);
 
             if (isImage)
             {
@@ -818,7 +820,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 }
 
                 Properties.AddOrUpdateTexture(new TextureDefinition(
-                    definition.Set, definition.Binding, definition.ArrayLength, definition.Separate, definition.Name, definition.Type | SamplerType.Array, definition.Format, definition.Flags));
+                    definition.Set, definition.Binding, definition.ArrayLength, definition.Separate, definition.Name, definition.Type | SamplerType.Array,
+                    definition.Format, definition.Flags, definition.UniformHandleTable));
 
                 foreach ((TextureInfo info, TextureMeta meta) in new List<KeyValuePair<TextureInfo, TextureMeta>>(_usedTextures))
                 {
