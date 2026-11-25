@@ -9,7 +9,7 @@
 //           "arch": "sm86" for Ampere code (NVN2, Switch 2: a 0x80-byte SPH and 128-bit instructions; absent = Maxwell),
 //           "tex": { "slot": "2d|2darray|cube|cubearray|3d|buffer|1d|1darray|2dms|2dmsarray", ... }, "img": { "slot": { "type", "fmt" } },
 //           "attr": { "location": "float|sint|uint" }, "fout": { "target": "float|sint|uint" }, "local": [x, y, z] }]
-//   Output: <key>.spv (or <key>.metal with the experimental backend="metal" compute option) and <key>.res.json (offsets of storage buffer slots in c0, etc.;
+//   Output: <key>.spv (or <key>.metal with the experimental backend="metal" option) and <key>.res.json (offsets of storage buffer slots in c0, etc.;
 //           "fetch1d": the texture slots read by 1D integer fetches translated as wrapped 2D reads, see RecordTexelFetch1D;
 //           a texture's or an image's "tbx": a buffer texture's or buffer image's index in the offset table, TranslationFlags.MetalBufferImageBias)
 using Ryujinx.Common.Memory;
@@ -231,9 +231,9 @@ static partial class SwshXlate
                     string backend => throw new ArgumentException($"Unknown shader backend '{backend}'."),
                 };
                 bool geometry = job["geometry_topology"] != null;
-                if (target == TargetLanguage.Metal && ((string)job["stage"] != "cs" || geometry || rt != null))
+                if (target == TargetLanguage.Metal && ((string)job["stage"] is not ("cs" or "vs" or "ps") || geometry || rt != null))
                 {
-                    throw new NotSupportedException("Direct Metal only supports ordinary compute jobs.");
+                    throw new NotSupportedException("Direct Metal only supports ordinary compute, vertex and fragment jobs.");
                 }
                 TranslatorContext Context(Accessor accessor) => rt == null
                     ? Translator.CreateContext(0, accessor, new TranslationOptions(target, TargetApi.Vulkan, flags))

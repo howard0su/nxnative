@@ -200,6 +200,42 @@ static class Program
         File.WriteAllText(Path.Combine(directory, "direct_textures.metal"), MetalGenerator.Generate(info, parameters));
     }
 
+    static void GenerateGraphics(string directory, ShaderStage stage)
+    {
+        Accessor accessor = new();
+        AttributeUsage usage = new(accessor);
+        bool vertex = stage == ShaderStage.Vertex;
+        GpuGraphicsState state = new(false, InputTopology.Triangles, false, TessPatchType.Triangles, TessSpacing.EqualSpacing,
+            false, false, false, false, false, 1f, AlphaTestOp.Always, 0f, default, false, default, false, false, true, false);
+        var interpolation = new ImapPixelType[32];
+        interpolation[0] = new(PixelImap.ScreenLinear, PixelImap.Unused, PixelImap.Unused, PixelImap.Unused);
+        ShaderDefinitions definitions = new(stage, state, false, 0, OutputTopology.TriangleStrip, 0,
+            interpolation, 0, false, false, false, 0, null);
+        ResourceManager resources = new(stage, accessor, new ResourceReservations(false, false));
+        EmitterContext main = new();
+        if (vertex)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                Operand component = main.Load(StorageKind.Input, IoVariable.UserDefined, null, Const(0), Const(i));
+                main.Store(StorageKind.Output, IoVariable.Position, null, Const(i), component);
+            }
+            main.Store(StorageKind.Output, IoVariable.UserDefined, null, Const(0), Const(0), ConstF(0.25f));
+        }
+        else
+        {
+            Operand value = main.Load(StorageKind.Input, IoVariable.UserDefined, null, Const(0), Const(0));
+            main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(0), value);
+            main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(3), ConstF(1f));
+        }
+        main.Return();
+        StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],
+            usage, definitions, resources, TargetLanguage.Metal, false);
+        HostCapabilities capabilities = new(false, false, false, false, false, false, false, false, false, false, false);
+        CodeGenParameters parameters = new(usage, definitions, resources.Properties, capabilities, accessor, TargetApi.Vulkan);
+        File.WriteAllText(Path.Combine(directory, vertex ? "direct_vs.metal" : "direct_ps.metal"), MetalGenerator.Generate(info, parameters));
+    }
+
     static int Main(string[] args)
     {
         try
@@ -209,6 +245,8 @@ static class Program
             Generate(args[0], "direct_optimized", false, TargetLanguage.Metal);
             Generate(args[0], "direct_debug", true, TargetLanguage.Metal);
             GenerateTextures(args[0]);
+            GenerateGraphics(args[0], ShaderStage.Vertex);
+            GenerateGraphics(args[0], ShaderStage.Fragment);
             return 0;
         }
         catch (Exception error)

@@ -17,6 +17,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedDictionary<(int Binding, int Part), (string Type, string Name)> _images = new();
         private readonly Dictionary<int, (bool Read, bool Write)> _imageAccess = new();
         private readonly SortedDictionary<int, MemoryDefinition> _shared = new();
+        private readonly SortedDictionary<string, (AggregateType Type, string Attribute)> _stageInputs = new(StringComparer.Ordinal);
+        private readonly SortedDictionary<string, (AggregateType Type, string Attribute)> _stageOutputs = new(StringComparer.Ordinal);
         private StringBuilder _body;
         private StructuredFunction _function;
         private bool _mayHaveReturned;
@@ -27,6 +29,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedSet<string> _boundedAtomics = new();
         private readonly SortedSet<string> _imageAdds = new();
         private bool _boundedUniform;
+        private ShaderStage Stage => _parameters.Definitions.Stage;
 
         private MetalGenerator(CodeGenParameters parameters, IReadOnlyList<StructuredFunction> functions)
         {
@@ -36,9 +39,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters)
         {
-            if (parameters.Definitions.Stage != ShaderStage.Compute)
+            if (parameters.Definitions.Stage is not (ShaderStage.Compute or ShaderStage.Vertex or ShaderStage.Fragment) ||
+                parameters.Definitions.TransformFeedbackEnabled)
             {
-                throw Unsupported("non-compute stages");
+                throw Unsupported("shader stage or transform feedback");
             }
 
             return new MetalGenerator(parameters, info.Functions).Generate();
@@ -121,6 +125,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (_threadId) args.Add("uint3 tid [[thread_position_in_threadgroup]]");
             if (_groupId) args.Add("uint3 gid [[threadgroup_position_in_grid]]");
             if (_laneId) args.Add("uint lane [[thread_index_in_simdgroup]]");
+            if (_stageInputs.Count != 0)
+            {
+                EmitInterface(output, "DmStageIn", _stageInputs);
+                args.Add("DmStageIn stageIn [[stage_in]]");
+            }
+            if (_stageOutputs.Count != 0) EmitInterface(output, "DmStageOut", _stageOutputs);
 
             output.AppendLine("struct DmContext\n{");
             List<string> state = new();
@@ -144,6 +154,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("    uint lane;");
                 state.Add("lane");
             }
+            if (_stageInputs.Count != 0)
+            {
+                output.AppendLine("    DmStageIn stageIn;");
+                state.Add("stageIn");
+            }
+            if (_stageOutputs.Count != 0)
+            {
+                output.AppendLine("    DmStageOut stageOut;");
+                state.Add("{}");
+            }
             long sharedBytes = 0;
             foreach (var (id, memory) in _shared)
             {
@@ -160,16 +180,42 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             ShaderDefinitions def = _parameters.Definitions;
-            int threads = checked(def.ComputeLocalSizeX * def.ComputeLocalSizeY * def.ComputeLocalSizeZ);
-            output.AppendLine($"[[max_total_threads_per_threadgroup({threads})]]");
-            output.AppendLine($"kernel void main0({string.Join(", ", args)})");
+            if (Stage == ShaderStage.Compute)
+            {
+                int threads = checked(def.ComputeLocalSizeX * def.ComputeLocalSizeY * def.ComputeLocalSizeZ);
+                output.AppendLine($"[[max_total_threads_per_threadgroup({threads})]]");
+            }
+            if (Stage == ShaderStage.Vertex && !_stageOutputs.ContainsKey("position")) throw Unsupported("vertex shader without position");
+            string qualifier = Stage switch { ShaderStage.Vertex => "vertex", ShaderStage.Fragment => "fragment", _ => "kernel" };
+            string returnType = _stageOutputs.Count == 0 ? "void" : "DmStageOut";
+            if (_stageOutputs.Count != 0)
+            {
+                output.AppendLine("inline void dm_stage_body(thread DmContext& ctx)");
+                output.AppendLine("{").Append(bodies[0]).AppendLine("}");
+            }
+            string earlyTests = Stage == ShaderStage.Fragment && def.EarlyZForce ? " [[early_fragment_tests]]" : "";
+            output.AppendLine($"{qualifier} {returnType} main0({string.Join(", ", args)}){earlyTests}");
             output.AppendLine("{");
             foreach (var (id, memory) in _shared)
             {
                 output.AppendLine($"    threadgroup {TypeName(memory.Type & AggregateType.ElementTypeMask)} shared{id}[{memory.ArrayLength}];");
             }
             output.AppendLine($"    DmContext ctx = {{{string.Join(", ", state)}}};");
+            if (_stageOutputs.Count != 0)
+            {
+                return output.AppendLine("    dm_stage_body(ctx);").AppendLine("    return ctx.stageOut;").AppendLine("}").ToString();
+            }
             return output.Append(bodies[0]).AppendLine("}").ToString();
+        }
+
+        private static void EmitInterface(StringBuilder output, string name, SortedDictionary<string, (AggregateType Type, string Attribute)> fields)
+        {
+            output.AppendLine($"struct {name}\n{{");
+            foreach (var (field, (type, attribute)) in fields)
+            {
+                output.AppendLine($"    {TypeName(type)} {field} [[{attribute}]];");
+            }
+            output.AppendLine("};");
         }
 
         private string Signature(int index)
@@ -254,14 +300,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     Line(depth, $"return {As(op.GetSource(0), _function.ReturnType)};");
                     break;
                 case Instruction.Barrier:
-                    if (!_parameters.HostCapabilities.SupportsShaderBarrierDivergence &&
+                    if (Stage != ShaderStage.Compute || !_parameters.HostCapabilities.SupportsShaderBarrierDivergence &&
                         (depth != 1 || _mayHaveReturned || _function != _functions[0]))
                     {
                         throw Unsupported("potentially divergent threadgroup barrier");
                     }
                     Line(depth, "threadgroup_barrier(mem_flags::mem_threadgroup);");
                     break;
-                case Instruction.SubgroupBarrier:
+                case Instruction.SubgroupBarrier when Stage == ShaderStage.Compute:
                     Line(depth, "simdgroup_barrier(mem_flags::mem_threadgroup);");
                     break;
                 case Instruction.SubgroupMemoryBarrier:
@@ -289,6 +335,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     break;
                 case Instruction.LoopContinue:
                     Line(depth, "continue;");
+                    break;
+                case Instruction.Discard when Stage == ShaderStage.Fragment:
+                    Line(depth, "discard_fragment();");
+                    break;
+                case Instruction.Store when op.StorageKind == StorageKind.Output && Stage != ShaderStage.Compute:
+                    var (target, componentType) = StageIo(op, true);
+                    Line(depth, $"{target} = {As(op.GetSource(op.SourcesCount - 1), componentType)};");
                     break;
                 case Instruction.Store when op.StorageKind == StorageKind.SharedMemory:
                     (string shared, AggregateType sharedType) = Shared(op, 3);
@@ -402,8 +455,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.ShuffleDown => $"simd_shuffle_down({Arg(0)}, ushort({Arg(1)}))",
                 Instruction.ShuffleUp => $"simd_shuffle_up({Arg(0)}, ushort({Arg(1)}))",
                 Instruction.ShuffleXor => $"simd_shuffle_xor({Arg(0)}, ushort({Arg(1)}))",
-                Instruction.Ballot when op.Index == 0 => $"uint((simd_vote::vote_t)simd_ballot({Arg(0)}))",
-                Instruction.Ballot when op.Index is > 0 and < 4 => "0u",
+                Instruction.Ballot when Stage == ShaderStage.Compute && op.Index == 0 => $"uint((simd_vote::vote_t)simd_ballot({Arg(0)}))",
+                Instruction.Ballot when Stage == ShaderStage.Compute && op.Index is > 0 and < 4 => "0u",
                 Instruction.ShiftLeft => Wrap("<<"),
                 Instruction.ShiftRightS32 or Instruction.ShiftRightU32 => Binary(">>"),
                 Instruction.CompareEqual => Compare("=="),
@@ -424,6 +477,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private (string, AggregateType) Load(AstOperation op)
         {
+            if (op.StorageKind is StorageKind.Input or StorageKind.Output && Stage != ShaderStage.Compute)
+            {
+                return StageIo(op, op.StorageKind == StorageKind.Output);
+            }
             if (op.StorageKind == StorageKind.Input && op.SourcesCount == 1 &&
                 (IoVariable)Constant(op.GetSource(0)) == IoVariable.SubgroupLaneId)
             {
@@ -501,6 +558,60 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 return ($"dm_uniform_read({words}, {vec}, {elem}, {bytes}, {buffer.Type.Fields[0].ArrayLength}u)", AggregateType.U32);
             }
             throw Unsupported($"{op.Inst} ({op.StorageKind})");
+        }
+
+        private (string, AggregateType) StageIo(AstOperation op, bool output)
+        {
+            var defs = _parameters.Definitions;
+            IoVariable io = (IoVariable)Constant(op.GetSource(0));
+            int count = op.SourcesCount - (op.Inst == Instruction.Store ? 1 : 0);
+            string name;
+            string attribute;
+            AggregateType type;
+            if (io == IoVariable.UserDefined && count == 3 && defs.HasPerLocationInputOrOutput(io, output))
+            {
+                int location = Constant(op.GetSource(1));
+                if ((uint)location >= 32) throw Unsupported("stage attribute location");
+                name = $"v{location}";
+                type = defs.GetUserDefinedType(location, output);
+                attribute = Stage == ShaderStage.Vertex && !output ? $"attribute({location})" : $"user(locn{location})";
+                if (Stage == ShaderStage.Fragment && !output)
+                {
+                    attribute += defs.ImapTypes[location].GetFirstUsedType() switch
+                    {
+                        PixelImap.Constant => ", flat",
+                        PixelImap.ScreenLinear => ", center_no_perspective",
+                        _ => ", center_perspective",
+                    };
+                }
+            }
+            else if (Stage == ShaderStage.Fragment && output && io == IoVariable.FragmentOutputColor && count == 3)
+            {
+                int location = Constant(op.GetSource(1));
+                if ((uint)location >= 8) throw Unsupported("fragment color location");
+                name = $"color{location}";
+                attribute = $"color({location})";
+                type = defs.GetFragmentOutputColorType(location);
+            }
+            else
+            {
+                (name, attribute, type) = (Stage, output, io, count) switch
+                {
+                    (ShaderStage.Vertex, true, IoVariable.Position, 2) or
+                    (ShaderStage.Fragment, false, IoVariable.FragmentCoord, 2) =>
+                        ("position", "position", AggregateType.FP32 | AggregateType.Vector4),
+                    (ShaderStage.Fragment, true, IoVariable.FragmentOutputDepth, 1) =>
+                        ("depth", "depth(any)", AggregateType.FP32),
+                    (ShaderStage.Fragment, false, IoVariable.FrontFacing, 1) =>
+                        ("frontFacing", "front_facing", AggregateType.Bool),
+                    _ => throw Unsupported($"{Stage} {(output ? "output" : "input")} {io}"),
+                };
+            }
+            (output ? _stageOutputs : _stageInputs)[name] = (type, attribute);
+            string value = $"ctx.{(output ? "stageOut" : "stageIn")}.{name}";
+            AggregateType element = type & AggregateType.ElementTypeMask;
+            if (type != element) value += $"[{As(op.GetSource(count - 1), AggregateType.S32)}]";
+            return (value, element);
         }
 
         private (string, AggregateType) LoadSupport(AstOperation op, BufferDefinition buffer, int field)
@@ -681,14 +792,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 else
                 {
-                    string lod = explicitLod ? As(op.GetSource(lodIndex), AggregateType.FP32) : "0.0f";
+                    string lod = explicitLod ? $", level({As(op.GetSource(lodIndex), AggregateType.FP32)})" :
+                        Stage == ShaderStage.Fragment ? "" : ", level(0.0f)";
                     if (shadow)
                     {
                         string reference = As(op.GetSource(referenceIndex), AggregateType.FP32);
-                        return ($"{image}.sample_compare({args}, {reference}, level({lod}))", AggregateType.FP32);
+                        return ($"{image}.sample_compare({args}, {reference}{lod})", AggregateType.FP32);
                     }
                     string offsetArg = offset ? $", {delta}" : "";
-                    expr = $"{image}.sample({args}, level({lod}){offsetArg})";
+                    expr = $"{image}.sample({args}{lod}{offsetArg})";
                 }
             }
 

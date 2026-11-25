@@ -32,9 +32,9 @@ class MetalCodeGen(unittest.TestCase):
     def test_unsupported_stage_has_no_fallback(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            result = self.translate(root, 'metal', stage='vs')
+            result = self.translate(root, 'metal', stage='gs')
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('Direct Metal only supports ordinary compute jobs', result.stderr)
+            self.assertIn('Direct Metal only supports ordinary compute, vertex and fragment jobs', result.stderr)
             self.assertFalse((root / 'metal.spv').exists())
             self.assertFalse((root / 'metal.metal').exists())
 

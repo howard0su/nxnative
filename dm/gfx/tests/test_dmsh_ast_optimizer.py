@@ -60,14 +60,36 @@ class AstOptimizer(unittest.TestCase):
     def test_call_lvalues_and_effects_produce_valid_spirv(self):
         self.cross_modes()
 
+    @unittest.skipUnless(platform.system() == 'Darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_direct_graphics_interfaces(self):
+        sys.path.insert(0, str(HERE.parent / 'tools'))
+        import dmsh_chain
+        for stage in ('vs', 'ps'):
+            source = self.work / f'direct_{stage}.metal'
+            self.run_checked([*dmsh_chain.mac_metal(), str(source), '-o', str(source.with_suffix('.air'))])
+            self.run_checked(['xcrun', '-sdk', 'macosx', 'metallib', str(source.with_suffix('.air')),
+                              '-o', str(source.with_suffix('.metallib'))])
+        if os.environ.get('DMSH_TEST_GPU') == '1':
+            executable = self.build_gpu_runner()
+            result = subprocess.run([str(executable), str(self.work), 'graphics'], capture_output=True, text=True,
+                                    env=dict(os.environ, MTL_DEBUG_LAYER='1'))
+            if result.returncode == 77:
+                self.skipTest('no Metal device')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def build_gpu_runner(self):
+        executable = self.work / 'gpu'
+        if not executable.exists():
+            self.run_checked(['clang', '-O1', '-Wall', '-Wextra', '-Werror', '-fobjc-arc', str(FIXTURE / 'gpu.m'),
+                              '-framework', 'Foundation', '-framework', 'Metal', '-o', str(executable)])
+        return executable
+
     @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1', 'set DMSH_TEST_GPU=1 for Metal execution')
     def test_call_results_and_memory_order_on_gpu(self):
         if platform.system() != 'Darwin' or not shutil.which('clang'):
             self.skipTest('needs macOS, clang and a Metal device')
         self.cross_modes()
-        executable = self.work / 'gpu'
-        self.run_checked(['clang', '-O1', '-Wall', '-Wextra', '-Werror', '-fobjc-arc', str(FIXTURE / 'gpu.m'),
-                          '-framework', 'Foundation', '-framework', 'Metal', '-o', str(executable)])
+        executable = self.build_gpu_runner()
         result = subprocess.run([str(executable), str(self.work)], capture_output=True, text=True,
                                 env=dict(os.environ, MTL_DEBUG_LAYER='1'))
         if result.returncode == 77:

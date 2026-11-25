@@ -4,10 +4,54 @@
 #include <stdint.h>
 #include <string.h>
 
+static int graphics(id<MTLDevice> device, NSString *directory) {
+    NSError *error = nil;
+    MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
+    for (NSString *stage in @[@"vs", @"ps"]) {
+        NSString *file = [NSString stringWithFormat:@"direct_%@.metallib", stage];
+        NSURL *url = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:file]];
+        id<MTLLibrary> library = [device newLibraryWithURL:url error:&error];
+        if (!library) { fprintf(stderr, "%s\n", error.description.UTF8String); return 2; }
+        id<MTLFunction> function = [library newFunctionWithName:@"main0"];
+        if ([stage isEqualToString:@"vs"]) pipelineDesc.vertexFunction = function;
+        else pipelineDesc.fragmentFunction = function;
+    }
+    MTLVertexDescriptor *vertex = [MTLVertexDescriptor vertexDescriptor];
+    vertex.attributes[0].format = MTLVertexFormatFloat4;
+    vertex.layouts[0].stride = 4 * sizeof(float);
+    pipelineDesc.vertexDescriptor = vertex;
+    pipelineDesc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
+    if (!pipeline) { fprintf(stderr, "%s\n", error.description.UTF8String); return 2; }
+    MTLTextureDescriptor *targetDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                        width:1 height:1 mipmapped:NO];
+    targetDesc.usage = MTLTextureUsageRenderTarget;
+    targetDesc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> target = [device newTextureWithDescriptor:targetDesc];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
+    const float positions[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setVertexBytes:positions length:sizeof positions atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
+    if (command.error) { fprintf(stderr, "%s\n", command.error.description.UTF8String); return 2; }
+    uint8_t rgba[4];
+    [target getBytes:rgba bytesPerRow:sizeof rgba fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+    printf("direct graphics RGBA: %u %u %u %u\n", rgba[0], rgba[1], rgba[2], rgba[3]);
+    return rgba[0] != 64 || rgba[1] != 0 || rgba[2] != 0 || rgba[3] != 255;
+}
+
 int main(int argc, const char **argv) { @autoreleasepool {
-    if (argc != 2) return 2;
+    if (argc != 2 && !(argc == 3 && strcmp(argv[2], "graphics") == 0)) return 2;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) return 77;
+    if (argc == 3) return graphics(device, @(argv[1]));
     id<MTLCommandQueue> queue = [device newCommandQueue];
     enum { GUARD = 16, WORDS = 64 };
     uint32_t initial[WORDS], expected[WORDS];
