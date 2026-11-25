@@ -36,6 +36,7 @@ static class Program
         ResourceManager resources = new(ShaderStage.Compute, accessor, new ResourceReservations(false, false));
         resources.Properties.AddOrUpdateStorageBuffer(new BufferDefinition(BufferLayout.Std430, 0, 1, "test_data",
             new StructureType([new(AggregateType.Array | AggregateType.U32, "words", 0)])));
+        int shared = resources.Properties.AddSharedMemory(new MemoryDefinition("test_shared", AggregateType.Array | AggregateType.U32, 4));
 
         EmitterContext main = new(), outer = new(), inner = new(), effect = new();
         Operand result = Local(), output = Local(), unusedOutput = Local();
@@ -59,6 +60,10 @@ static class Program
         Operand unsigned = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(12));
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(8), main.FPMaximum(other, main.FPTruncate(fp)));
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(9), main.IConvertU32ToFP32(unsigned));
+        Operand bits = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(13));
+        main.Store(StorageKind.SharedMemory, Const(shared), Const(2), main.BitfieldExtractU32(bits, Const(8), Const(12)));
+        main.Barrier();
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(14), main.Load(StorageKind.SharedMemory, Const(shared), Const(2)));
         main.Return();
 
         // Forward formal input values through another by-reference call. Its

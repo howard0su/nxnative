@@ -15,6 +15,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     initial[GUARD + 10] = 0x40700000u; // 3.75f
     initial[GUARD + 11] = 0xc0000000u; // -2.0f
     initial[GUARD + 12] = 0x80000000u;
+    initial[GUARD + 13] = 0x87654321u;
     memcpy(expected, initial, sizeof expected);
     // Independent arithmetic/memory model of Program.cs, not generated-source matching.
     expected[GUARD] = 6 * (3 + 4);
@@ -27,6 +28,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     expected[GUARD + 7] = initial[GUARD + 7] + 5;
     expected[GUARD + 8] = 0x40400000u; // max(-2, trunc(3.75))
     expected[GUARD + 9] = 0x4f000000u; // float(2^31)
+    expected[GUARD + 14] = 0x543u;
 
     unsigned failures = 0;
     for (NSString *mode in @[@"optimized", @"debug"]) {

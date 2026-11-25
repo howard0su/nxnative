@@ -14,8 +14,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly IReadOnlyList<StructuredFunction> _functions;
         private readonly Dictionary<AstOperand, string> _locals = new();
         private readonly Dictionary<int, BufferDefinition> _buffers = new();
+        private readonly SortedDictionary<int, MemoryDefinition> _shared = new();
         private StringBuilder _body;
         private StructuredFunction _function;
+        private bool _mayHaveReturned;
         private bool _threadId;
         private bool _groupId;
         private bool _boundedRead;
@@ -41,6 +43,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         {
             _body = new();
             _function = function;
+            _mayHaveReturned = false;
             _locals.Clear();
             foreach (AstOperand local in function.Locals)
             {
@@ -107,6 +110,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("    uint3 gid;");
                 state.Add("gid");
             }
+            long sharedBytes = 0;
+            foreach (var (id, memory) in _shared)
+            {
+                sharedBytes += (long)memory.ArrayLength * memory.Type.GetSizeInBytes();
+                output.AppendLine($"    threadgroup {TypeName(memory.Type & AggregateType.ElementTypeMask)}* shared{id};");
+                state.Add($"shared{id}");
+            }
+            if (sharedBytes > 32768) throw Unsupported("threadgroup memory beyond 32 KiB");
             output.AppendLine("};");
             for (int i = 1; i < _functions.Count; i++) output.AppendLine(Signature(i) + ";");
             for (int i = 1; i < _functions.Count; i++)
@@ -119,6 +130,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             output.AppendLine($"[[max_total_threads_per_threadgroup({threads})]]");
             output.AppendLine($"kernel void main0({string.Join(", ", args)})");
             output.AppendLine("{");
+            foreach (var (id, memory) in _shared)
+            {
+                output.AppendLine($"    threadgroup {TypeName(memory.Type & AggregateType.ElementTypeMask)} shared{id}[{memory.ArrayLength}];");
+            }
             output.AppendLine($"    DmContext ctx = {{{string.Join(", ", state)}}};");
             return output.Append(bodies[0]).AppendLine("}").ToString();
         }
@@ -197,10 +212,23 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             switch (op.Inst)
             {
                 case Instruction.Return when op.SourcesCount == 0:
+                    _mayHaveReturned = true;
                     Line(depth, "return;");
                     break;
                 case Instruction.Return:
+                    _mayHaveReturned = true;
                     Line(depth, $"return {As(op.GetSource(0), _function.ReturnType)};");
+                    break;
+                case Instruction.Barrier:
+                    if (!_parameters.HostCapabilities.SupportsShaderBarrierDivergence &&
+                        (depth != 1 || _mayHaveReturned || _function != _functions[0]))
+                    {
+                        throw Unsupported("potentially divergent threadgroup barrier");
+                    }
+                    Line(depth, "threadgroup_barrier(mem_flags::mem_threadgroup);");
+                    break;
+                case Instruction.SubgroupBarrier:
+                    Line(depth, "simdgroup_barrier(mem_flags::mem_threadgroup);");
                     break;
                 case Instruction.Call:
                     Line(depth, $"{Call(op).Item1};");
@@ -213,6 +241,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     break;
                 case Instruction.LoopContinue:
                     Line(depth, "continue;");
+                    break;
+                case Instruction.Store when op.StorageKind == StorageKind.SharedMemory:
+                    (string shared, AggregateType sharedType) = Shared(op, 3);
+                    Line(depth, $"{shared} = {As(op.GetSource(2), sharedType)};");
                     break;
                 case Instruction.Store when op.StorageKind == StorageKind.StorageBuffer:
                     (string buffer, string index, int binding) = Storage(op, 4);
@@ -269,6 +301,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
             string Arg(int i) => As(op.GetSource(i), InstructionInfo.GetSrcVarType(op.Inst, i));
             string Binary(string symbol) => $"({Arg(0)} {symbol} {Arg(1)})";
+            string Unsigned(int i) => As(op.GetSource(i), AggregateType.U32);
             string Wrap(string symbol) => $"as_type<int>({As(op.GetSource(0), AggregateType.U32)} {symbol} {As(op.GetSource(1), AggregateType.U32)})";
             bool contract = _parameters.HostCapabilities.ReducedPrecision && !op.ForcePrecise;
             string expr = inst switch
@@ -289,6 +322,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.Floor when fp32 => $"floor({Arg(0)})",
                 Instruction.Ceiling when fp32 => $"ceil({Arg(0)})",
                 Instruction.Round when fp32 => $"rint({Arg(0)})",
+                Instruction.LogarithmB2 when fp32 => $"log2({Arg(0)})",
+                Instruction.ExponentB2 when fp32 => $"exp2({Arg(0)})",
+                Instruction.SquareRoot when fp32 => $"sqrt({Arg(0)})",
+                Instruction.ReciprocalSquareRoot when fp32 => $"rsqrt({Arg(0)})",
                 Instruction.Absolute when fp32 => $"fabs({Arg(0)})",
                 Instruction.Minimum or Instruction.MinimumU32 => $"{(fp32 ? "precise::min" : "min")}({Arg(0)}, {Arg(1)})",
                 Instruction.Maximum or Instruction.MaximumU32 => $"{(fp32 ? "precise::max" : "max")}({Arg(0)}, {Arg(1)})",
@@ -297,6 +334,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.BitwiseOr => Binary("|"),
                 Instruction.BitwiseExclusiveOr => Binary("^"),
                 Instruction.BitwiseNot => $"(~{Arg(0)})",
+                Instruction.BitfieldExtractS32 or Instruction.BitfieldExtractU32 => $"extract_bits({Arg(0)}, {Unsigned(1)}, {Unsigned(2)})",
+                Instruction.BitfieldInsert => $"as_type<int>(insert_bits({Unsigned(0)}, {Unsigned(1)}, {Unsigned(2)}, {Unsigned(3)}))",
+                Instruction.BitfieldReverse => $"as_type<int>(reverse_bits({Unsigned(0)}))",
                 Instruction.ShiftLeft => Wrap("<<"),
                 Instruction.ShiftRightS32 or Instruction.ShiftRightU32 => Binary(">>"),
                 Instruction.CompareEqual => Binary("=="),
@@ -340,6 +380,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 return ($"{buffer}[{index}]", AggregateType.U32);
             }
+            if (op.StorageKind == StorageKind.SharedMemory)
+            {
+                return Shared(op, 2);
+            }
             if (op.StorageKind == StorageKind.ConstantBuffer && op.SourcesCount == 4 && Constant(op.GetSource(1)) == 0)
             {
                 int binding = Constant(op.GetSource(0));
@@ -348,6 +392,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 return (UniformWord(binding, row, component), AggregateType.U32);
             }
             throw Unsupported($"{op.Inst} ({op.StorageKind})");
+        }
+
+        private (string, AggregateType) Shared(AstOperation op, int count)
+        {
+            if (op.SourcesCount != count) throw Unsupported("threadgroup memory access shape");
+            int id = Constant(op.GetSource(0));
+            MemoryDefinition memory = _parameters.Properties.SharedMemories[id];
+            AggregateType type = memory.Type & AggregateType.ElementTypeMask;
+            if (memory.Type != (AggregateType.Array | type) || memory.ArrayLength <= 0 || memory.ZeroInit)
+            {
+                throw Unsupported("threadgroup memory layout");
+            }
+            _shared[id] = memory;
+            return ($"ctx.shared{id}[{As(op.GetSource(1), AggregateType.S32)}]", type);
         }
 
         private string AtomicAdd(AstOperation op)
