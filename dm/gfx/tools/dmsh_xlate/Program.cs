@@ -9,7 +9,7 @@
 //           "arch": "sm86" for Ampere code (NVN2, Switch 2: a 0x80-byte SPH and 128-bit instructions; absent = Maxwell),
 //           "tex": { "slot": "2d|2darray|cube|cubearray|3d|buffer|1d|1darray|2dms|2dmsarray", ... }, "img": { "slot": { "type", "fmt" } },
 //           "attr": { "location": "float|sint|uint" }, "fout": { "target": "float|sint|uint" }, "local": [x, y, z] }]
-//   Output: <key>.spv and <key>.res.json (offsets of storage buffer slots in c0, etc.; decoding texture handle → slot number is done in the script that builds the metallib;
+//   Output: <key>.spv (or <key>.metal with the experimental backend="metal" compute option) and <key>.res.json (offsets of storage buffer slots in c0, etc.;
 //           "fetch1d": the texture slots read by 1D integer fetches translated as wrapped 2D reads, see RecordTexelFetch1D;
 //           a texture's or an image's "tbx": a buffer texture's or buffer image's index in the offset table, TranslationFlags.MetalBufferImageBias)
 using Ryujinx.Common.Memory;
@@ -224,11 +224,21 @@ static partial class SwshXlate
                     ((string)job["stage"] == "cs" ? TranslationFlags.Compute : 0) |
                     ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0);
                 RayTracingProgram rt = ReadRayTracingProgram(job["rt"] as JsonObject);
+                var target = (string)job["backend"] switch
+                {
+                    null or "spirv" => TargetLanguage.Spirv,
+                    "metal" => TargetLanguage.Metal,
+                    string backend => throw new ArgumentException($"Unknown shader backend '{backend}'."),
+                };
+                bool geometry = job["geometry_topology"] != null;
+                if (target == TargetLanguage.Metal && ((string)job["stage"] != "cs" || geometry || rt != null))
+                {
+                    throw new NotSupportedException("Direct Metal only supports ordinary compute jobs.");
+                }
                 TranslatorContext Context(Accessor accessor) => rt == null
-                    ? Translator.CreateContext(0, accessor, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags))
+                    ? Translator.CreateContext(0, accessor, new TranslationOptions(target, TargetApi.Vulkan, flags))
                     : Translator.CreateRayTracingContext(accessor, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags), rt);
                 var ctx = Context(acc);
-                bool geometry = job["geometry_topology"] != null;
                 ShaderProgram p = ctx.Translate(geometry);
                 Dictionary<int, SamplerType> imageTypes = null, textureTypes = null;
                 if (acc.ImageQueryGuessed && (imageTypes = acc.ImageTypesOf(p)).Count == 0) imageTypes = null;   // a query on an image handle went unanswered: again with the images' types (see Accessor)
@@ -239,7 +249,7 @@ static partial class SwshXlate
                     ctx = Context(acc);
                     p = ctx.Translate(geometry);
                 }
-                if (UsesFloat64(p.BinaryCode))   // Tears of the Kingdom 1.4.3: 30 shaders used double and failed in the Metal compiler
+                if (target == TargetLanguage.Spirv && UsesFloat64(p.BinaryCode))   // Tears of the Kingdom 1.4.3: 30 shaders used double and failed in the Metal compiler
                 {
                     job["softfloat64"] = true; acc = new Accessor(code, job, imageTypes, textureTypes);
                     ctx = Context(acc);
@@ -251,7 +261,14 @@ static partial class SwshXlate
                     var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
                     File.WriteAllBytes(Path.Combine(outDir, key + ".reader.spv"), reader.GenerateVertexPassthroughForCompute().BinaryCode);
                 }
-                File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), VertexCounterLowering.Apply(code, (string)job["stage"], p.BinaryCode, acc.Notes));
+                if (target == TargetLanguage.Metal)
+                {
+                    File.WriteAllText(Path.Combine(outDir, key + ".metal"), p.Code);
+                }
+                else
+                {
+                    File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), VertexCounterLowering.Apply(code, (string)job["stage"], p.BinaryCode, acc.Notes));
+                }
                 var res = new JsonObject
                 {
                     ["key"] = key, ["stage"] = (string)job["stage"], ["notes"] = new JsonArray(acc.Notes.ConvertAll(n => (JsonNode)n).ToArray()),
