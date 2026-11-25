@@ -97,6 +97,40 @@ static class Program
         }
     }
 
+    static void GenerateTextures(string directory)
+    {
+        Accessor accessor = new();
+        AttributeUsage usage = new(accessor);
+        ShaderDefinitions definitions = new(ShaderStage.Compute, 1, 1, 1);
+        ResourceManager resources = new(ShaderStage.Compute, accessor, new ResourceReservations(false, false));
+        resources.Properties.AddOrUpdateStorageBuffer(new BufferDefinition(BufferLayout.Std430, 0, 1, "test_data",
+            new StructureType([new(AggregateType.Array | AggregateType.U32, "words", 0)])));
+        resources.Properties.AddOrUpdateImage(new TextureDefinition(0, 10, 1, false, "test_image",
+            SamplerType.Texture2D, TextureFormat.R32Uint, TextureUsageFlags.ImageStore));
+        resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 20, "test_texture", SamplerType.Texture2D));
+
+        EmitterContext main = new();
+        Operand pixel = Local(), texel = Local(), sample = Local();
+        main.Add(new TextureOperation(Instruction.ImageLoad, SamplerType.Texture2D, TextureFormat.R32Uint,
+            TextureFlags.None, 0, 10, 1, [pixel], [Const(0), Const(0)]));
+        main.Add(new TextureOperation(Instruction.ImageStore, SamplerType.Texture2D, TextureFormat.R32Uint,
+            TextureFlags.None, 0, 10, 1, [], [Const(1), Const(0), main.IAdd(pixel, Const(13))]));
+        main.TextureSample(SamplerType.Texture2D, TextureFlags.IntCoords | TextureFlags.LodLevel,
+            new(0, 20), 1, [texel], [Const(1), Const(0), Const(0)]);
+        Operand x = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(2));
+        main.TextureSample(SamplerType.Texture2D, TextureFlags.LodLevel,
+            new(0, 20), 1, [sample], [x, ConstF(0.5f), ConstF(0.0f)]);
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(0), texel);
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(1), sample);
+        main.Return();
+
+        StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],
+            usage, definitions, resources, TargetLanguage.Metal, false);
+        HostCapabilities capabilities = new(false, false, false, false, false, false, false, false, false, false, false);
+        CodeGenParameters parameters = new(usage, definitions, resources.Properties, capabilities, accessor, TargetApi.Vulkan);
+        File.WriteAllText(Path.Combine(directory, "direct_textures.metal"), MetalGenerator.Generate(info, parameters));
+    }
+
     static int Main(string[] args)
     {
         try
@@ -105,6 +139,7 @@ static class Program
             Generate(args[0], "debug", true, TargetLanguage.Spirv);
             Generate(args[0], "direct_optimized", false, TargetLanguage.Metal);
             Generate(args[0], "direct_debug", true, TargetLanguage.Metal);
+            GenerateTextures(args[0]);
             return 0;
         }
         catch (Exception error)

@@ -92,6 +92,16 @@ class AstOptimizer(unittest.TestCase):
                 source = (self.work / f'{mode}.metal').read_text()
                 self.assertEqual(metal_kernel.run(source, 'main0', initial, 1, per_group=1, argument_buffer=True), expected)
 
+    @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1', 'set DMSH_TEST_GPU=1 for Metal execution')
+    def test_direct_image_and_texture_access_on_gpu(self):
+        if platform.system() != 'Darwin' or not shutil.which('clang'):
+            self.skipTest('needs macOS, clang and a Metal device')
+        sys.path.insert(0, str(HERE))
+        import metal_kernel
+        source = (self.work / 'direct_textures.metal').read_text()
+        self.assertEqual(metal_kernel.run(source, 'main0', [0, 0, 0x7fc00000], 1, per_group=1, texture_fixture=True),
+                         [0x3f400000, 0x3e800000, 0x7fc00000])
+
 
 if __name__ == '__main__':
     unittest.main()

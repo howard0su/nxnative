@@ -11,7 +11,7 @@ import dmsh_chain   # noqa: E402
 RUNNER = r'''#import <Metal/Metal.h>
 #include <stdio.h>
 #include <stdlib.h>
-// r <metallib> <function> <argument buffer 0|1|2> <threads> <threads per group> <words...>: the words are buffer 0 (or entry 0 of the argument buffer; mode 2 puts the sblen table at entry 0 and words at entry 1)
+// r <metallib> <function> <binding mode> <threads> <threads per group> <words...>
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
@@ -21,6 +21,7 @@ int main(int ac, char **av) { @autoreleasepool {
     for (int i = 0; i < n; i++) ((unsigned *)b.contents)[i] = (unsigned)strtoul(av[6 + i], 0, 16);
     id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
     [ce setComputePipelineState:ps];
+    id<MTLTexture> image = nil;
     if (mode) {
         id<MTLArgumentEncoder> ae = [f newArgumentEncoderWithBufferIndex:0];
         id<MTLBuffer> ab = [d newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared]; [ae setArgumentBuffer:ab offset:0];
@@ -30,23 +31,53 @@ int main(int ac, char **av) { @autoreleasepool {
             [ae setBuffer:sb offset:0 atIndex:0]; [ae setBuffer:b offset:0 atIndex:1];
             [ce useResource:sb usage:MTLResourceUsageRead];
         } else [ae setBuffer:b offset:0 atIndex:0];
+        if (mode == 3) {
+            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:2 height:1 mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            MTLRegion region = MTLRegionMake2D(0, 0, 2, 1);
+            image = [d newTextureWithDescriptor:desc];
+            const uint32_t pixels[] = {29, 100};
+            [image replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof pixels];
+            desc.pixelFormat = MTLPixelFormatR32Float;
+            desc.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> texture = [d newTextureWithDescriptor:desc];
+            const float texels[] = {0.25f, 0.75f};
+            [texture replaceRegion:region mipmapLevel:0 withBytes:texels bytesPerRow:sizeof texels];
+            MTLSamplerDescriptor *sampler = [MTLSamplerDescriptor new];
+            sampler.supportArgumentBuffers = YES;
+            [ae setTexture:image atIndex:1];
+            [ae setTexture:texture atIndex:2];
+            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:3];
+            [ce useResource:image usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            [ce useResource:texture usage:MTLResourceUsageRead];
+        }
         [ce setBuffer:ab offset:0 atIndex:0]; [ce useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     } else [ce setBuffer:b offset:0 atIndex:0];
     [ce dispatchThreads:MTLSizeMake(atoi(av[4]), 1, 1) threadsPerThreadgroup:MTLSizeMake(atoi(av[5]), 1, 1)]; [ce endEncoding]; [c commit]; [c waitUntilCompleted];
+    if (c.error) { puts(c.error.description.UTF8String); return 2; }
+    if (image) {
+        uint32_t pixels[2];
+        [image getBytes:pixels bytesPerRow:sizeof pixels fromRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0];
+        if (pixels[0] != 29 || pixels[1] != 42) {
+            fprintf(stderr, "image readback: %u %u (expected 29 42)\n", pixels[0], pixels[1]);
+            return 2;
+        }
+    }
     for (int i = 0; i < n; i++) printf("%08x%c", ((const unsigned *)b.contents)[i], i + 1 < n ? ' ' : '\n');
     return 0;
 } }
 '''
 
 
-def run(msl, function, words, threads, per_group=32, argument_buffer=False):
+def run(msl, function, words, threads, per_group=32, argument_buffer=False, texture_fixture=False):
     """words (ints) after threads run function of msl; argument_buffer: the function takes them as entry 0 of an argument buffer at index 0, as translated shaders do"""
     with tempfile.TemporaryDirectory() as w:
         w = Path(w); (w / 'k.metal').write_text(msl); (w / 'r.m').write_text(RUNNER)
         subprocess.run([*dmsh_chain.mac_metal(), str(w / 'k.metal'), '-o', str(w / 'k.air')], check=True, capture_output=True)   # the chain's flags: its deployment target is its language version
         subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True, capture_output=True)
         subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
-        mode = 2 if (argument_buffer and 'cp_c27' in msl) else int(argument_buffer)
+        mode = 3 if texture_fixture else 2 if (argument_buffer and 'cp_c27' in msl) else int(argument_buffer)
         out = subprocess.run([str(w / 'r'), str(w / 'k.metallib'), function, str(mode), str(threads), str(per_group), *(f'{x:08x}' for x in words)], capture_output=True, text=True)
         if out.returncode: raise AssertionError(out.stdout + out.stderr)
         return [int(x, 16) for x in out.stdout.split()]

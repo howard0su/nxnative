@@ -14,6 +14,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly IReadOnlyList<StructuredFunction> _functions;
         private readonly Dictionary<AstOperand, string> _locals = new();
         private readonly Dictionary<int, BufferDefinition> _buffers = new();
+        private readonly SortedDictionary<(int Binding, int Part), (string Type, string Name)> _images = new();
+        private readonly Dictionary<int, (bool Read, bool Write)> _imageAccess = new();
         private readonly SortedDictionary<int, MemoryDefinition> _shared = new();
         private StringBuilder _body;
         private StructuredFunction _function;
@@ -78,7 +80,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             List<string> args = new();
-            if (_buffers.Count != 0)
+            bool hasResources = _buffers.Count != 0 || _images.Count != 0;
+            if (hasResources)
             {
                 output.AppendLine("struct spvDescriptorSetBuffer0\n{");
                 int id = 0;
@@ -86,6 +89,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 {
                     string pointer = _parameters.Properties.ConstantBuffers.ContainsKey(buffer.Binding) ? "constant uint4*" : "device uint*";
                     output.AppendLine($"    {pointer} {buffer.Name} [[id({id++})]];");
+                }
+                foreach (var (type, name) in _images.Values)
+                {
+                    output.AppendLine($"    {type} {name} [[id({id++})]];");
                 }
                 output.AppendLine("};");
                 args.Add("constant spvDescriptorSetBuffer0& resources [[buffer(0)]]");
@@ -95,7 +102,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
             output.AppendLine("struct DmContext\n{");
             List<string> state = new();
-            if (_buffers.Count != 0)
+            if (hasResources)
             {
                 output.AppendLine("    constant spvDescriptorSetBuffer0* resources;");
                 state.Add("&resources");
@@ -236,6 +243,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.AtomicAdd when op.StorageKind == StorageKind.StorageBuffer:
                     Line(depth, $"{AtomicAdd(op)};");
                     break;
+                case Instruction.ImageStore:
+                    Line(depth, $"{Image((AstTextureOperation)op).Item1};");
+                    break;
                 case Instruction.LoopBreak:
                     Line(depth, "break;");
                     break;
@@ -287,6 +297,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 throw Unsupported($"precision of {op.Inst}");
             }
             if (inst == Instruction.Copy) return Expression(op.GetSource(0));
+            if (inst is Instruction.ImageLoad or Instruction.TextureSample) return Image((AstTextureOperation)op);
             if (inst == Instruction.Load) return Load(op);
             if (inst == Instruction.Call) return Call(op);
             if (inst == Instruction.AtomicAdd && op.StorageKind == StorageKind.StorageBuffer)
@@ -406,6 +417,96 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             _shared[id] = memory;
             return ($"ctx.shared{id}[{As(op.GetSource(1), AggregateType.S32)}]", type);
+        }
+
+        private (string, AggregateType) Image(AstTextureOperation op)
+        {
+            bool sampled = op.Inst == Instruction.TextureSample;
+            bool write = op.Inst == Instruction.ImageStore;
+            bool fetch = sampled && op.Flags.HasFlag(TextureFlags.IntCoords);
+            bool explicitLod = sampled && op.Flags.HasFlag(TextureFlags.LodLevel);
+            TextureFlags supported = sampled ? TextureFlags.IntCoords | TextureFlags.LodLevel : TextureFlags.None;
+            if ((op.Flags & ~supported) != 0 || op.Set != 0 ||
+                op.Type is not (SamplerType.Texture2D or SamplerType.Texture3D))
+            {
+                throw Unsupported($"{op.Inst} {op.Type} ({op.Flags})");
+            }
+
+            var props = _parameters.Properties;
+            var key = op.GetTextureSetAndBinding();
+            TextureDefinition def = sampled ? props.Textures[key] : props.Images[key];
+            if (def.ArrayLength != 1 || props.BufferImageBiases.ContainsKey(key) || props.BufferTextureBiases.ContainsKey(key))
+            {
+                throw Unsupported("indexed or biased image resource");
+            }
+
+            int dims = op.Type.Dimensions;
+            int expected = dims + (explicitLod ? 1 : 0);
+            if (write ? op.SourcesCount < dims || op.SourcesCount > dims + 4 : op.SourcesCount != expected)
+            {
+                throw Unsupported($"{op.Inst} operand count");
+            }
+            AggregateType element = sampled ? AggregateType.FP32 : op.Format.GetComponentType();
+            if (element is not (AggregateType.FP32 or AggregateType.S32 or AggregateType.U32))
+            {
+                throw Unsupported($"image component type {element}");
+            }
+            if (def.Flags.HasFlag(TextureUsageFlags.ImageCoherent)) throw Unsupported("coherent image access");
+            string access = "sample";
+            if (!sampled)
+            {
+                var previous = _imageAccess.GetValueOrDefault(def.Binding);
+                var used = (Read: previous.Read || !write, Write: previous.Write || write);
+                _imageAccess[def.Binding] = used;
+                access = used.Read && used.Write ? "read_write" : used.Write ? "write" : "read";
+            }
+            string type = $"texture{dims}d<{TypeName(element)}, access::{access}>";
+            _images[(def.Binding, 0)] = (type, def.Name);
+
+            string image = $"ctx.resources->{def.Name}";
+            AggregateType coordType = !sampled || fetch ? AggregateType.U32 : AggregateType.FP32;
+            string coord = $"{TypeName(coordType)}{dims}({string.Join(", ", Enumerable.Range(0, dims).Select(i => As(op.GetSource(i), coordType)))})";
+            if (write)
+            {
+                string values = string.Join(", ", Enumerable.Range(dims, 4).Select(i =>
+                    i < op.SourcesCount ? As(op.GetSource(i), element) : $"{TypeName(element)}(0)"));
+                return ($"{image}.write({TypeName(element)}4({values}), {coord})", AggregateType.Void);
+            }
+
+            string expr;
+            if (!sampled || fetch)
+            {
+                string lod = explicitLod ? $", {As(op.GetSource(dims), AggregateType.U32)}" : "";
+                expr = $"{image}.read({coord}{lod})";
+            }
+            else
+            {
+                string samplerName = def.Name + "Smplr";
+                int samplerBinding = def.Binding;
+                int part = 1;
+                if (op.IsSeparate)
+                {
+                    if (op.SamplerSet != 0) throw Unsupported($"sampler set {op.SamplerSet}");
+                    TextureDefinition sampler = props.Textures[op.GetSamplerSetAndBinding()];
+                    if (sampler.ArrayLength != 1 || sampler.Type != SamplerType.None) throw Unsupported("indexed or invalid sampler");
+                    samplerName = sampler.Name;
+                    samplerBinding = sampler.Binding;
+                    part = 0;
+                }
+                else if (def.Separate)
+                {
+                    throw Unsupported("sampled texture without a sampler");
+                }
+                _images[(samplerBinding, part)] = ("sampler", samplerName);
+                string lod = explicitLod ? As(op.GetSource(dims), AggregateType.FP32) : "0.0f";
+                // Relaxed Metal math may optimize away isnan().
+                string safeCoords = $"select({coord}, float{dims}(0.0f), (as_type<uint{dims}>({coord}) & 0x7fffffffu) > 0x7f800000u)";
+                expr = $"{image}.sample(ctx.resources->{samplerName}, {safeCoords}, level({lod}))";
+            }
+
+            if (op.Index is <= 0 or > 15) throw Unsupported($"image result mask {op.Index}");
+            string swizzle = new("xyzw".Where((_, i) => (op.Index & (1 << i)) != 0).ToArray());
+            return ($"{expr}.{swizzle}", op.GetVectorType(element));
         }
 
         private string AtomicAdd(AstOperation op)
