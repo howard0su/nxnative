@@ -30,6 +30,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _boundedRead;
         private readonly SortedSet<string> _boundedAtomics = new();
         private readonly SortedSet<string> _imageAdds = new();
+        private readonly SortedDictionary<string, string> _preciseArithmetic = new(StringComparer.Ordinal);
         private bool _boundedUniform;
         private ShaderStage Stage => _parameters.Definitions.Stage;
 
@@ -70,6 +71,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         {
             string[] bodies = _functions.Select(EmitBody).ToArray();
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
+            foreach (var (name, symbol) in _preciseArithmetic)
+            {
+                output.AppendLine($"inline float dm_{name}(float a, float b)");
+                output.AppendLine("{");
+                output.AppendLine("#pragma clang fp contract(off) reassociate(off)");
+                output.AppendLine($"    return a {symbol} b;");
+                output.AppendLine("}");
+            }
             if (_boundedUniform)
             {
                 output.AppendLine("inline uint dm_uniform_read(constant uint4* words, uint row, uint lane, uint bytes, uint rows)");
@@ -433,15 +442,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             string Unsigned(int i) => As(op.GetSource(i), AggregateType.U32);
             string Wrap(string symbol) => $"as_type<int>({As(op.GetSource(0), AggregateType.U32)} {symbol} {As(op.GetSource(1), AggregateType.U32)})";
             bool contract = _parameters.HostCapabilities.ReducedPrecision && !op.ForcePrecise;
+            string FloatArithmetic(string name, string symbol)
+            {
+                if (contract) return Binary(symbol);
+                _preciseArithmetic[name] = symbol;
+                return $"dm_{name}({Arg(0)}, {Arg(1)})";
+            }
             string expr = inst switch
             {
                 Instruction.Add when !fp32 => Wrap("+"),
                 Instruction.Subtract when !fp32 => Wrap("-"),
                 Instruction.Multiply when !fp32 => Wrap("*"),
-                Instruction.Add when contract => Binary("+"),
-                Instruction.Subtract when contract => Binary("-"),
-                Instruction.Multiply when contract => Binary("*"),
+                Instruction.Add => FloatArithmetic("add", "+"),
+                Instruction.Subtract => FloatArithmetic("sub", "-"),
+                Instruction.Multiply => FloatArithmetic("mul", "*"),
                 Instruction.Divide when fp32 && contract => Binary("/"),
+                Instruction.Divide when fp32 => $"precise::divide({Arg(0)}, {Arg(1)})",
+                Instruction.Ddx when Stage == ShaderStage.Fragment => $"dfdx({As(op.GetSource(0), AggregateType.FP32)})",
+                Instruction.Ddy when Stage == ShaderStage.Fragment => $"dfdy({As(op.GetSource(0), AggregateType.FP32)})",
                 Instruction.Negate => fp32 ? $"(-{Arg(0)})" : $"as_type<int>(0u - {As(op.GetSource(0), AggregateType.U32)})",
                 Instruction.FusedMultiplyAdd when fp32 => $"fma({Arg(0)}, {Arg(1)}, {Arg(2)})",
                 Instruction.ConvertS32ToFP32 or Instruction.ConvertU32ToFP32 => $"float({Arg(0)})",

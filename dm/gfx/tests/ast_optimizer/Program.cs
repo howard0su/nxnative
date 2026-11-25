@@ -95,6 +95,11 @@ static class Program
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(31), main.Load(StorageKind.LocalMemory, Const(threadMemory), Const(1)));
             main.Store(StorageKind.LocalMemory, Const(threadMemory), Const(1), bits);
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(32), main.Load(StorageKind.LocalMemory, Const(threadMemory), Const(1)));
+            Operand a = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(33));
+            Operand b = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(34));
+            Operand rounded = main.FPAdd(main.FPMultiply(a, b), ConstF(-1f));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(35), rounded);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(36), main.FPFusedMultiplyAdd(a, b, ConstF(-1f)));
         }
         main.Return();
 
