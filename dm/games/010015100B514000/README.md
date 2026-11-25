@@ -81,7 +81,7 @@ Game-specific findings; the general host changes they led to are listed under [F
 
 ### Direct Metal backend
 
-**Current: all original Switch shaders emit direct Metal; gameplay is open.** On chain `f2c1e79f3b35`, production job inputs with `backend="metal"` emit MSL for 71 compute, 4,857 vertex, and 11,340 fragment shaders without SPIR-V fallback. All compute shaders and samples of 65 shaders per graphics stage compile and link into standalone macOS metallibs. A synthetic vertex/fragment pair links and renders on the Mac. Standalone linkage does not validate Wonder's pipeline pairs or runtime bindings. The production build still uses the SPIR-V path.
+**Current: all original Switch shaders compile as direct Metal; gameplay is open.** On chain `f2c1e79f3b35`, production job inputs with `backend="metal"` emit MSL for 71 compute, 4,857 vertex, and 11,340 fragment shaders without SPIR-V fallback. All 16,268 compile and link into standalone macOS metallibs. The direct binding audit found no unresolved NVN slots. Of 18,301 known vertex/fragment pairs covered by the local corpus, 373 needed missing varyings; the emitter supplies those locations when the job names them. A synthetic pair verifies the default values and both depth conventions on the GPU. Wonder's real pipeline pairs and gameplay still need validation; the production build still uses SPIR-V.
 
 ### Offline pipeline archive probe
 
