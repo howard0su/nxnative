@@ -275,6 +275,25 @@ static class Program
             MetalGenerator.Generate(info, parameters, requiredVaryings: 1u << 7));
     }
 
+    static void CheckVertexInputTypes()
+    {
+        EmitterContext main = new();
+        Operand Input(int location, int component) =>
+            main.Load(StorageKind.Input, IoVariable.UserDefined, null, Const(location), Const(component));
+
+        main.IAdd(Input(0, 0), Const(1));
+        main.IAdd(Input(1, 0), Const(1));
+        main.FPAdd(Input(1, 1), ConstF(1f));
+        main.IAdd(Input(2, 0), Const(1));
+        main.FPAdd(Input(3, 0), ConstF(1f));
+        main.Return();
+        uint inferred = VertexInputTypes.InferIntegerInputs([Finish(main, "main", false, 0, 0)], 0b1011);
+        if (inferred != 1)
+        {
+            throw new InvalidOperationException($"Expected only vertex location 0 to be inferred as integer, got 0x{inferred:x}.");
+        }
+    }
+
     static int Main(string[] args)
     {
         try
@@ -284,6 +303,7 @@ static class Program
             Generate(args[0], "direct_optimized", false, TargetLanguage.Metal);
             Generate(args[0], "direct_debug", true, TargetLanguage.Metal);
             GenerateTextures(args[0]);
+            CheckVertexInputTypes();
             GenerateGraphics(args[0], ShaderStage.Vertex);
             GenerateGraphics(args[0], ShaderStage.Fragment);
             return 0;

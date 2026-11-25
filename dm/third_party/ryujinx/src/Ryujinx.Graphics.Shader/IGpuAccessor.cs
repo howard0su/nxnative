@@ -17,6 +17,7 @@ namespace Ryujinx.Graphics.Shader
         bool QueryGeometryInputFixed() => false;
 
         uint QueryMetalRequiredVaryings() => 0;
+        uint QueryMetalUnknownVertexInputs() => 0;
 
         /// <summary>
         /// Reads data from the constant buffer 1.

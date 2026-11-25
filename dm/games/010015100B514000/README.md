@@ -75,13 +75,13 @@ Game-specific findings; the general host changes they led to are listed under [F
 - Many shaders share a control section and differ in code, so keys hash both.
 - All 71 compute shaders have a header (magic `0x12345679`) and zero padding, instructions at +0x100. Fed from +0x30 at first, 12 compute shaders (particles, post effects) translated into an endless loop that hung the GPU at the first gameplay scene.
 - **Resolved on chain `cf3be507e0eb`.** Older chains left two agl post-effect compute shaders with SPIR-V that SPIRV-Cross could not parse (seven before the compute start-offset fix).
-- Integer vertex inputs: 529 of 4,854 vertex shaders are re-translated with `uint` inputs (skinned models read bone indices as integer bits; without it every character was stretched into streaks).
+- [Integer vertex inputs](../../../docs/reference/rendering.md#integer-vertex-inputs): direct Metal infers 589 integer locations across 529 vertex shaders (skinned models read bone indices as integer bits).
 - Pairs: 331 of 9,043 vertex / pixel pairs failed to link before `vs_pad` (the opening course used none of them; later levels did, about 11,500 failed builds in one 11-minute session). The offline link check: 8,712 linked / 331 failed before, 9,043 / 0 after, 14,603 / 0 for the v0 + 1.2.1 tables.
 - Vertex format `RGB10A2SN` (0x69) → `MTLVertexFormatInt1010102Normalized`.
 
 ### Direct Metal backend
 
-**Current: all original Switch shaders compile as direct Metal; gameplay is open.** On chain `f2c1e79f3b35`, production job inputs with `backend="metal"` emit MSL for 71 compute, 4,857 vertex, and 11,340 fragment shaders without SPIR-V fallback. All 16,268 compile and link into standalone macOS metallibs. The direct binding audit found no unresolved NVN slots. Of 18,301 known vertex/fragment pairs covered by the local corpus, 373 needed missing varyings; the emitter supplies those locations when the job names them. A synthetic pair verifies the default values and both depth conventions on the GPU. Wonder's real pipeline pairs and gameplay still need validation; the production build still uses SPIR-V.
+**Current: this profile selects the direct Metal backend (`metal_direct=true`).** Chain `6252862290d1` packaged all 16,268 original Switch shaders for macOS (71 compute, 4,857 vertex, 11,340 fragment) without SPIR-V fallback or unresolved NVN slots. The typed vertex outputs match the fragment inputs of all 14,603 registered pairs in the package. A synthetic pair verifies default varying values and both depth conventions on the GPU. On Mac 1.2.1 the welcome-dialogue capture was visually consistent with the legacy run; an extended route dismissed the dialogue, ran and jumped in the opening course through frame 3,590 without `[RED]` diagnostics. iOS gameplay and later courses remain unverified.
 
 ### Offline pipeline archive probe
 

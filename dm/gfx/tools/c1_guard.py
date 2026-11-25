@@ -327,6 +327,11 @@ def c1_span_of(data):   # c1_span on the reflection's bytes (None: missing)
 
 
 def unproven_in(source, reflection):   # whether one of the shader's c1 reads is not proven bounded: its MSL, its reflection json's bytes
+    if reflection is not None:
+        try: metadata = json.loads(text_of(reflection))
+        except ValueError: metadata = {}
+        if 'metal' in metadata:
+            return any(b['kind'] == 'c1' for b in metadata['bindings'])
     accesses = set(ACCESS.findall(source))
     if not accesses: return False
     definitions, span = Definitions(source), c1_span_of(reflection)

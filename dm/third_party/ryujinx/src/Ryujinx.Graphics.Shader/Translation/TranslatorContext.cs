@@ -388,6 +388,9 @@ namespace Ryujinx.Graphics.Shader.Translation
             FeatureFlags usedFeatures,
             byte clipDistancesWritten)
         {
+            uint integerInputs = Options.TargetLanguage == TargetLanguage.Metal && definitions.Stage == ShaderStage.Vertex
+                ? CodeGen.Metal.VertexInputTypes.InferIntegerInputs(funcs, GpuAccessor.QueryMetalUnknownVertexInputs())
+                : 0;
             StructuredProgramInfo sInfo = StructuredProgram.MakeStructuredProgram(
                 funcs,
                 attributeUsage,
@@ -436,7 +439,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             if (Options.TargetLanguage == TargetLanguage.Metal)
             {
-                string code = CodeGen.Metal.MetalGenerator.Generate(sInfo, parameters, out var reflection, GpuAccessor.QueryMetalRequiredVaryings());
+                string code = CodeGen.Metal.MetalGenerator.Generate(sInfo, parameters, out var reflection, GpuAccessor.QueryMetalRequiredVaryings(), integerInputs);
                 return new ShaderProgram(info, code, reflection);
             }
 

@@ -65,6 +65,11 @@ fragment float4 main0(main0_in in [[stage_in]]) {{ return in.v0 + in.missing; }}
 
 
 class Pairing(unittest.TestCase):
+    def test_direct_opt_in_changes_profile_input_stamp(self):
+        legacy = dmsh_chain.inputs(self.g)
+        self.g.rows.append(('metal_direct', ['true']))
+        self.assertNotEqual(dmsh_chain.inputs(self.g), legacy)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

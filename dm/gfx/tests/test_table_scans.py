@@ -1,6 +1,7 @@
 """The scans of c1_guard.py and cb_extent.py give what the plain ones gave: definitions made only when an index asks for one, the assignment scan with its literal first, and a
 binding's uses counted with str.find. No game files (synthetic sources)."""
 from pathlib import Path
+import json
 import re
 import sys
 import unittest
@@ -49,6 +50,18 @@ def plain_definitions(source):   # definitions_of as it was: every form of ASSIG
 
 
 class Scans(unittest.TestCase):
+    def test_direct_constant_bank_without_legacy_access_spelling_is_guarded(self):
+        source = 'uint x = ctx.resources->fp_c1[row].x;'
+        reflection = {'metal': {}, 'bindings': [{'kind': dmsh_abi.KIND_C1}]}
+        self.assertTrue(c1_guard.unproven_in(source, json.dumps(reflection).encode()))
+        reflection['bindings'] = []
+        self.assertFalse(c1_guard.unproven_in(source, json.dumps(reflection).encode()))
+
+    def test_direct_storage_write_is_not_classified_as_read_only(self):
+        source = b'ctx.resources->fp_s0[row] = value;'
+        reflection = {'metal': {}, 'bindings': [{'kind': dmsh_abi.KIND_SBUF, 'reg': 0, 'msl_name': 'fp_s0'}]}
+        self.assertEqual(cb_extent.tokens(json.dumps(reflection).encode(), source), '')
+
     def test_assignments_with_the_literal_first(self):
         for text in (built(VERTEX), 'uint _1 = 2u; _1 += 3u; a._2 = 1; x_3 = 2; _4 == 5; _6 <<= 1; bool _7 = _1 >= _6; _8\n = 1; int _9 = 0;',
                      'int _1 = 0; _1++; --_2; int _3 = _1-- - 2; uint _4 = 1u;', 'int _1 = 0; for (int _2 = 0; _2 < 4; _2++) { _1 = _2; }'):

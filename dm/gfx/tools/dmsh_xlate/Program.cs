@@ -39,6 +39,15 @@ static partial class SwshXlate
         public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; }
         public bool QueryRawGlobalMemory() => _job["rt"] != null;
         public uint QueryMetalRequiredVaryings() => _job["metal_required_varyings"] is JsonNode mask ? (uint)mask : 0;
+        public uint QueryMetalUnknownVertexInputs()
+        {
+            uint mask = uint.MaxValue;
+            if (_job["attr"] is JsonObject attributes)
+            {
+                foreach (var attribute in attributes) mask &= ~(1u << int.Parse(attribute.Key));
+            }
+            return mask;
+        }
         public bool QueryHostSupportsImageLoadFormatted() => _job["rt"] == null;
         // A texture query on an image handle (TXQ on c2 0x120 + 8 r: Unreal's GetDimensions on the RWTexture3D a compute shader writes) asks the type of that handle, which a table built
         // without the game's PC shaders does not answer, and the 2D default took a 3D image's depth from its width. The shader's own surface instructions give the image's type: the

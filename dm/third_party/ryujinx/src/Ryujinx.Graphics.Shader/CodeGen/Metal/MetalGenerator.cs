@@ -12,6 +12,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
     {
         private readonly CodeGenParameters _parameters;
         private readonly IReadOnlyList<StructuredFunction> _functions;
+        private readonly uint _integerInputs;
         private readonly Dictionary<AstOperand, string> _locals = new();
         private readonly Dictionary<int, BufferDefinition> _buffers = new();
         private readonly SortedDictionary<(int Binding, int Part), (string Type, string Name)> _images = new();
@@ -35,16 +36,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _boundedUniform;
         private ShaderStage Stage => _parameters.Definitions.Stage;
 
-        private MetalGenerator(CodeGenParameters parameters, IReadOnlyList<StructuredFunction> functions)
+        private MetalGenerator(CodeGenParameters parameters, IReadOnlyList<StructuredFunction> functions, uint integerInputs)
         {
             _parameters = parameters;
             _functions = functions;
+            _integerInputs = integerInputs;
         }
 
         public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, uint requiredVaryings = 0) =>
             Generate(info, parameters, out _, requiredVaryings);
 
-        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, out MetalReflection reflection, uint requiredVaryings)
+        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, out MetalReflection reflection, uint requiredVaryings, uint integerInputs = 0)
         {
             if (parameters.Definitions.Stage is not (ShaderStage.Compute or ShaderStage.Vertex or ShaderStage.Fragment) ||
                 parameters.Definitions.TransformFeedbackEnabled)
@@ -52,7 +54,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 throw Unsupported("shader stage or transform feedback");
             }
 
-            return new MetalGenerator(parameters, info.Functions).Generate(out reflection, requiredVaryings);
+            return new MetalGenerator(parameters, info.Functions, integerInputs).Generate(out reflection, requiredVaryings);
         }
 
         private string EmitBody(StructuredFunction function)
@@ -698,6 +700,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 name = $"v{location}";
                 type = defs.GetUserDefinedType(location, output);
                 attribute = Stage == ShaderStage.Vertex && !output ? $"attribute({location})" : $"user(locn{location})";
+                if (Stage == ShaderStage.Vertex && !output && (_integerInputs & (1u << location)) != 0)
+                {
+                    type = AggregateType.Vector4 | AggregateType.U32;
+                }
                 if (Stage == ShaderStage.Fragment && !output)
                 {
                     attribute += defs.ImapTypes[location].GetFirstUsedType() switch

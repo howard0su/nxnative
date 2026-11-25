@@ -75,6 +75,14 @@ class Base(unittest.TestCase):
 
 
 class DeriveProfile(Base):
+    def test_direct_metal_is_not_inherited_by_an_unvalidated_game_version(self):
+        settings = self.src / 'game.tsv'
+        settings.write_text(settings.read_text() + 'metal_direct\ttrue\n')
+        self.derive()
+        self.assertEqual(game.Game(self.pdir).get('metal_direct', 'false'), 'false')
+        nsp.derive_profile(game.Game(self.src), self.pdir, 'v65536', self.ex, ['main'], shader_only=True)
+        self.assertEqual(game.Game(self.pdir).get('metal_direct'), 'true')
+
     def later_stages(self):   # what later stages (a check boot, the shader split) write into the derived profile
         nsp.set_keys(game.Game(self.pdir), {'mem_used': ('0x4800000', 'rewritten modules')}, 'After the rewrite')
         (self.pdir / 'shader_map.tsv').write_text('# split\npkg.bin\t0\tvertex\tderived\tx\n')

@@ -107,8 +107,8 @@ def load_game():   # the current game profile (DM_GAME), only for what needs one
     sys.path.insert(0, os.path.join(GFX, '../games')); import game
     return game.load()
 
-def profile_rows(g):   # the profile keys that change how a shader is built (nvn_*, shader_*)
-    return ''.join(f'{k}\t{chr(9).join(v)}\n' for k, v in g.rows if k.startswith(('nvn_', 'shader_'))).encode()
+def profile_rows(g):   # the profile keys that change how a shader is built
+    return ''.join(f'{k}\t{chr(9).join(v)}\n' for k, v in g.rows if k == 'metal_direct' or k.startswith(('nvn_', 'shader_'))).encode()
 
 def manifest_path(g):
     gz = g.table('pso_manifest.tsv.gz')

@@ -89,7 +89,10 @@ def tokens(reflection, metal):
     """The slots of a table line ("reg:bytes ... s<reg> ...") from a shader's reflection json and its MSL (bytes; None: missing), or "" for no line"""
     if reflection is None: return ""
     try:
-        bindings = json.loads(text_of(reflection)).get("bindings") or []
+        metadata = json.loads(text_of(reflection))
+        if "metal" in metadata:
+            return ""  # The legacy analysis does not recognize direct Metal accesses.
+        bindings = metadata.get("bindings") or []
         if not any(b.get("kind") in (abi.KIND_CBUF, abi.KIND_SBUF) for b in bindings): return ""
         if metal is None: return ""
         source = text_of(metal)

@@ -25,6 +25,9 @@ _bad = tool_lock.check_tools(False) if SOURCE_ONLY else tool_lock.check_tools()
 if _bad: sys.exit('\n'.join('[RED] translation chain tools do not match the lock file: ' + b for b in _bad) + '\n(if the tools changed, run tool_lock.py --update-lock and commit the lock file; if the translator just was not rebuilt, rebuild it)')
 CHAIN = dmsh_chain.version(); out = os.path.join(out, 'b-' + CHAIN)
 GAME = dmsh_chain.load_game()   # the current game profile (DM_GAME): the tables come from here
+_direct = GAME.get('metal_direct', 'false')
+if _direct not in ('true', 'false'): sys.exit('[RED] metal_direct must be true or false')
+METAL_DIRECT = _direct == 'true'
 if f'"{CHAIN}"' not in open(dmsh_chain.HEADER).read(): sys.exit(f'[RED] {dmsh_chain.HEADER} does not hold the current translation chain version {CHAIN}: run dmsh_chain.py --header first and commit it (otherwise the host cannot find these libraries)')
 INPUTS = dmsh_chain.inputs(GAME)   # the digest of the profile's inputs, which a full build stamps on its libraries (b-<V>/inputs.tsv)
 XLATE = os.environ.get('XLATE', os.path.join(dmsh_chain.XLATE_DIR, 'dmsh_xlate'))
@@ -126,12 +129,16 @@ def shader_rule_source(name):
     return b''.join(inspect.getsource(f).encode() for f, applies in RULES if applies(name))
 
 def tool_fingerprint():
+    if METAL_DIRECT:
+        return ('direct-metal\0' + open(dmsh_chain.LOCK).read() + '\0options\0' + dmsh_chain.options() +
+                '\0xlate\0' + dmsh_chain.xlate_source_sha() + '\0mac\0' + MAC_RECORD +
+                '\0ios\0' + (ios_metal.RECORD if IOSOUT else '') + '\0metal\0' + METAL_FP)
     sc = subprocess.run([SPIRV_CROSS, '--version'], capture_output=True, text=True, timeout=30)
     return ('lock\0' + open(dmsh_chain.LOCK).read() + '\0options\0' + dmsh_chain.options() +
             '\0xlate\0' + dmsh_chain.xlate_source_sha() + '\0spirv-cross\0' + sc.stdout + sc.stderr +
             '\0xc\0' + repr(XC) + '\0mac\0' + MAC_RECORD + '\0ios\0' + (ios_metal.RECORD if IOSOUT else '') + '\0metal\0' + METAL_FP)
 
-# The profile keys that change how a shader is built (nvn_*, shader_*), as dmsh_chain.inputs takes them: part of every shader's cache key
+# The profile keys that change how a shader is built, as dmsh_chain.inputs takes them: part of every shader's cache key
 PROFILE_ROWS = dmsh_chain.profile_rows(GAME)
 def shader_key(key, name, rec):
     """The per-shader cache key. It covers the profile's build keys and the shader's pairs; a vertex shader with pairs also takes its pixel shaders' keys (pair_keyed), since vs_pad reads their
@@ -881,6 +888,8 @@ def cross_msl(spv, msl):
 def finish(key, w, j, c1):
     name, k = loc[key]
     msl = os.path.join(w, key + '.metal'); lib = os.path.join(out, key + '_b.metallib')
+    if METAL_DIRECT:
+        return finish_direct(key, w, j, c1, msl, lib)
     if j['stage'] == 'gs':   # keep the layer-only fold; other geometry runs as compute
         s = gs_slice(os.path.join(w, key + '.spv')) if not j.get('tf') else None
         if s:
@@ -1049,8 +1058,47 @@ def finish(key, w, j, c1):
     write_refl(key, refl, cut_targets)
     return 'ok', '', refl
 
+def finish_direct(key, w, j, c1, msl, lib):
+    name, index = loc[key]
+    with open(os.path.join(w, key + '.res.json')) as f: res = json.load(f)
+    if 'metal' not in res or os.path.exists(os.path.join(w, key + '.spv')):
+        return 'translation failed', 'direct Metal job produced non-Metal output', None
+    metal = res['metal']
+    stage = j['stage']
+    try:
+        binds = dmsh_reflect.reflect(key, stage, '', res)
+        if any(b['kind'] == abi.KIND_UNKNOWN or ('reg' in b and b['reg'] is None) for b in binds):
+            raise ValueError(f'{key}: unresolved direct Metal binding')
+    except ValueError as e: return 'reflection failed', str(e), None
+    try:
+        if 'mac' in TARGETS: MTL.compile('mac', msl, lib)
+        if IOSOUT: MTL.compile('ios', msl, os.path.join(IOSOUT, key + '_b.metallib'))
+    except subprocess.CalledProcessError as e: return 'metal failed', str(e), None
+    clone(msl, os.path.join(out, key + '_b.metal'))
+    raster = {}
+    if stage == 'vs':
+        raster = {'pos_attr': -1}
+    elif stage == 'ps':
+        with open(j['code'], 'rb') as f: omap = ps_omap(f.read())
+        colors = {int(f['attribute'][6:-1]): f['type'] for f in metal['outputs'] if f['attribute'].startswith('color(')}
+        raster = {'discard': 1, 'sample_mask': 0, 'primitive_id': 0, 'colors': sorted(colors), 'omap': omap,
+                  **{k: sum(1 << n for n, t in colors.items() if t.startswith(prefixes))
+                     for k, prefixes in (('float_colors', ('float', 'half')), ('uint_colors', ('uint',)), ('sint_colors', ('int',)))}}
+    vertex_inputs = [{'location': int(f['attribute'][10:-1]), 'msl_type': f['type']}
+                     for f in metal['inputs'] if f['attribute'].startswith('attribute(')]
+    refl = {'key': key + '_b', 'route': 'B', 'chain': CHAIN, 'dm_ctl': key, 'source': f'{name}#{index}',
+            'pc_paired': pc_of[key], 'stage': stage, 'entry': metal['entry'],
+            'msl_entry_kind': {'vs': 'vertex', 'ps': 'fragment', 'cs': 'kernel'}[stage],
+            **({'entry_z': metal['entry_z']} if metal['entry_z'] else {}),
+            'threadgroup_size': j.get('local'), 'c1': c1.hex(), 'notes': res['notes'],
+            'drv_reads': {}, 'drv_unfillable': [], 'bindings': binds, 'vertex_inputs': vertex_inputs,
+            'raster': raster, 'vs_pad': [], 'metal': metal}
+    write_refl(key, refl)
+    return 'ok', '', refl
+
 keys = build_keys(want, loc, PAIRS)
 if want: want = set(keys)   # dependency outputs are cleaned too, so a failed pixel build cannot leave old MSL for padding
+if METAL_DIRECT and RT_KEYS: sys.exit('[RED] metal_direct does not support ray-tracing jobs')
 keys = [key for key in keys if key not in RT_KEYS]   # one universal RT library includes every discovered module, even on a partial build
 NJ = int(os.environ.get('J', '8'))
 PROCS = 0 if SOURCE_ONLY else int(os.environ.get('DMSH_PROCS', NJ))   # processes that finish shaders (fin_worker); 0: NJ threads of this one
@@ -1162,11 +1210,31 @@ def xlate_errors(r):
     for ln in r.stderr.splitlines():
         m = re.match(r'\[RED\] (\w+): (.*)', ln)
         if m: xerr[m.group(1)] = m.group(2)[:160]
+def build_job(key, wb):
+    j, c1 = job_for(key, loc[key][0], rec_of(key)[1], wb)
+    if METAL_DIRECT:
+        j['backend'] = 'metal'
+        if j.get('tf'):
+            xerr[key] = 'Direct Metal does not support transform feedback'
+        if j['stage'] == 'vs':
+            mask = 0
+            for ps in PAIRS.get(key, ()):
+                if ps not in loc: continue
+                data = output('mac', ps + '_b.json')
+                if data is None:
+                    xerr[key] = f'missing direct Metal reflection for paired pixel shader {ps}'
+                    continue
+                for field in json.loads(data)['metal']['inputs']:
+                    if m := re.match(r'user\(locn(\d+)\)', field['attribute']):
+                        mask |= 1 << int(m.group(1))
+            j['metal_required_varyings'] = mask
+    return j, c1
 def translate(batch):
     """A batch's misses translated into a working folder of its own (removed once the batch is finished) → that folder"""
     wb = tempfile.mkdtemp(prefix='batch_', dir=w)
     miss = [k for k in batch if k not in cache_hits]
-    for k in miss: jobs[k], c1s[k] = job_for(k, loc[k][0], rec_of(k)[1], wb)
+    for k in miss: jobs[k], c1s[k] = build_job(k, wb)
+    miss = [k for k in miss if k not in xerr]
     def xl(ch):
         jp = os.path.join(wb, f'job_{abs(hash(ch[0]))}.json'); json.dump([jobs[k] for k in ch], open(jp, 'w'))
         return subprocess.run([XLATE, jp, wb], capture_output=True, text=True)
@@ -1177,7 +1245,8 @@ def restored(key, wb):
     """A cache hit's outputs back on disk while it is finished. When another build pruned them since the look (cache_lookup), the shader is translated now, in the batch's folder: False"""
     if restore_cache(key, digests[key]): return True
     PRE_STATS['hit'] -= 1; PRE_STATS['miss'] += 1; PRE_STATS['pruned meanwhile'] += 1
-    jobs[key], c1s[key] = job_for(key, loc[key][0], rec_of(key)[1], wb)
+    jobs[key], c1s[key] = build_job(key, wb)
+    if key in xerr: return False
     jp = os.path.join(wb, f'job1_{key}.json'); json.dump([jobs[key]], open(jp, 'w'))
     xlate_errors(subprocess.run([XLATE, jp, wb], capture_output=True, text=True))
     return False
@@ -1186,6 +1255,7 @@ def fin(key, wb):
     try:
         if key in cache_hits and restored(key, wb):
             refl = json.loads(output_of('mac', key + '_b.json'))
+            if METAL_DIRECT: return key, 'ok', '', refl
             src = output_of('mac', key + '_b.metal').decode() if refl['stage'] in ('ps', 'vs') else ''
             if refl['stage'] == 'vs':
                 side, cut_targets = vs_libraries(key, os.path.join(out, key + '_b.metal'), src)
@@ -1193,7 +1263,8 @@ def fin(key, wb):
                 write_refl(key, refl, cut_targets)
             if refl['stage'] == 'ps': refl.update(ps_libraries(key, os.path.join(out, key + '_b.metal'), src, refl['bindings'])); write_refl(key, refl)   # stored without them (publish_cache)
             return key, 'ok', '', refl
-        if key in xerr or not os.path.exists(os.path.join(wb, key + '.spv')): return key, 'translation failed', xerr.get(key, 'no spv'), None
+        product = '.metal' if METAL_DIRECT else '.spv'
+        if key in xerr or not os.path.exists(os.path.join(wb, key + product)): return key, 'translation failed', xerr.get(key, 'no ' + product), None
         result = (key,) + finish(key, wb, jobs[key], c1s[key])
         if result[1] == 'ok' and not SOURCE_ONLY: publish_cache(key, digests[key], rule_fps[key], CODE_FP)
         return result
@@ -1261,10 +1332,15 @@ try:
         for i, batch in enumerate(batches):
             assert nxt is not None
             wb = nxt.result()
-            nxt = tx.submit(translate, batches[i + 1]) if i + 1 < len(batches) else None
+            next_batch = batches[i + 1] if i + 1 < len(batches) else None
+            barrier = METAL_DIRECT and next_batch and next_batch[0] in PAIRS and batch[0] not in PAIRS
+            nxt = tx.submit(translate, next_batch) if next_batch and not barrier else None
             if batch[0] in PAIRS and i and batches[i - 1][0] not in PAIRS: collect(0)   # the first paired batch
             busy.append((wb, submit(batch, wb)))
             collect(1)
+            if barrier:
+                collect(0)
+                nxt = tx.submit(translate, next_batch)
         collect(0)
 except cf.process.BrokenProcessPool:
     sys.exit(f'[RED] a shader build worker process stopped (killed, or out of memory) with {len(keys) - len(res)} of {len(keys)} shaders unfinished; run the build again, '
@@ -1333,7 +1409,7 @@ def mesh_finish(pair):
         try: os.unlink(path)
         except FileNotFoundError: pass
         commit(names=[name])
-_mesh = sorted(dmsh_chain.mesh_pairs(GAME, dm_dir)); _mesh_asked = dmsh_chain.asked_mesh_pairs(GAME)
+_mesh = [] if METAL_DIRECT else sorted(dmsh_chain.mesh_pairs(GAME, dm_dir)); _mesh_asked = dmsh_chain.asked_mesh_pairs(GAME)
 if _mesh:
     progress('compiling mesh libraries', 0, len(_mesh), force=True, unit='pairs')
     with cf.ThreadPoolExecutor(NJ) as ex:
@@ -1342,6 +1418,10 @@ if _mesh:
             progress('compiling mesh libraries', _i, len(_mesh), force=_i == len(_mesh), unit='pairs')
 shutil.rmtree(w, ignore_errors=True)
 st = collections.Counter(r[1] for r in res)
+if METAL_DIRECT and st['ok'] != len(keys):
+    for key, status, error, _ in res:
+        if status != 'ok': print(f'[RED] {key}: {status}: {error}', file=sys.stderr)
+    sys.exit(f'[RED] direct Metal built {st["ok"]}/{len(keys)} shaders; no library published')
 print(f'shaders {len(res)}: ok {st["ok"]}, ' + ', '.join(f'{k} {v}' for k, v in st.items() if k != 'ok'))
 print(f'shader cache: hit {PRE_STATS["hit"]}, rebuilt {PRE_STATS["miss"]}')
 for reason in ('new key', 'rule changed', 'code fingerprint changed: all rebuilt'):
