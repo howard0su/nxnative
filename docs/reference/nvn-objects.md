@@ -1316,6 +1316,13 @@ Games read this count as a position in their own command memory and size their h
 - **Fix:** gate Metal 4 AS descriptors and inline `MTL4ComputeCommandEncoder` AS work on `[g_dev supportsFamily:MTLGPUFamilyApple9]` (`dm/gfx/nvn/nvn_accel.inc`). Pre-Apple9 ray-tracing GPUs use Metal 3 `MTLPrimitiveAccelerationStructureDescriptor` / `MTLInstanceAccelerationStructureDescriptor` (`MTLAccelerationStructureInstanceDescriptorTypeIndirect`, `MTLMatrixLayoutRowMajor`) for sizing and execute build, refit, copy, compaction and 64-bit compacted-size queries (`MTLDataTypeULong`) through `MTLAccelerationStructureCommandEncoder` on the existing classic queue (`g_q` / `cl_cb()`), ordered with `g_q4` via `sub_cut_(1)` and an `MTLSharedEvent`.
 - **Found on:** [Nintendo Switch 2 Welcome Tour](../../dm/games/040057C02159A000/README.md#ray-tracing-open) on MacBook Pro M1 Max (macOS 26.6.2, issue #3608). Verified offline against `MTLGPUBVHBuilder`, `AGXMetalG13*`/`G14*`, `metal-tt -arch applegpu_g13s`, and on M6 Mac mini via dual-path `t_nvn_accel` / `t_nvn_accel_sbt` with Metal validation; end-to-end M1/M2 hardware runtime confirmation awaits reporter retest.
 
+### Metal 4 instance sizing aborts on the software BVH path
+
+- **Symptom:** an Apple M1 aborts before the opening movie with `MTL4InstanceAccelerationStructureDescriptor motionKeyframeCount: unrecognized selector`.
+- **Cause:** the pre-Apple9 software BVH sizing path accepts a Metal 4 primitive descriptor but misclassifies its instance descriptor and sends it a primitive-motion selector.
+- **Fix:** query the size using a Metal indirect instance descriptor with the same count, usage and instance layout on pre-Apple9 devices. Leave the descriptor used for encoding and the hardware path unchanged. This corrects sizing only; it does not add Metal 4 ray-tracing support to those devices.
+- **Found on:** [Nintendo Switch 2 Welcome Tour](../../dm/games/040057C02159A000/README.md#rendering-and-memory).
+
 ### NVN2 ray modules have no initialized program
 
 - **Symptom:** a game passes AS allocation, records ray dispatch, then queue snapshotting stops with `cannot retain a program without an initialization serial`. Returning success from raster-only builder initialization did not create an RT program.

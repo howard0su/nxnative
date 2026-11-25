@@ -2632,6 +2632,29 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_dmsh_ampere_orin.py` runs the 4,570 input triples recorded for [PR #1902](https://github.com/seedds/nxnative/pull/1902) through the actual translator. On an M4 Pro with macOS 27.2.1 and Metal 32023.922, 70 numeric differences in 9,140 lanes fall to zero. The 1,160 NaN encodings still differ (Orin `0x7fff`, Metal `0x7e00`). Separate cases check .RELU and .FTZ together, packed results read back as floats, .F32 operands and results, and float FMA followed by an explicit pack.
 - **Found on:** Jetson Orin sm_87 probes. The issue was found in arithmetic comparisons.
 
+### NVN2 arithmetic and subgroup inputs in direct Metal
+
+- **Symptom:** ordinary NVN2 jobs fail direct Metal emission on `HalfFusedMultiplyAdd`, `MultiplyHighU32`, `SwizzleAdd`, subgroup votes or fragment `SubgroupLaneId`.
+- **Cause:** the structured operations reach direct emission, but that backend lacked their target lowerings. The lane-ID load also went through graphics varying handling before it could use a Metal builtin.
+- **Fix:** emit native half FMA only for the existing typed half operation, then widen exactly; emit signed or unsigned `mulhi` as typed in IR. Swizzle-add selects the two multipliers by the lane's low two bits and keeps the separate multiply and add. Compute and fragment use the native SIMD lane ID and vote builtins. The legacy backend is unchanged.
+- **Check:** decoded GPU fixtures distinguish single from double half rounding and verify high multiply and swizzle-add results. The raster fixture creates a real Metal pipeline with the fragment lane input and reads its rendered output.
+- **Found on:** [Nintendo Switch 2 Welcome Tour](../../dm/games/040057C02159A000/README.md#rendering-and-memory).
+
+### Fragment interpolation and vertex subgroup inputs in direct Metal
+
+- **Symptom:** NVN2 direct emission stops at fragment barycentrics or helper invocation, or at vertex subgroup ballots and masks.
+- **Cause:** the typed operations reached the emitter, but it had neither the fragment input declarations nor the one-lane vertex subgroup behavior used by the legacy route.
+- **Fix:** emit native fragment barycentrics and helper invocation. Vertex subgroup operations use the existing one-lane model without a SPIR-V rewrite.
+- **Found on:** [Nintendo Switch 2 Welcome Tour](../../dm/games/040057C02159A000/README.md#rendering-and-memory).
+
+### Uniform handle tables in direct Metal
+
+- **Symptom:** indexed texture operations sourced from uniform handle tables fail direct Metal emission as an indexed or biased image resource.
+- **Cause:** the direct backend rejected descriptor arrays, even when the resource came from a game uniform buffer and could use the host's existing handle-table binding.
+- **Fix:** retain uniform handle-table provenance in structured IR and emit the typed texture and sampler pointers with the host's dummy tail entry as the out-of-range target. Reflection exports their element types directly; these reads do not mark the global descriptor-pool bitmap. Global pools and separate-sampler tables are not covered by this lowering.
+- **Check:** the Metal fixture samples the table and its dummy entry; Welcome Tour fragment `026a75c494cfcfb1` compiles to a Mac metallib with decoded bindings.
+- **Found on:** [Nintendo Switch 2 Welcome Tour](../../dm/games/040057C02159A000/README.md#rendering-and-memory).
+
 ### The NDVE movie network by the host
 
 - **Symptom:** a Switch 2 game's movies and the title behind them run below 60 fps on a Mac with a smaller GPU, and the GPU profile (`DM_NVN_GPUPROF`) shows almost all of the frame in a dozen compute dispatches of `nn::ndve`'s movie network: Ocarina of Time's title at about 24 fps and 38 ms of GPU a frame on an M1 Pro with 16 GPU cores, 24.8 ms on an M1 Max ([issue 1375](https://github.com/seedds/nxnative/issues/1375)), 18.9 ms of compute on an M4 with 8 ([HMMA chains keep their matrices in the SIMD-group](#hmma-chains-keep-their-matrices-in-the-simd-group)); 11-14 ms of the 16.7 on an M6, an M4 Pro or an M5 Max.
