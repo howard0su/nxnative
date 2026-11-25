@@ -140,6 +140,8 @@ static class Program
         resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 20, "test_texture", SamplerType.Texture2D));
         const SamplerType depthArray = SamplerType.Texture2D | SamplerType.Array | SamplerType.Shadow;
         resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 21, "test_depth", depthArray));
+        const SamplerType cubeArray = SamplerType.TextureCube | SamplerType.Array;
+        resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 22, "test_cube", cubeArray));
         resources.Properties.AddOrUpdateConstantBuffer(new BufferDefinition(BufferLayout.Std140, 0, 2, "test_uniform",
             new StructureType([new(AggregateType.Array | AggregateType.Vector4 | AggregateType.U32, "rows", 16)])));
         resources.Properties.AddOrUpdateConstantBuffer(new BufferDefinition(BufferLayout.Std140, 0, 3, "test_size",
@@ -191,6 +193,10 @@ static class Program
                 TextureFlags.AtomicMetal, 0, 11, 0, [old], [Const(-i), Const(0), Const(-3)]));
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(11 + i), old);
         }
+        Operand cubeSample = Local();
+        main.TextureSample(cubeArray, TextureFlags.LodLevel, new(0, 22), 1, [cubeSample],
+            [ConstF(-1f), ConstF(0f), ConstF(0f), Const(1), ConstF(1f)]);
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(13), cubeSample);
         main.Return();
 
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],
@@ -220,12 +226,17 @@ static class Program
                 Operand component = main.Load(StorageKind.Input, IoVariable.UserDefined, null, Const(0), Const(i));
                 main.Store(StorageKind.Output, IoVariable.Position, null, Const(i), component);
             }
-            main.Store(StorageKind.Output, IoVariable.UserDefined, null, Const(0), Const(0), ConstF(0.25f));
+            Operand instance = main.Load(StorageKind.Input, IoVariable.InstanceIndex);
+            Operand baseInstance = main.Load(StorageKind.Input, IoVariable.BaseInstance);
+            Operand instancePair = main.IAdd(instance, baseInstance);
+            main.Store(StorageKind.Output, IoVariable.UserDefined, null, Const(0), Const(0), main.IConvertS32ToFP32(instancePair));
+            main.Store(StorageKind.Output, IoVariable.PointSize, null, ConstF(1f));
         }
         else
         {
             Operand value = main.Load(StorageKind.Input, IoVariable.UserDefined, null, Const(0), Const(0));
-            main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(0), value);
+            main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(0),
+                main.FPFusedMultiplyAdd(value, ConstF(0.03125f), ConstF(0f)));
             main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(3), ConstF(1f));
         }
         main.Return();

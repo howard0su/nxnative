@@ -23,6 +23,7 @@ int main(int ac, char **av) { @autoreleasepool {
     [ce setComputePipelineState:ps];
     id<MTLTexture> image = nil;
     id<MTLTexture> atomicImage = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableArray<id<MTLSamplerState>> *samplers = nil;
     if (mode) {
         id<MTLArgumentEncoder> ae = [f newArgumentEncoderWithBufferIndex:0];
         id<MTLBuffer> ab = [d newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared]; [ae setArgumentBuffer:ab offset:0];
@@ -68,10 +69,12 @@ int main(int ac, char **av) { @autoreleasepool {
             [texture replaceRegion:region mipmapLevel:0 withBytes:texels bytesPerRow:sizeof texels];
             MTLSamplerDescriptor *sampler = [MTLSamplerDescriptor new];
             sampler.supportArgumentBuffers = YES;
+            samplers = [NSMutableArray new];
             [ae setTexture:image atIndex:4];
             [ae setTexture:atomicImage atIndex:5];
             [ae setTexture:texture atIndex:6];
-            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:7];
+            [samplers addObject:[d newSamplerStateWithDescriptor:sampler]];
+            [ae setSamplerState:samplers.lastObject atIndex:7];
             desc.textureType = MTLTextureType2DArray;
             desc.width = 1;
             desc.arrayLength = 2;
@@ -83,11 +86,31 @@ int main(int ac, char **av) { @autoreleasepool {
                          bytesPerRow:sizeof(float) bytesPerImage:sizeof(float)];
             sampler.compareFunction = MTLCompareFunctionLess;
             [ae setTexture:depth atIndex:8];
-            [ae setSamplerState:[d newSamplerStateWithDescriptor:sampler] atIndex:9];
+            [samplers addObject:[d newSamplerStateWithDescriptor:sampler]];
+            [ae setSamplerState:samplers.lastObject atIndex:9];
+            desc.textureType = MTLTextureTypeCubeArray;
+            desc.width = desc.height = 2;
+            desc.mipmapLevelCount = 2;
+            desc.pixelFormat = MTLPixelFormatR32Float;
+            id<MTLTexture> cube = [d newTextureWithDescriptor:desc];
+            for (NSUInteger slice = 0; slice < 12; slice++) {
+                const float mip0[] = {0, 0, 0, 0};
+                const float mip1 = slice / 16.0f;
+                [cube replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 slice:slice withBytes:mip0
+                        bytesPerRow:2 * sizeof(float) bytesPerImage:sizeof mip0];
+                [cube replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:1 slice:slice withBytes:&mip1
+                        bytesPerRow:sizeof(float) bytesPerImage:sizeof(float)];
+            }
+            sampler.compareFunction = MTLCompareFunctionNever;
+            sampler.mipFilter = MTLSamplerMipFilterNearest;
+            [ae setTexture:cube atIndex:10];
+            [samplers addObject:[d newSamplerStateWithDescriptor:sampler]];
+            [ae setSamplerState:samplers.lastObject atIndex:11];
             [ce useResource:image usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             [ce useResource:atomicImage usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             [ce useResource:texture usage:MTLResourceUsageRead];
             [ce useResource:depth usage:MTLResourceUsageRead];
+            [ce useResource:cube usage:MTLResourceUsageRead];
         }
         [ce setBuffer:ab offset:0 atIndex:0]; [ce useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     } else [ce setBuffer:b offset:0 atIndex:0];

@@ -38,7 +38,7 @@ static int graphics(id<MTLDevice> device, NSString *directory) {
     const float positions[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
     [encoder setRenderPipelineState:pipeline];
     [encoder setVertexBytes:positions length:sizeof positions atIndex:0];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:4];
     [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
     if (command.error) { fprintf(stderr, "%s\n", command.error.description.UTF8String); return 2; }
     uint8_t rgba[4];

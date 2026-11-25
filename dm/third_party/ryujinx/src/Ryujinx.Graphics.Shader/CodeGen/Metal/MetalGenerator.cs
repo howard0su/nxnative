@@ -19,6 +19,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedDictionary<int, MemoryDefinition> _shared = new();
         private readonly SortedDictionary<string, (AggregateType Type, string Attribute)> _stageInputs = new(StringComparer.Ordinal);
         private readonly SortedDictionary<string, (AggregateType Type, string Attribute)> _stageOutputs = new(StringComparer.Ordinal);
+        private readonly SortedSet<string> _vertexBuiltins = new(StringComparer.Ordinal);
         private StringBuilder _body;
         private StructuredFunction _function;
         private bool _mayHaveReturned;
@@ -125,6 +126,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (_threadId) args.Add("uint3 tid [[thread_position_in_threadgroup]]");
             if (_groupId) args.Add("uint3 gid [[threadgroup_position_in_grid]]");
             if (_laneId) args.Add("uint lane [[thread_index_in_simdgroup]]");
+            foreach (string name in _vertexBuiltins) args.Add($"uint {name} [[{name}]]");
             if (_stageInputs.Count != 0)
             {
                 EmitInterface(output, "DmStageIn", _stageInputs);
@@ -153,6 +155,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 output.AppendLine("    uint lane;");
                 state.Add("lane");
+            }
+            foreach (string name in _vertexBuiltins)
+            {
+                output.AppendLine($"    uint {name};");
+                state.Add(name);
             }
             if (_stageInputs.Count != 0)
             {
@@ -565,6 +572,22 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             var defs = _parameters.Definitions;
             IoVariable io = (IoVariable)Constant(op.GetSource(0));
             int count = op.SourcesCount - (op.Inst == Instruction.Store ? 1 : 0);
+            if (Stage == ShaderStage.Vertex && !output && count == 1)
+            {
+                string builtin = io switch
+                {
+                    IoVariable.VertexIndex => "vertex_id",
+                    IoVariable.InstanceIndex => "instance_id",
+                    IoVariable.BaseVertex => "base_vertex",
+                    IoVariable.BaseInstance => "base_instance",
+                    _ => null,
+                };
+                if (builtin != null)
+                {
+                    _vertexBuiltins.Add(builtin);
+                    return ($"as_type<int>(ctx.{builtin})", AggregateType.S32);
+                }
+            }
             string name;
             string attribute;
             AggregateType type;
@@ -600,6 +623,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     (ShaderStage.Vertex, true, IoVariable.Position, 2) or
                     (ShaderStage.Fragment, false, IoVariable.FragmentCoord, 2) =>
                         ("position", "position", AggregateType.FP32 | AggregateType.Vector4),
+                    (ShaderStage.Vertex, true, IoVariable.PointSize, 1) =>
+                        ("pointSize", "point_size", AggregateType.FP32),
                     (ShaderStage.Fragment, true, IoVariable.FragmentOutputDepth, 1) =>
                         ("depth", "depth(any)", AggregateType.FP32),
                     (ShaderStage.Fragment, false, IoVariable.FrontFacing, 1) =>
@@ -683,6 +708,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             SamplerType shape = type & SamplerType.Mask;
             bool array = type.HasFlag(SamplerType.Array);
             bool shadow = type.HasFlag(SamplerType.Shadow);
+            bool cube = shape == SamplerType.TextureCube;
             bool fetch = flags.HasFlag(TextureFlags.IntCoords);
             bool explicitLod = flags.HasFlag(TextureFlags.LodLevel);
             bool offset = flags.HasFlag(TextureFlags.Offset);
@@ -694,23 +720,25 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             if ((flags & ~supported) != 0 ||
                 (gather && (fetch || explicitLod)) ||
-                (shadow && fetch) ||
-                shape is not (SamplerType.Texture2D or SamplerType.Texture3D) ||
+                ((shadow || cube) && fetch) ||
+                shape is not (SamplerType.Texture2D or SamplerType.Texture3D or SamplerType.TextureCube) ||
                 (type & ~(SamplerType.Mask | SamplerType.Array | SamplerType.Shadow)) != 0 ||
-                ((array || shadow) && (!sampled || shape != SamplerType.Texture2D)))
+                (cube && !sampled) ||
+                ((array || shadow) && (!sampled || shape == SamplerType.Texture3D)))
             {
                 throw Unsupported($"{op.Inst} {type} ({op.Flags})");
             }
 
             int dims = type.Dimensions;
-            string textureType = $"{(shadow ? "depth" : "texture")}{dims}d{(array ? "_array" : "")}";
+            string textureType = $"{(shadow ? "depth" : "texture")}{(cube ? "cube" : $"{dims}d")}{(array ? "_array" : "")}";
             if (query)
             {
                 _images[(def.Binding, 0)] = ($"{textureType}<float, access::sample>", def.Name);
                 string texture = $"ctx.resources->{def.Name}";
                 if (op.Index == 3) return ($"as_type<int>({texture}.get_num_mip_levels())", AggregateType.S32);
-                if (array && op.Index == dims) return ($"as_type<int>({texture}.get_array_size())", AggregateType.S32);
-                if ((uint)op.Index >= dims || op.SourcesCount != 1) throw Unsupported("texture size query operands");
+                int sizeDims = cube ? 2 : dims;
+                if (array && op.Index == sizeDims) return ($"as_type<int>({texture}.get_array_size())", AggregateType.S32);
+                if ((uint)op.Index >= sizeDims || op.SourcesCount != 1) throw Unsupported("texture size query operands");
                 string lod = As(op.GetSource(0), AggregateType.U32);
                 string dimension = op.Index switch { 0 => "width", 1 => "height", _ => "depth" };
                 return ($"as_type<int>({texture}.get_{dimension}({lod}))", AggregateType.S32);
