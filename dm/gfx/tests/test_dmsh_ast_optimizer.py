@@ -87,8 +87,10 @@ class AstOptimizer(unittest.TestCase):
                 initial = list(range(64))
                 initial[10:13] = [0x40700000, 0xc0000000, 0x80000000]
                 initial[13] = 0x87654321
+                initial[15:17] = [0xffc01234, 0x7f800000]
                 expected = [42, 13, 77, 99, 10, 13, 21, 12, 0x40400000, 0x4f000000] + initial[10:]
                 expected[14] = 0x543
+                expected[17:23] = [0xffffffff, 0, 0xffffffff, 0, 0xc0004380, 0xc0000000]
                 source = (self.work / f'{mode}.metal').read_text()
                 self.assertEqual(metal_kernel.run(source, 'main0', initial, 1, per_group=1, argument_buffer=True), expected)
 

@@ -312,6 +312,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
             string Arg(int i) => As(op.GetSource(i), InstructionInfo.GetSrcVarType(op.Inst, i));
             string Binary(string symbol) => $"({Arg(0)} {symbol} {Arg(1)})";
+            string Compare(string symbol) => fp32
+                ? $"(!{IsNan(Arg(0), "uint")} && !{IsNan(Arg(1), "uint")} && {Binary(symbol)})"
+                : Binary(symbol);
             string Unsigned(int i) => As(op.GetSource(i), AggregateType.U32);
             string Wrap(string symbol) => $"as_type<int>({As(op.GetSource(0), AggregateType.U32)} {symbol} {As(op.GetSource(1), AggregateType.U32)})";
             bool contract = _parameters.HostCapabilities.ReducedPrecision && !op.ForcePrecise;
@@ -337,6 +340,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.ExponentB2 when fp32 => $"exp2({Arg(0)})",
                 Instruction.SquareRoot when fp32 => $"sqrt({Arg(0)})",
                 Instruction.ReciprocalSquareRoot when fp32 => $"rsqrt({Arg(0)})",
+                Instruction.Sine when fp32 => $"sin({Arg(0)})",
+                Instruction.Cosine when fp32 => $"cos({Arg(0)})",
+                Instruction.IsNan => IsNan(As(op.GetSource(0), AggregateType.FP32), "uint"),
+                Instruction.PackHalf2x16 => $"as_type<uint>(half2({Arg(0)}, {Arg(1)}))",
+                Instruction.UnpackHalf2x16 when op.Index is 0 or 1 => $"float(as_type<half2>({Arg(0)})[{op.Index}])",
                 Instruction.Absolute when fp32 => $"fabs({Arg(0)})",
                 Instruction.Minimum or Instruction.MinimumU32 => $"{(fp32 ? "precise::min" : "min")}({Arg(0)}, {Arg(1)})",
                 Instruction.Maximum or Instruction.MaximumU32 => $"{(fp32 ? "precise::max" : "max")}({Arg(0)}, {Arg(1)})",
@@ -350,12 +358,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.BitfieldReverse => $"as_type<int>(reverse_bits({Unsigned(0)}))",
                 Instruction.ShiftLeft => Wrap("<<"),
                 Instruction.ShiftRightS32 or Instruction.ShiftRightU32 => Binary(">>"),
-                Instruction.CompareEqual => Binary("=="),
-                Instruction.CompareNotEqual when !fp32 => Binary("!="),
-                Instruction.CompareLess or Instruction.CompareLessU32 => Binary("<"),
-                Instruction.CompareLessOrEqual or Instruction.CompareLessOrEqualU32 => Binary("<="),
-                Instruction.CompareGreater or Instruction.CompareGreaterU32 => Binary(">"),
-                Instruction.CompareGreaterOrEqual or Instruction.CompareGreaterOrEqualU32 => Binary(">="),
+                Instruction.CompareEqual => Compare("=="),
+                Instruction.CompareNotEqual => Compare("!="),
+                Instruction.CompareLess or Instruction.CompareLessU32 => Compare("<"),
+                Instruction.CompareLessOrEqual or Instruction.CompareLessOrEqualU32 => Compare("<="),
+                Instruction.CompareGreater or Instruction.CompareGreaterU32 => Compare(">"),
+                Instruction.CompareGreaterOrEqual or Instruction.CompareGreaterOrEqualU32 => Compare(">="),
                 Instruction.LogicalAnd => Binary("&&"),
                 Instruction.LogicalOr => Binary("||"),
                 Instruction.LogicalExclusiveOr => Binary("!="),
@@ -418,6 +426,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _shared[id] = memory;
             return ($"ctx.shared{id}[{As(op.GetSource(1), AggregateType.S32)}]", type);
         }
+
+        // Relaxed Metal math may optimize away isnan().
+        private static string IsNan(string value, string uintType) =>
+            $"((as_type<{uintType}>({value}) & 0x7fffffffu) > 0x7f800000u)";
 
         private (string, AggregateType) Image(AstTextureOperation op)
         {
@@ -499,8 +511,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 _images[(samplerBinding, part)] = ("sampler", samplerName);
                 string lod = explicitLod ? As(op.GetSource(dims), AggregateType.FP32) : "0.0f";
-                // Relaxed Metal math may optimize away isnan().
-                string safeCoords = $"select({coord}, float{dims}(0.0f), (as_type<uint{dims}>({coord}) & 0x7fffffffu) > 0x7f800000u)";
+                string safeCoords = $"select({coord}, float{dims}(0.0f), {IsNan(coord, $"uint{dims}")})";
                 expr = $"{image}.sample(ctx.resources->{samplerName}, {safeCoords}, level({lod}))";
             }
 

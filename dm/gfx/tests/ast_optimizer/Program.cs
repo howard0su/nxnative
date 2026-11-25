@@ -64,6 +64,20 @@ static class Program
         main.Store(StorageKind.SharedMemory, Const(shared), Const(2), main.BitfieldExtractU32(bits, Const(8), Const(12)));
         main.Barrier();
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(14), main.Load(StorageKind.SharedMemory, Const(shared), Const(2)));
+        if (language == TargetLanguage.Metal)
+        {
+            Operand nan = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(15));
+            Operand infinity = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(16));
+            Operand ne = main.Add(Instruction.CompareNotEqual | Instruction.FP32, Local(), nan, fp);
+            Operand different = main.Add(Instruction.CompareNotEqual | Instruction.FP32, Local(), fp, other);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(17), main.IsNan(nan));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(18), ne);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(19), different);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(20), main.IsNan(infinity, 0));
+            Operand packed = main.PackHalf2x16(fp, other);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(21), packed);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(22), main.UnpackHalf2x16High(packed));
+        }
         main.Return();
 
         // Forward formal input values through another by-reference call. Its
