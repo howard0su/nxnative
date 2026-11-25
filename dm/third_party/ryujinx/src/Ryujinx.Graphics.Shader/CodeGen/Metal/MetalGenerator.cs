@@ -438,7 +438,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             bool fetch = sampled && op.Flags.HasFlag(TextureFlags.IntCoords);
             bool explicitLod = sampled && op.Flags.HasFlag(TextureFlags.LodLevel);
             TextureFlags supported = sampled ? TextureFlags.IntCoords | TextureFlags.LodLevel : TextureFlags.None;
+            if (sampled && op.Type == SamplerType.Texture2D)
+            {
+                supported |= TextureFlags.Offset | TextureFlags.Gather;
+            }
+            bool offset = (op.Flags & TextureFlags.Offset) != 0;
+            bool gather = (op.Flags & TextureFlags.Gather) != 0;
             if ((op.Flags & ~supported) != 0 || op.Set != 0 ||
+                (gather && (fetch || explicitLod)) ||
                 op.Type is not (SamplerType.Texture2D or SamplerType.Texture3D))
             {
                 throw Unsupported($"{op.Inst} {op.Type} ({op.Flags})");
@@ -453,7 +460,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             int dims = op.Type.Dimensions;
-            int expected = dims + (explicitLod ? 1 : 0);
+            int offsetIndex = dims + (explicitLod ? 1 : 0);
+            int componentIndex = offsetIndex + (offset ? dims : 0);
+            int expected = componentIndex + (gather ? 1 : 0);
             if (write ? op.SourcesCount < dims || op.SourcesCount > dims + 4 : op.SourcesCount != expected)
             {
                 throw Unsupported($"{op.Inst} operand count");
@@ -478,6 +487,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             string image = $"ctx.resources->{def.Name}";
             AggregateType coordType = !sampled || fetch ? AggregateType.U32 : AggregateType.FP32;
             string coord = $"{TypeName(coordType)}{dims}({string.Join(", ", Enumerable.Range(0, dims).Select(i => As(op.GetSource(i), coordType)))})";
+            string delta = offset
+                ? $"int2({As(op.GetSource(offsetIndex), AggregateType.S32)}, {As(op.GetSource(offsetIndex + 1), AggregateType.S32)})"
+                : "int2(0)";
             if (write)
             {
                 string values = string.Join(", ", Enumerable.Range(dims, 4).Select(i =>
@@ -489,6 +501,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (!sampled || fetch)
             {
                 string lod = explicitLod ? $", {As(op.GetSource(dims), AggregateType.U32)}" : "";
+                if (offset) coord = $"({coord} + as_type<uint2>({delta}))";
                 expr = $"{image}.read({coord}{lod})";
             }
             else
@@ -510,9 +523,22 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     throw Unsupported("sampled texture without a sampler");
                 }
                 _images[(samplerBinding, part)] = ("sampler", samplerName);
-                string lod = explicitLod ? As(op.GetSource(dims), AggregateType.FP32) : "0.0f";
                 string safeCoords = $"select({coord}, float{dims}(0.0f), {IsNan(coord, $"uint{dims}")})";
-                expr = $"{image}.sample(ctx.resources->{samplerName}, {safeCoords}, level({lod}))";
+                string args = $"ctx.resources->{samplerName}, {safeCoords}";
+                if (gather)
+                {
+                    if (op.GetSource(componentIndex) is not AstOperand { Type: OperandType.Constant, Value: >= 0 and <= 3 } component)
+                    {
+                        throw Unsupported("dynamic gather component");
+                    }
+                    expr = $"{image}.gather({args}, {delta}, component::{"xyzw"[component.Value]})";
+                }
+                else
+                {
+                    string lod = explicitLod ? As(op.GetSource(dims), AggregateType.FP32) : "0.0f";
+                    string offsetArg = offset ? $", {delta}" : "";
+                    expr = $"{image}.sample({args}, level({lod}){offsetArg})";
+                }
             }
 
             if (op.Index is <= 0 or > 15) throw Unsupported($"image result mask {op.Index}");

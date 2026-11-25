@@ -124,18 +124,24 @@ static class Program
         resources.Properties.AddOrUpdateTexture(new TextureDefinition(0, 20, "test_texture", SamplerType.Texture2D));
 
         EmitterContext main = new();
-        Operand pixel = Local(), texel = Local(), sample = Local();
+        Operand pixel = Local(), texel = Local(), sample = Local(), gathered = Local(), offsetSample = Local();
         main.Add(new TextureOperation(Instruction.ImageLoad, SamplerType.Texture2D, TextureFormat.R32Uint,
             TextureFlags.None, 0, 10, 1, [pixel], [Const(0), Const(0)]));
         main.Add(new TextureOperation(Instruction.ImageStore, SamplerType.Texture2D, TextureFormat.R32Uint,
             TextureFlags.None, 0, 10, 1, [], [Const(1), Const(0), main.IAdd(pixel, Const(13))]));
-        main.TextureSample(SamplerType.Texture2D, TextureFlags.IntCoords | TextureFlags.LodLevel,
-            new(0, 20), 1, [texel], [Const(1), Const(0), Const(0)]);
+        main.TextureSample(SamplerType.Texture2D, TextureFlags.IntCoords | TextureFlags.LodLevel | TextureFlags.Offset,
+            new(0, 20), 1, [texel], [Const(2), Const(0), Const(0), Const(-1), Const(0)]);
         Operand x = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(2));
         main.TextureSample(SamplerType.Texture2D, TextureFlags.LodLevel,
             new(0, 20), 1, [sample], [x, ConstF(0.5f), ConstF(0.0f)]);
+        main.TextureSample(SamplerType.Texture2D, TextureFlags.Gather,
+            new(0, 20), 8, [gathered], [ConstF(0.5f), ConstF(0.5f), Const(0)]);
+        main.TextureSample(SamplerType.Texture2D, TextureFlags.Offset,
+            new(0, 20), 1, [offsetSample], [ConstF(0.25f), ConstF(0.5f), Const(1), Const(0)]);
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(0), texel);
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(1), sample);
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(3), gathered);
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(4), offsetSample);
         main.Return();
 
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],
