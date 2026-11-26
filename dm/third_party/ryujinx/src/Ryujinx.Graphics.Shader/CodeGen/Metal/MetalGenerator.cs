@@ -225,15 +225,26 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 _wideImageOps.Select(o => (o.Op, "ulong", o.Dimensions, o.Array))))
             {
                 bool wide = element == "ulong";
+                bool buffer = dims == 1;
                 string shape = ImageShape(dims, array);
                 string sizes = "image.get_width(), image.get_height()" + (dims == 3 ? ", image.get_depth()" : "");
                 string layerParam = array ? ", uint layer" : "";
                 string layerGuard = array ? " && layer < image.get_array_size()" : "";
                 string layerArg = array ? ", layer" : "";
                 string parameters = wide ? "uint lo, uint hi" : op == "cas" ? $"{element} compare, {element} value" : $"{element} value";
-                output.AppendLine($"inline {(wide ? "uint" : element)} dm_image_{op}{(wide ? "64" : "")}(texture{shape}<{element}, access::read_write> image, uint{dims} coord{layerParam}, {parameters})");
+                string coords = buffer ? "uint coord, uint bias" : $"uint{dims} coord{layerParam}";
+                output.AppendLine($"inline {(wide ? "uint" : element)} dm_image_{op}{(wide ? "64" : "")}(texture{shape}<{element}, access::read_write> image, {coords}, {parameters})");
                 output.AppendLine("{");
-                output.AppendLine($"    if (!(all(coord < uint{dims}({sizes})){layerGuard})) return 0;");
+                if (buffer)
+                {
+                    output.AppendLine("    uint width = image.get_width();");
+                    output.AppendLine("    if (bias > width || coord >= width - bias) return 0;");
+                    output.AppendLine("    coord += bias;");
+                }
+                else
+                {
+                    output.AppendLine($"    if (!(all(coord < uint{dims}({sizes})){layerGuard})) return 0;");
+                }
                 if (wide)
                 {
                     output.AppendLine($"    image.atomic_{op}(coord{layerArg}, ulong4(as_type<ulong>(uint2(lo, hi))));");
@@ -1816,7 +1827,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _ => ", center_perspective",
         };
 
-        private static string ImageShape(int dims, bool array) => $"{dims}d{(array ? "_array" : "")}";
+        private static string ImageShape(int dims, bool array) => dims == 1 ? "_buffer" : $"{dims}d{(array ? "_array" : "")}";
 
         private (string, AggregateType) ImageAtomic(AstTextureOperation op)
         {
@@ -1835,12 +1846,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 _ => null,
             };
             bool wide = op.Format == TextureFormat.R32G32Uint;
+            bool buffer = op.Type == SamplerType.TextureBuffer;
             bool array = op.Type == (SamplerType.Texture2D | SamplerType.Array);
-            int dims = op.Type == SamplerType.Texture3D ? 3 : 2;
+            int dims = buffer ? 1 : op.Type == SamplerType.Texture3D ? 3 : 2;
             int coordinateCount = dims + (array ? 1 : 0);
             if (wide && (operation is not ("min" or "max") || !op.Flags.HasFlag(TextureFlags.AtomicDiscardResult)))
                 throw Unsupported("64-bit image atomics require min or max with no result");
-            if ((op.Type != SamplerType.Texture2D && !array && dims != 3) || op.Set != 0 ||
+            if ((op.Type != SamplerType.Texture2D && !array && dims != 3 && (!buffer || wide)) || op.Set != 0 ||
                 (!wide && op.Format is not (TextureFormat.R32Sint or TextureFormat.R32Uint)) ||
                 operation == null || op.SourcesCount != coordinateCount + (wide || operation == "cas" ? 2 : 1))
             {
@@ -1853,7 +1865,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             string U(int index) => As(op.GetSource(index), AggregateType.U32);
-            string coord = $"uint{dims}({string.Join(", ", Enumerable.Range(0, dims).Select(U))})";
+            string coord;
+            if (buffer)
+            {
+                var props = _parameters.Properties;
+                if (!props.BufferImageBiases.TryGetValue(op.GetTextureSetAndBinding(), out int bias))
+                    throw Unsupported("buffer image atomic without an offset table entry");
+
+                string table = UseBuffer(GetUniform(props.BufferImageBiasBinding));
+                coord = $"{U(0)}, {table}[{bias >> 2}][{bias & 3}]";
+            }
+            else
+            {
+                coord = $"uint{dims}({string.Join(", ", Enumerable.Range(0, dims).Select(U))})";
+            }
             string layer = array ? $", {U(dims)}" : "";
             if (wide)
             {

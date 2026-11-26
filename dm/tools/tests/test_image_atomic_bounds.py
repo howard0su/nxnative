@@ -290,13 +290,17 @@ class Compiler(unittest.TestCase):
             work = Path(temp)
             jobs = []
             expected = {}
-            for dim, shape in ((3, '2d'), (4, '2darray'), (5, '3d')):
-                for i, (x, y, z, compare, want) in enumerate(cases + (((0, 0, 3, 3, 3),) if dim != 3 else ())):
+            for dim, shape in ((1, 'buffer'), (3, '2d'), (4, '2darray'), (5, '3d')):
+                coordinates = cases + (((0, 0, 3, 3, 3),) if dim in (4, 5) else ())
+                if dim == 1:
+                    coordinates = cases[:3] + ((-2, 0, 0, 3, 3), (8, 0, 0, 3, 3))
+                for i, (x, y, z, compare, want) in enumerate(coordinates):
                     key = f'cas_{dim}_{i}'
                     code = work / (key + '.bin')
                     code.write_bytes(synthetic_shader(x, y, z, dim=dim, discard=False, consume_result=True, cas=(compare, 7)))
                     jobs.append(dict(key=key, backend='metal', stage='cs', code=str(code),
-                                     img={'0': dict(type=shape, fmt='R32Uint')}, local=[1, 1, 1], debug=True))
+                                     img={'0': dict(type='buf' if dim == 1 else shape, fmt='R32Uint')},
+                                     local=[1, 1, 1], debug=True))
                     expected[key] = (shape, want)
             for operation, method, value, want in ((5, 'fetch_and', 1, 4), (7, 'fetch_xor', 1, 5), (8, 'exchange', 7, 10)):
                 code = work / (method + '.bin')
@@ -310,10 +314,18 @@ class Compiler(unittest.TestCase):
             result = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(path), str(work)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(list(work.glob('*.spv')))
+            import dmsh_reflect
             for key, gpu in expected.items():
                 with self.subTest(key=key):
                     msl = work / (key + '.metal')
                     self.assertIn('atomic_' + ('compare_exchange_weak' if key.startswith('cas_') else key), msl.read_text())
+                    if gpu[0] == 'buffer':
+                        res = json.loads((work / (key + '.res.json')).read_text())
+                        bindings = {b['kind']: b for b in dmsh_reflect.reflect(key, 'cs', '', res)}
+                        image = bindings[dmsh_abi.KIND_IMG]
+                        self.assertTrue(image['atomic'])
+                        self.assertEqual(image['tbx'], 0)
+                        self.assertEqual(bindings[dmsh_abi.KIND_TBIAS]['n'], 4)  # one uint4
                     self.compile_metal(msl, work, key, gpu=gpu)
 
     def test_descriptor_sized_formats(self):

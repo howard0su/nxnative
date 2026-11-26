@@ -3167,7 +3167,7 @@ Direct Metal emits `main0_u` from the same structured shader body as `main0` and
 
 ### Bounds of image atomics
 
-- **Direct Metal:** emits native 32-bit texture atomics for 2D, 2D-array and 3D images. CAS returns the old texel, retrying only while Metal reports failure and still observes the comparison value. M1 readback verifies CAS success, mismatch, invalid coordinates, AND, XOR and exchange. Direct buffer-image atomics still require the bound-view offset lowering.
+- **Direct Metal:** emits native 32-bit texture atomics for buffer, 2D, 2D-array and 3D images. For buffer images it uses the host's offset table and bounds-checks the original coordinate against the view width minus its offset before adding that offset. This prevents accesses to the alignment prefix and avoids wrapping a negative coordinate into the view. CAS returns the old texel, retrying only while Metal reports failure and still observes the comparison value. M1 readback verifies CAS success, mismatch, invalid coordinates, AND, XOR and exchange, including buffer CAS at offsets zero and two.
 
 - **Symptom:** Metal shader validation reports invalid image-atomic stores even with an image-sized scratch buffer; without validation, GPU page faults can freeze rendering.
 - **Cause:** the translator lost the surface instruction's `IGN` bounds mode before lowering an image atomic, so a coordinate outside the image reached memory. Neither a pointer nor a native texture atomic outside its image is defined on Metal.
