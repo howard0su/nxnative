@@ -391,8 +391,8 @@ class Compiler(unittest.TestCase):
                 shape, expected = gpu
                 table = re.search(r'_c%d\s*\[\[id\((\d+)\)\]\]' % TBIAS_BANK, msl.read_text())   # a buffer image's offset table (buffer_image_bias)
                 image = re.search(r'texture_buffer<[^>]*>\s+\w+_i_\w+\s*\[\[id\((\d+)\)\]\]', msl.read_text())
-                self.assertEqual(table is not None, shape == 'buffer', key)
-                self.assertEqual(image is not None, shape == 'buffer', key)
+                self.assertEqual(table is not None, shape in ('buffer', 'rows'), key)
+                self.assertEqual(image is not None, shape in ('buffer', 'rows'), key)
                 for bias in ((0, 2) if table else (None,)):   # 2: the image at word 2 of its view, as the host binds one at a pool offset 8 mod 16
                     subprocess.run([str(executable), str(library), str(expected), shape, *([str(bias), table.group(1), image.group(1)] if table and image else []),
                                     *([str(sampled_id)] if sampled_id is not None else [])], check=True,
@@ -608,8 +608,8 @@ class Compiler(unittest.TestCase):
         surface = (0x48 << 36) | (1 << 33) | (4 << 20) | (7 << 16)
         program = [mov(0, 16383), mov(1, 0), base('Tld') | texture | (255 << 20) | 4,
                    base('SustD') | surface | (1 << 8) | 4, mov(1, 1),
-                   base('Txq') | texture | (1 << 22) | (255 << 8) | 5,
-                   base('SustD') | (surface & ~(0xff << 20)) | (5 << 20) | (1 << 8) | 5, base('Exit') | (7 << 16) | 15]
+                   base('Txq') | texture | (1 << 22) | (255 << 8) | 4,
+                   base('SustD') | surface | (1 << 8) | 4, base('Exit') | (7 << 16) | 15]
         words = []
         for i, instruction in enumerate(program):
             if i % 3 == 0: words.append(0)
@@ -644,7 +644,22 @@ class Compiler(unittest.TestCase):
             self.assertTrue(depends_on_add(x[2]))
             msl = work / 'rows.metal'
             subprocess.run([str(SPIRV_CROSS), *XC, str(spv), '--output', str(msl)], check=True)
-            self.compile_metal(msl, work, 'rows')
+            import dmsh_reflect
+            legacy = next(b for b in dmsh_reflect.reflect('rows', 'cs', msl.read_text(), res) if b['kind'] == dmsh_abi.KIND_TEX)
+            self.compile_metal(msl, work, 'rows', gpu=('rows', 0x40200000), sampled_id=legacy['arg_id'])
+            direct_jobs = json.loads(jobs.read_text())
+            direct_jobs[0].update(key='rows_direct', backend='metal')
+            jobs.write_text(json.dumps(direct_jobs))
+            subprocess.run([os.environ['DMSH_TEST_XLATE'], str(jobs), str(work)], check=True)
+            self.assertFalse((work / 'rows_direct.spv').exists())
+            res = json.loads((work / 'rows_direct.res.json').read_text())
+            bindings = {b['kind']: b for b in dmsh_reflect.reflect('rows_direct', 'cs', '', res)}
+            texture = bindings[dmsh_abi.KIND_TEX]
+            self.assertTrue(texture['fetch1d'])
+            self.assertEqual(texture['tbx'], 0)
+            self.assertEqual(bindings[dmsh_abi.KIND_IMG]['tbx'], 2)
+            self.compile_metal(work / 'rows_direct.metal', work, 'rows_direct', gpu=('rows', 0x40200000),
+                               sampled_id=texture['arg_id'])
 
     def test_real_translation_and_cross(self):
         self.assertTrue(os.access(SPIRV_CROSS, os.X_OK), f'{SPIRV_CROSS} required for compiler acceptance')

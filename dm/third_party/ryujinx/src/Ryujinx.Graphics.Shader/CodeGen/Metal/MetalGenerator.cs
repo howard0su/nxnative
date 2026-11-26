@@ -50,6 +50,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedSet<int> _rawVectorWidths = new();
         private bool _bufferImageLoad;
         private bool _bufferImageStore;
+        private bool _rowWrappedFetch;
         private readonly SortedSet<(string Op, string Element, int Dimensions, bool Array)> _imageAtomics = new();
         private bool _indexedFragmentInput;
         private readonly HashSet<int> _atomicImages = new();
@@ -235,6 +236,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("template<typename T, access A> inline void dm_buffer_image_store(texture_buffer<T, A> image, uint coord, uint bias, vec<T, 4> value) {");
                 output.AppendLine("    uint width = image.get_width();");
                 output.AppendLine("    if (bias <= width && coord < width - bias) image.write(value, coord + bias);");
+                output.AppendLine("}");
+            }
+            if (_rowWrappedFetch)
+            {
+                output.AppendLine("inline float4 dm_row_fetch(texture2d<float> image, uint2 coord, uint lod, uint bias, uint width) {");
+                output.AppendLine("    if (!width) return image.read(coord, lod);");
+                output.AppendLine("    uint linear = coord.x | (coord.y << 14);");
+                output.AppendLine("    if (linear >= width || linear > 0xffffffffu - bias) return float4(0);");
+                output.AppendLine("    uint moved = linear + bias;");
+                output.AppendLine("    return image.read(uint2(moved & 0x3fffu, moved >> 14), lod);");
                 output.AppendLine("}");
             }
             foreach (var (op, element, dims, array) in _imageAtomics.Concat(
@@ -1614,10 +1625,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             TextureDefinition? separateSampler = op.IsSeparate ? props.Textures[op.GetSamplerSetAndBinding()] : null;
             bool textureIndexed = def.ArrayLength != 1;
             bool samplerIndexed = separateSampler is { ArrayLength: not 1 };
+            bool rowWrapped = !textureIndexed && def.Type == SamplerType.Texture2D && props.BufferRowWidths.ContainsKey(key);
             if ((textureIndexed && !def.UniformHandleTable && !def.BindlessPool) ||
                 (samplerIndexed && separateSampler is { BindlessPool: false }) ||
                 (props.BufferImageBiases.ContainsKey(key) && !bufferImage) ||
-                (props.BufferTextureBiases.ContainsKey(key) && !bufferTexture))
+                (props.BufferTextureBiases.ContainsKey(key) && !bufferTexture && !rowWrapped))
             {
                 throw Unsupported($"image resource {def.Name} ({def.Type}, array length {def.ArrayLength}, " +
                     $"separate {op.IsSeparate}, table {def.UniformHandleTable}, image bias {props.BufferImageBiases.ContainsKey(key)}, " +
@@ -1668,6 +1680,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 if (shape is SamplerType.Texture2D or SamplerType.Texture3D) supported |= TextureFlags.Derivatives;
                 if (shape == SamplerType.Texture3D) supported |= TextureFlags.Offset;
             }
+            if (rowWrapped && fetch && shape == SamplerType.Texture2D)
+                supported |= TextureFlags.RowWrap;
             if (sampled && shape == SamplerType.Texture2D)
             {
                 supported |= TextureFlags.Offset | TextureFlags.Offsets | TextureFlags.Gather;
@@ -1737,6 +1751,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 string lod = multisample ? "" : As(op.GetSource(first), AggregateType.U32);
                 string dimension = op.Index switch { 0 => "width", 1 => "height", _ => "depth" };
+                if (rowWrapped && op.Index == 0)
+                {
+                    string width = BufferBias(key, props.BufferRowWidths);
+                    return ($"as_type<int>({width} != 0u ? min({width}, 16384u) : {texture}.get_width({lod}))", AggregateType.S32);
+                }
                 return ($"as_type<int>({texture}.get_{dimension}({lod}))", AggregateType.S32);
             }
             int referenceIndex = first + dims + (array && !queryLod ? 1 : 0);
@@ -1794,7 +1813,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 string lod = multisample || explicitLod ? $", {As(op.GetSource(lodIndex), AggregateType.U32)}" : "";
                 if (offset) coord = $"({coord} + as_type<uint2>({delta}))";
-                expr = $"{image}.read({coord}{layer}{lod})";
+                if (flags.HasFlag(TextureFlags.RowWrap))
+                {
+                    _rowWrappedFetch = true;
+                    string level = explicitLod ? As(op.GetSource(lodIndex), AggregateType.U32) : "0u";
+                    expr = $"dm_row_fetch({image}, {coord}, {level}, {BufferBias(key, props.BufferTextureBiases)}, {BufferBias(key, props.BufferRowWidths)})";
+                }
+                else
+                {
+                    expr = $"{image}.read({coord}{layer}{lod})";
+                }
             }
             else
             {
