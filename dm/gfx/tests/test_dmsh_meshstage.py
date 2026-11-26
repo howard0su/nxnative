@@ -722,7 +722,13 @@ class OnGpu(unittest.TestCase):
     def test_spilled_payload_object_to_mesh_on_gpu(self):
         # End-to-end GPU check of >16 KB task-to-mesh payload spill: 64 object groups each write 27,904 bytes (6,976 words) of unique data and launch 4 mesh groups (26 threads);
         # every mesh group verifies word 0 (its mesh workgroup index) and all 6,974 payload words (words 2..6975), then a second draw with cap=16 verifies groups past dm_spill[0] launch nothing
-        pay_bytes, pay_words = 27904, 6976
+        self.check_payload_on_gpu(27904, spilled=True)
+
+    def test_inline_payload_object_to_mesh_on_gpu(self):
+        self.check_payload_on_gpu(512, spilled=False)
+
+    def check_payload_on_gpu(self, pay_bytes, *, spilled):
+        pay_words = pay_bytes // 4
         ti = ms.info(control(6, threads=32, payload=pay_bytes), bytes(0x80))
         tlay, tsize = ms.memory(ti)
         t_out = tlay[2] // 4
@@ -737,14 +743,17 @@ kernel void main0(uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 """
         mi = ms.info(control(7, threads=26, payload=pay_bytes, task=1, max_v=64, max_p=126), sph(0xf0, b'\x30'))
         mlay, msize = ms.memory(mi)
+        m_in = mlay[1] // 4
+        def legacy_in(k): return f'_24[{k}]' if spilled else f'_23[{m_in}u + {k}]'
+        def direct_in(k): return f'payload[{k}]' if spilled else f'mem[{m_in}u + {k}]'
         m_kernel = HEAD + f"""
 kernel void main0(device atomic_uint* dm_rep [[buffer(1)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {{
     threadgroup spvUnsafeArray<uint, {msize // 4}> _23;
-    threadgroup spvUnsafeArray<uint, {pay_words}> _24;
-    uint lane = gl_LocalInvocationID.x, mg = _23[0], w0 = _24[0], tag = _24[2] ^ (2u * 0x85EBCA6Bu), bad = 0u;
+    {f'threadgroup spvUnsafeArray<uint, {pay_words}> _24;' if spilled else ''}
+    uint lane = gl_LocalInvocationID.x, mg = _23[0], w0 = {legacy_in('0u')}, tag = {legacy_in('2u')} ^ (2u * 0x85EBCA6Bu), bad = 0u;
     if (w0 != mg) bad = 1u;
-    for (uint k = 2u + lane; k < {pay_words}u; k += 26u) if (_24[k] != (tag ^ (k * 0x85EBCA6Bu))) bad = 1u;
+    for (uint k = 2u + lane; k < {pay_words}u; k += 26u) if ({legacy_in('k')} != (tag ^ (k * 0x85EBCA6Bu))) bad = 1u;
     if (bad != 0u) atomic_fetch_add_explicit(dm_rep, 1u, memory_order_relaxed);
     if (lane == 0u) {{ atomic_fetch_add_explicit(dm_rep + 1, 1u, memory_order_relaxed); atomic_fetch_add_explicit(dm_rep + 2, tag, memory_order_relaxed); }}
 }}
@@ -771,18 +780,18 @@ struct DmMeshPayload {{
 }};
 struct spvDescriptorSetBuffer0 {{ device atomic_uint* report [[id(0)]]; }};
 inline void dm_stage_body(constant spvDescriptorSetBuffer0& resources, uint3 tid,
-                          threadgroup uint* mem, DmMeshPayload payload)
+                          threadgroup uint* mem{', DmMeshPayload payload' if spilled else ''})
 {{
-    uint lane = tid.x, tag = payload[2] ^ (2u * 0x85EBCA6Bu), bad = payload[0] != mem[0];
+    uint lane = tid.x, tag = {direct_in('2u')} ^ (2u * 0x85EBCA6Bu), bad = {direct_in('0u')} != mem[0];
     for (uint k = 2u + lane; k < {pay_words}u; k += 26u)
-        if (payload[k] != (tag ^ (k * 0x85EBCA6Bu))) bad = 1u;
+        if ({direct_in('k')} != (tag ^ (k * 0x85EBCA6Bu))) bad = 1u;
     if (bad) atomic_fetch_add_explicit(resources.report, 1u, memory_order_relaxed);
     if (lane == 0u) {{
         atomic_fetch_add_explicit(resources.report + 1, 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(resources.report + 2, tag, memory_order_relaxed);
     }}
 }}
-""", mi, dict(body, resources=True, payload=True))
+""", mi, dict(body, resources=True, payload=spilled))
         runner = r"""#import <Metal/Metal.h>
 #include <stdio.h>
 #include <string.h>
@@ -795,13 +804,13 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!tl || !ml) { printf("%s\n", err.localizedDescription.UTF8String); return 1; }
     MTLMeshRenderPipelineDescriptor *pd = [MTLMeshRenderPipelineDescriptor new];
     pd.objectFunction = [tl newFunctionWithName:@"main0"]; pd.meshFunction = [ml newFunctionWithName:@"main0_z"]; pd.fragmentFunction = [ml newFunctionWithName:@"dm_fs"];
-    pd.payloadMemoryLength = 16; pd.maxTotalThreadsPerObjectThreadgroup = 32; pd.maxTotalThreadsPerMeshThreadgroup = 26;
+    pd.payloadMemoryLength = SPILLED ? 16 : PAY_BYTES; pd.maxTotalThreadsPerObjectThreadgroup = 32; pd.maxTotalThreadsPerMeshThreadgroup = 26;
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithMeshDescriptor:pd options:0 reflection:nil error:&err];
     if (!ps) { printf("%s\n", err.localizedDescription.UTF8String); return 2; }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget; id<MTLTexture> tgt = [dev newTextureWithDescriptor:td];
-    id<MTLBuffer> spill = [dev newBufferWithLength:16 + 64 * PAY_BYTES options:MTLResourceStorageModeShared];
+    id<MTLBuffer> spill = SPILLED ? [dev newBufferWithLength:16 + 64 * PAY_BYTES options:MTLResourceStorageModeShared] : nil;
     id<MTLBuffer> rep = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
     id<MTLBuffer> resources = nil;
     if (argc > 3) {
@@ -813,9 +822,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     uint32_t rec[2] = {64, 10};
     id<MTLBuffer> draw = [dev newBufferWithBytes:rec length:sizeof rec options:MTLResourceStorageModeShared];
     id<MTLCommandQueue> q = [dev newCommandQueue];
-    for (int pass = 0; pass < 2; pass++) {
+    for (int pass = 0; pass < (SPILLED ? 2 : 1); pass++) {
         uint32_t cap = pass == 0 ? 64u : 16u;
-        ((uint32_t *)spill.contents)[0] = cap;
+        if (spill) ((uint32_t *)spill.contents)[0] = cap;
         memset(rep.contents, 0, 16);
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = tgt; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
@@ -823,14 +832,14 @@ int main(int argc, char **argv) { @autoreleasepool {
         id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
         [en setRenderPipelineState:ps];
         [en setObjectBuffer:draw offset:0 atIndex:DRAW_SLOT];
-        [en setObjectBuffer:spill offset:0 atIndex:SPILL_SLOT];
+        if (spill) [en setObjectBuffer:spill offset:0 atIndex:SPILL_SLOT];
         if (resources) {
             [en useResource:rep usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
             [en setMeshBuffer:resources offset:0 atIndex:0];
         } else {
             [en setMeshBuffer:rep offset:0 atIndex:1];
         }
-        [en setMeshBuffer:spill offset:0 atIndex:SPILL_SLOT];
+        if (spill) [en setMeshBuffer:spill offset:0 atIndex:SPILL_SLOT];
         [en drawMeshThreadgroups:MTLSizeMake(64, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(32, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(26, 1, 1)];
         [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.error) { printf("%s\n", cb.error.localizedDescription.UTF8String); return 1; }
@@ -841,7 +850,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     return 0; } }
 """
-        defs = dict(PAY_BYTES=pay_bytes, DRAW_SLOT=abi.MESH_DRAW_SLOT, SPILL_SLOT=abi.MESH_SPILL_SLOT)
+        defs = dict(PAY_BYTES=pay_bytes, SPILLED=int(spilled), DRAW_SLOT=abi.MESH_DRAW_SLOT, SPILL_SLOT=abi.MESH_SPILL_SLOT)
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             (d / 'run.m').write_text(''.join(f'#define {k} {v}\n' for k, v in defs.items()) + runner)
