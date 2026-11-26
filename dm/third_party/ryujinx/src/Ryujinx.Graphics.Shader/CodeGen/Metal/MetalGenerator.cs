@@ -48,7 +48,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedSet<string> _boundedAtomics = new();
         private readonly SortedSet<string> _casSpaces = new();
         private readonly SortedSet<int> _rawVectorWidths = new();
-        private readonly SortedSet<(string Op, string Element)> _imageAtomics = new();
+        private readonly SortedSet<(string Op, string Element, int Dimensions, bool Array)> _imageAtomics = new();
         private bool _indexedFragmentInput;
         private readonly HashSet<int> _atomicImages = new();
         private readonly HashSet<int> _wideAtomicImages = new();
@@ -221,25 +221,35 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("}");
             }
 
-            foreach (var (op, element) in _imageAtomics)
+            foreach (var (op, element, dims, array) in _imageAtomics.Concat(
+                _wideImageOps.Select(o => (o.Op, "ulong", o.Dimensions, o.Array))))
             {
-                output.AppendLine($"inline {element} dm_image_{op}(texture2d<{element}, access::read_write> image, uint2 coord, {element} value)");
-                output.AppendLine("{");
-                output.AppendLine("    if (!all(coord < uint2(image.get_width(), image.get_height()))) return 0;");
-                output.AppendLine($"    return image.atomic_fetch_{op}(coord, value).x;");
-                output.AppendLine("}");
-            }
-            foreach (var (op, dims, array) in _wideImageOps)
-            {
+                bool wide = element == "ulong";
                 string shape = ImageShape(dims, array);
                 string sizes = "image.get_width(), image.get_height()" + (dims == 3 ? ", image.get_depth()" : "");
                 string layerParam = array ? ", uint layer" : "";
                 string layerGuard = array ? " && layer < image.get_array_size()" : "";
                 string layerArg = array ? ", layer" : "";
-                output.AppendLine($"inline uint dm_image_{op}64(texture{shape}<ulong, access::read_write> image, uint{dims} coord{layerParam}, uint lo, uint hi)");
+                string parameters = wide ? "uint lo, uint hi" : op == "cas" ? $"{element} compare, {element} value" : $"{element} value";
+                output.AppendLine($"inline {(wide ? "uint" : element)} dm_image_{op}{(wide ? "64" : "")}(texture{shape}<{element}, access::read_write> image, uint{dims} coord{layerParam}, {parameters})");
                 output.AppendLine("{");
-                output.AppendLine($"    if (all(coord < uint{dims}({sizes})){layerGuard}) image.atomic_{op}(coord{layerArg}, ulong4(as_type<ulong>(uint2(lo, hi))));");
-                output.AppendLine("    return 0u;"); // The IR can keep an unused destination for a reduction.
+                output.AppendLine($"    if (!(all(coord < uint{dims}({sizes})){layerGuard})) return 0;");
+                if (wide)
+                {
+                    output.AppendLine($"    image.atomic_{op}(coord{layerArg}, ulong4(as_type<ulong>(uint2(lo, hi))));");
+                    output.AppendLine("    return 0u;"); // The IR can keep an unused destination for a reduction.
+                }
+                else if (op == "cas")
+                {
+                    output.AppendLine($"    {element}4 expected(compare);");
+                    output.AppendLine($"    while (!image.atomic_compare_exchange_weak(coord{layerArg}, &expected, {element}4(value)) && expected.x == compare) {{}}");
+                    output.AppendLine("    return expected.x;");
+                }
+                else
+                {
+                    string method = op == "exchange" ? "atomic_exchange" : $"atomic_fetch_{op}";
+                    output.AppendLine($"    return image.{method}(coord{layerArg}, value).x;");
+                }
                 output.AppendLine("}");
             }
 
@@ -1816,6 +1826,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 TextureFlags.None => "add",
                 TextureFlags.BitwiseOr => "or",
+                TextureFlags.BitwiseAnd => "and",
+                TextureFlags.BitwiseXor => "xor",
+                TextureFlags.Swap => "exchange",
+                TextureFlags.CAS => "cas",
                 TextureFlags.Minimum => "min",
                 TextureFlags.Maximum => "max",
                 _ => null,
@@ -1826,9 +1840,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             int coordinateCount = dims + (array ? 1 : 0);
             if (wide && (operation is not ("min" or "max") || !op.Flags.HasFlag(TextureFlags.AtomicDiscardResult)))
                 throw Unsupported("64-bit image atomics require min or max with no result");
-            if ((op.Type != SamplerType.Texture2D && !(wide && (array || dims == 3))) || op.Set != 0 ||
+            if ((op.Type != SamplerType.Texture2D && !array && dims != 3) || op.Set != 0 ||
                 (!wide && op.Format is not (TextureFormat.R32Sint or TextureFormat.R32Uint)) ||
-                operation == null || op.SourcesCount != coordinateCount + (wide ? 2 : 1))
+                operation == null || op.SourcesCount != coordinateCount + (wide || operation == "cas" ? 2 : 1))
             {
                 throw Unsupported($"image atomic {op.Type}, {op.Format}, {op.Flags}, {op.SourcesCount} operands");
             }
@@ -1840,6 +1854,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
             string U(int index) => As(op.GetSource(index), AggregateType.U32);
             string coord = $"uint{dims}({string.Join(", ", Enumerable.Range(0, dims).Select(U))})";
+            string layer = array ? $", {U(dims)}" : "";
             if (wide)
             {
                 if (_imageAccess.ContainsKey(def.Binding))
@@ -1848,7 +1863,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 _wideImageOps.Add((operation, dims, array));
                 _atomicImages.Add(def.Binding);
                 _images[(def.Binding, 0)] = ($"texture{ImageShape(dims, array)}<ulong, access::read_write>", def.Name);
-                string layer = array ? $", {U(dims)}" : "";
                 return ($"dm_image_{operation}64(ctx.resources->{def.Name}, {coord}{layer}, {U(coordinateCount)}, {U(coordinateCount + 1)})",
                     AggregateType.U32);
             }
@@ -1856,11 +1870,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 throw Unsupported("ordinary access to a 64-bit atomic image");
             AggregateType type = op.Format.GetComponentType();
             string element = TypeName(type);
-            _imageAtomics.Add((operation, element));
+            _imageAtomics.Add((operation, element, dims, array));
             _atomicImages.Add(def.Binding);
             _imageAccess[def.Binding] = (true, true);
-            _images[(def.Binding, 0)] = ($"texture2d<{element}, access::read_write>", def.Name);
-            return ($"dm_image_{operation}(ctx.resources->{def.Name}, {coord}, {As(op.GetSource(2), type)})", type);
+            _images[(def.Binding, 0)] = ($"texture{ImageShape(dims, array)}<{element}, access::read_write>", def.Name);
+            string operands = string.Join(", ", Enumerable.Range(coordinateCount, op.SourcesCount - coordinateCount)
+                .Select(i => As(op.GetSource(i), type)));
+            return ($"dm_image_{operation}(ctx.resources->{def.Name}, {coord}{layer}, {operands})", type);
         }
 
         private string GlobalWord(AstOperation op, int count)

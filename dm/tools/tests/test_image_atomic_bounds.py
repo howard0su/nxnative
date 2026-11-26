@@ -52,14 +52,15 @@ def offset(coord, extent):
     return coord[0] + extent[0] * (coord[1] + extent[1] * coord[2])
 
 
-def synthetic_shader(x, y, layer=0, *, array=True, mode=0, discard=True, reduction=False, size=0, dim=None, bindless=None, consume_result=False, cas=None):
+def synthetic_shader(x, y, layer=0, *, array=True, mode=0, discard=True, reduction=False, size=0, dim=None, bindless=None, consume_result=False, cas=None,
+                     operation=2, value=1):
     table = (RYU / 'Decoders/InstTable.cs').read_text()
     def base(name):
         pattern = re.search(r'Add\("([01x]{64})", InstName\.' + name + r'\s*,', table)[1]
         return int(pattern.replace('x', '0'), 2)
     def mov(reg, value):
         return base('Mov32i') | ((value & 0xffffffff) << 20) | (7 << 16) | (15 << 12) | reg
-    instructions = [mov(0, x), mov(1, y), mov(2, layer), mov(3, cas[0] if cas else 1)]
+    instructions = [mov(0, x), mov(1, y), mov(2, layer), mov(3, cas[0] if cas else value)]
     dim = (4 if array else 3) if dim is None else dim
     if cas:
         # SUATOM.CAS R4, [R0..R2], R3, R4: compare with R3, swap in R4, the old texel into R4.
@@ -70,7 +71,7 @@ def synthetic_shader(x, y, layer=0, *, array=True, mode=0, discard=True, reducti
     elif reduction:
         op = base('Sured') | (mode << 49) | (0x48 << 36) | (dim << 33) | (2 << 24) | (7 << 16) | 3
     else:
-        op = base('Suatom') | (mode << 49) | (0x48 << 36) | (dim << 33) | (2 << 29) | (3 << 20) | (7 << 16) | (255 if discard else 4)
+        op = base('Suatom') | (mode << 49) | (0x48 << 36) | (dim << 33) | (operation << 29) | (3 << 20) | (7 << 16) | (255 if discard else 4)
     op |= size << (20 if reduction else 51)
     if bindless is not None:
         assert reduction  # This fixture uses SURED.B's non-returning form.
@@ -282,6 +283,38 @@ class Compiler(unittest.TestCase):
                         self.assertIn('atomic_compare_exchange_weak', cross(spv, msl))
                         expected = (10 if compare == 3 else 6) if x == 0 else 3
                         self.compile_metal(msl, work, key, gpu=('buffer' if image == 'buf' else image, expected))
+
+    def test_direct_image_atomics_return_old_value_and_guard_all_axes(self):
+        cases = ((0, 0, 0, 3, 10), (0, 0, 0, 2, 6), (-1, 0, 0, 3, 3), (0, 4, 0, 3, 3))
+        with tempfile.TemporaryDirectory(prefix='dm-direct-image-atomic-') as temp:
+            work = Path(temp)
+            jobs = []
+            expected = {}
+            for dim, shape in ((3, '2d'), (4, '2darray'), (5, '3d')):
+                for i, (x, y, z, compare, want) in enumerate(cases + (((0, 0, 3, 3, 3),) if dim != 3 else ())):
+                    key = f'cas_{dim}_{i}'
+                    code = work / (key + '.bin')
+                    code.write_bytes(synthetic_shader(x, y, z, dim=dim, discard=False, consume_result=True, cas=(compare, 7)))
+                    jobs.append(dict(key=key, backend='metal', stage='cs', code=str(code),
+                                     img={'0': dict(type=shape, fmt='R32Uint')}, local=[1, 1, 1], debug=True))
+                    expected[key] = (shape, want)
+            for operation, method, value, want in ((5, 'fetch_and', 1, 4), (7, 'fetch_xor', 1, 5), (8, 'exchange', 7, 10)):
+                code = work / (method + '.bin')
+                code.write_bytes(synthetic_shader(0, 0, dim=3, discard=False, consume_result=True,
+                                                  operation=operation, value=value))
+                jobs.append(dict(key=method, backend='metal', stage='cs', code=str(code),
+                                 img={'0': dict(type='2d', fmt='R32Uint')}, local=[1, 1, 1], debug=True))
+                expected[method] = ('2d', want)
+            path = work / 'jobs.json'
+            path.write_text(json.dumps(jobs))
+            result = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(path), str(work)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(list(work.glob('*.spv')))
+            for key, gpu in expected.items():
+                with self.subTest(key=key):
+                    msl = work / (key + '.metal')
+                    self.assertIn('atomic_' + ('compare_exchange_weak' if key.startswith('cas_') else key), msl.read_text())
+                    self.compile_metal(msl, work, key, gpu=gpu)
 
     def test_descriptor_sized_formats(self):
         # Sd32 takes its format from the descriptor. Validate that original
