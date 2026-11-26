@@ -238,6 +238,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("    if (bias <= width && coord < width - bias) image.write(value, coord + bias);");
                 output.AppendLine("}");
             }
+            if (_handleTableElements.Any(p => _poolKinds.ContainsKey(p.Key) && p.Value.StartsWith("texture_buffer<", StringComparison.Ordinal)))
+            {
+                output.AppendLine("template<typename P> inline uint dm_buffer_pool_bias(constant P* p, uint index) {");
+                output.AppendLine("    return reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p) + p->bias)[index];");
+                output.AppendLine("}");
+            }
             if (_rowWrappedFetch)
             {
                 output.AppendLine("inline float4 dm_row_fetch(texture2d<float> image, uint2 coord, uint lod, uint bias, uint width) {");
@@ -317,7 +323,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 foreach (var (name, element) in _handleTableElements.OrderBy(p => p.Key, StringComparer.Ordinal))
                 {
-                    output.AppendLine($"struct DmHandleTable_{name} {{ uint n; ulong seen; array<{element}, 1> e; }};");
+                    string bias = _poolKinds.ContainsKey(name) && element.StartsWith("texture_buffer<", StringComparison.Ordinal) ? " uint bias;" : "";
+                    output.AppendLine($"struct DmHandleTable_{name} {{ uint n;{bias} ulong seen; array<{element}, 1> e; }};");
                 }
                 output.AppendLine("struct spvDescriptorSetBuffer0\n{");
                 foreach (BufferDefinition buffer in _buffers.Values.OrderBy(b => !_parameters.Properties.ConstantBuffers.ContainsKey(b.Binding)).ThenBy(b => b.Binding))
@@ -1785,8 +1792,25 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             string image = Resource(def, 0, def.Name, $"{textureType}<{TypeName(element)}, access::{access}>");
             AggregateType coordType = !sampled || fetch ? AggregateType.U32 : AggregateType.FP32;
-            string coord = bufferImage ? $"{As(op.GetSource(first), coordType)}, {BufferBias(key, props.BufferImageBiases)}" :
-                $"{TypeName(coordType)}{dims}({string.Join(", ", Enumerable.Range(first, dims).Select(i => As(op.GetSource(i), coordType)))})";
+            string coord;
+            if (bufferImage)
+            {
+                string bias;
+                if (def.BindlessPool)
+                {
+                    string pool = $"ctx.resources->{def.Name}";
+                    bias = $"dm_buffer_pool_bias({pool}, min({As(op.GetSource(0), AggregateType.U32)}, {pool}->n))";
+                }
+                else
+                {
+                    bias = BufferBias(key, props.BufferImageBiases);
+                }
+                coord = $"{As(op.GetSource(first), coordType)}, {bias}";
+            }
+            else
+            {
+                coord = $"{TypeName(coordType)}{dims}({string.Join(", ", Enumerable.Range(first, dims).Select(i => As(op.GetSource(i), coordType)))})";
+            }
             string layer = array && !queryLod ? $", {As(op.GetSource(first + dims), AggregateType.U32)}" : "";
             string OffsetAt(int index) =>
                 $"int{dims}({string.Join(", ", Enumerable.Range(index, dims).Select(i => As(op.GetSource(i), AggregateType.S32)))})";

@@ -367,7 +367,7 @@ class Compiler(unittest.TestCase):
             images = json.loads((work / 'unresolved.res.json').read_text())['images']
             self.assertEqual([(i['format'], i['handle'], i['array'] > 32) for i in images], [('R32Uint', 0x40000000, True)])
 
-    def compile_metal(self, msl, work, key, gpu=None, sampled_id=None):
+    def compile_metal(self, msl, work, key, gpu=None, sampled_id=None, pool_id=None):
         if os.environ.get('DMSH_TEST_METAL') != '1':
             return
         metal_sdks = os.environ.get('DMSH_TEST_METAL_SDKS', 'macosx').split(',')
@@ -389,6 +389,11 @@ class Compiler(unittest.TestCase):
                         str(ROOT / 'dm/gfx/tests/t_atomic_return.m'), '-framework', 'Foundation',
                         '-framework', 'Metal', '-o', str(executable)], check=True)
                 shape, expected = gpu
+                if pool_id is not None:
+                    for bias in (0, 2):
+                        subprocess.run([str(executable), str(library), str(expected), shape, str(bias), '-1', str(pool_id)],
+                                       check=True, env=dict(os.environ, MTL_DEBUG_LAYER='1'))
+                    continue
                 table = re.search(r'_c%d\s*\[\[id\((\d+)\)\]\]' % TBIAS_BANK, msl.read_text())   # a buffer image's offset table (buffer_image_bias)
                 image = re.search(r'texture_buffer<[^>]*>\s+\w+_i_\w+\s*\[\[id\((\d+)\)\]\]', msl.read_text())
                 self.assertEqual(table is not None, shape in ('buffer', 'rows'), key)
@@ -596,6 +601,28 @@ class Compiler(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='dm-buffer-pool-') as temp:
             work = Path(temp); msl = work / 'pool.metal'; msl.write_text(rewritten)
             self.compile_metal(msl, work, 'pool')
+
+    def test_direct_buffer_image_pool_uses_live_offsets(self):
+        import dmsh_reflect
+        # MOV R12, c4[0]; AND R12, R12, 0x7fff; SUST.P.1D_BUFFER [R0], R4, R12; EXIT.
+        ops = ((0x000fe20000000f00, 0x01000000000c7a02), (0x000fe400078ec0ff, 0x00007fff0c0c7812),
+               (0x000fe20000000f0c, (1 << 61) | (4 << 32) | 0x799c), (0x000fea0003800000, 0x794d))
+        with tempfile.TemporaryDirectory(prefix='dm-direct-buffer-image-pool-') as temp:
+            work = Path(temp)
+            code = work / 'pool.bin'
+            code.write_bytes(b''.join(struct.pack('<QQ', lo, hi) for hi, lo in ops))
+            jobs = work / 'jobs.json'
+            jobs.write_text(json.dumps([dict(key='pool', backend='metal', stage='cs', arch='sm86', code=str(code),
+                local=[32, 1, 1], nvn2_cs=[0, 0, 3, 0x40, 0])]))
+            subprocess.run([os.environ['DMSH_TEST_XLATE'], str(jobs), str(work)], check=True)
+            self.assertFalse((work / 'pool.spv').exists())
+            res = json.loads((work / 'pool.res.json').read_text())
+            binds = {b['kind']: b for b in dmsh_reflect.reflect('pool', 'cs', '', res)}
+            self.assertEqual(binds[dmsh_abi.KIND_IMG_POOL]['elem'], 'texture_buffer<float, access::write>')
+            self.assertNotIn(dmsh_abi.KIND_TBIAS, binds)
+            msl = work / 'pool.metal'
+            self.assertRegex(msl.read_text(), r'dm_buffer_image_store\(.+dm_buffer_pool_bias\(')
+            self.compile_metal(msl, work, 'pool', gpu=('pool', 0), pool_id=binds[dmsh_abi.KIND_IMG_POOL]['arg_id'])
 
     def test_wrapped_buffer_fetch_offset_before_row_split(self):
         table = (RYU / 'Decoders/InstTable.cs').read_text()
