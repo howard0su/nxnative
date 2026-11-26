@@ -34,6 +34,29 @@ def fixture(geometry=False):
     return SOURCE + scope['vs_tf'](SOURCE, LAYOUT, geometry)
 
 
+def direct_fixture(root, name, layout):
+    from test_dmsh_metal_codegen import MetalCodeGen
+    from test_dmsh_ampere_alu import EXIT
+
+    header = struct.pack('<32I', 0x000c444a, *([0] * 31))
+    code = [(0x000fe20000000000, 0x7321 | 255 << 24 | 255 << 32 | 0x2fc << 40)]  # ALD R0, vertex ID
+    for offset, bias in ((0x80, 0), (0x84, 10), (0x88, 20), (0x90, 40), (0x94, 50), (0x98, 60)):
+        code.extend((
+            (0x000fc80007ffe0ff, 0x00017810 | bias << 32),  # IADD3 R1, R0, bias, RZ
+            (0x000fe20000201000, 0x0000000100017306),  # I2F.U32 R1, R1
+            (0x000fe20000000000, 0x7322 | 255 << 24 | 1 << 32 | offset << 40),
+        ))
+    code.extend((
+        (0x000fc20000000fff, 0x3f80000000017802),
+        (0x000fe20000000000, 0x7322 | 255 << 24 | 1 << 32 | 0x7c << 40),
+        EXIT,
+    ))
+    result = MetalCodeGen.translate_code(root, 'metal', code, key=name, header=header, stage='vs', tf=layout)
+    if result.returncode:
+        raise RuntimeError(result.stdout + result.stderr)
+    return (root / f'{name}.metal').read_text()
+
+
 class FeedbackTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('DM_TEST_TRANSFORM_FEEDBACK'), 'set DM_TEST_TRANSFORM_FEEDBACK to the native t_transform_feedback executable')
     def test_native_gpu_replay(self):
@@ -47,6 +70,23 @@ class FeedbackTests(unittest.TestCase):
             # the same replay with every capture through tf_prepare in a pass of its own
             result = subprocess.run([os.environ['DM_TEST_TRANSFORM_FEEDBACK'], str(source)], capture_output=True, text=True, env=dict(os.environ, DM_NVN_TF_CPU='0'))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(os.environ.get('DM_TEST_TRANSFORM_FEEDBACK') and os.environ.get('DMSH_TEST_XLATE'),
+                         'needs the replay executable and native translator')
+    def test_direct_native_gpu_replay(self):
+        with tempfile.TemporaryDirectory(prefix='feedback_direct_') as directory:
+            root = Path(directory)
+            source = root / 'feedback.metal'
+            source.write_text(direct_fixture(root, 'interleaved', LAYOUT))
+            Path(str(source) + '.geo').write_text(fixture(True))
+            Path(str(source) + '.split').write_text(direct_fixture(root, 'split', SPLIT_LAYOUT))
+            for mode in ('1', '0'):
+                with self.subTest(cpu=mode):
+                    result = subprocess.run([os.environ['DM_TEST_TRANSFORM_FEEDBACK'], str(source)],
+                                            capture_output=True, text=True,
+                                            env=dict(os.environ, DM_NVN_TF_CPU=mode, MTL_DEBUG_LAYER='1'))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_component_counts_are_bytes_and_stream_order_is_preserved(self):
         control = bytearray(0x880)
         struct.pack_into('<H', control, 0x6dc, 20)

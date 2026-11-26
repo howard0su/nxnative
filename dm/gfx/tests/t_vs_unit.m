@@ -130,11 +130,47 @@ static id<MTLBuffer> capture(id<MTLLibrary> lib, BOOL has_inputs) {
     EXPECT("capture: no GPU error", 0, cb.error != nil);
     return cap;
 }
+static void feedback(id<MTLLibrary> lib) {
+    NSError *e = nil;
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"main0_tf"];
+    d.rasterizationEnabled = NO; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+    if (!ps) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); exit(1); }
+    id<MTLBuffer> a = [dev newBufferWithLength:128 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b = [dev newBufferWithLength:128 options:MTLResourceStorageModeShared];
+    memset(a.contents, 0xa5, a.length); memset(b.contents, 0xa5, b.length);
+    uint32_t state[16] = {4, 0, 0, 8, 3, 0, 0, 0, 0, 0, 5, 2, 7};
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:1 height:1 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
+    rp.depthAttachment.texture = [dev newTextureWithDescriptor:td];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+    [en setRenderPipelineState:ps];
+    [en setVertexBuffer:a offset:0 atIndex:8]; [en setVertexBuffer:b offset:0 atIndex:11];
+    [en setVertexBytes:state length:sizeof state atIndex:14];
+    [en drawPrimitives:MTLPrimitiveTypePoint vertexStart:5 vertexCount:2 instanceCount:2 baseInstance:7];
+    [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    EXPECT("feedback GPU status", MTLCommandBufferStatusCompleted, cb.status);
+    const uint32_t want[] = {0x3f000000u, 0, 0, 0, 0x3f800000u};
+    const uint32_t *wa = a.contents, *wb = b.contents;
+    for (int i = 0; i < 32; i++) {
+        EXPECT("interleaved feedback", i >= 1 && i < 16 ? want[(i - 1) % 5] : 0xa5a5a5a5u, wa[i]);
+        EXPECT("separate feedback stream", i >= 2 && i < 5 ? 0x3f000000u : 0xa5a5a5a5u, wb[i]);
+    }
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     dev = MTLCreateSystemDefaultDevice(); q = [dev newCommandQueue]; g_keep = [NSMutableArray array]; NSError *e = nil;
-    if (argc == 2) {
+    if (argc == 2 || argc == 3) {
         id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&e];
         if (!lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
+        if (argc == 3) {
+            feedback(lib);
+            printf("Direct feedback: %d checks, %d failed\n", checks, failed);
+            return failed != 0;
+        }
         id<MTLBuffer> result = capture(lib, NO);
         const uint32_t *words = result.contents;
         for (int v = 0; v < NV; v++) for (int k = 0; k < CAPW; k++) {

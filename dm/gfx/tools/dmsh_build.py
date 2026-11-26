@@ -1081,6 +1081,8 @@ def finish_direct(key, w, j, c1, msl, lib):
     if 'metal' not in res or os.path.exists(os.path.join(w, key + '.spv')):
         return 'translation failed', 'direct Metal job produced non-Metal output', None
     metal = res['metal']
+    if j.get('tf') and not metal['entry_tf']:
+        return 'translation failed', 'missing Direct Metal transform feedback entry point', None
     stage = j['stage']
     mesh = j.get('mesh_stage')
     if mesh:
@@ -1136,6 +1138,8 @@ def finish_direct(key, w, j, c1, msl, lib):
             **({'entry_z': metal['entry_z']} if metal['entry_z'] else {}),
             **({'entry_discard': metal['entry_discard']} if metal['entry_discard'] else {}),
             **({'entry_geometry_capture': metal['entry_geometry_capture']} if metal['entry_geometry_capture'] else {}),
+            **({'viewport_mask': True} if metal['viewport_mask'] else {}),
+            **({'entry_tf': metal['entry_tf'], 'tf_strides': [e['stride'] if e else 0 for e in j['tf']]} if metal['entry_tf'] else {}),
             **({'layer_out': True} if any(f['attribute'] == 'render_target_array_index' for f in metal['outputs']) else {}),
             **({'alpha': {'entries': [alpha]}} if alpha else {}),
             **({'entry_u': typed, 'entry_u_side': True, 'entry_u_alpha': bool(alpha),
@@ -1265,8 +1269,6 @@ def build_job(key, wb):
     j, c1 = job_for(key, loc[key][0], rec_of(key)[1], wb)
     if METAL_DIRECT:
         j['backend'] = 'metal'
-        if j.get('tf'):
-            xerr[key] = 'Direct Metal does not support transform feedback'
         if j['stage'] == 'vs':
             mask = 0
             for ps in PAIRS.get(key, ()):

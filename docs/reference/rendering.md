@@ -1661,6 +1661,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ### Transform feedback captured by a vertex entry point
 
+- **Direct Metal:** emits `main0_tf` from the typed vertex body and the decoded four-stream layout, with no SPIR-V or MSL rewrite. The M1 fixture checks interleaved writes to two streams, nonzero vertex and instance bases, capture limits and untouched words. Production replay also checks interleaved and split-stream Direct entries with CPU and forced GPU preparation, pause/resume, overflow and capture with rasterization enabled. Its geometry reader remains legacy; indexed/indirect array capture and Direct geometry-stage feedback remain unsupported.
 - **Symptom:** characters collapsed into one thin spike (vertex streams read from feedback buffers that were never written); a character covered by a solid box while it moves (its fur shells pulled toward lagged positions that were never written); a pass dump shows draws with a vertex shader and no fragment shader (`fs=-`) before the draws that read them, and `Y tf begin … written 0/0/0/0` with no `T … tf capture` line.
 - **Cause:** a game that skins on the GPU with transform feedback: a vertex-only program runs under `SetRasterizerDiscard` between `BeginTransformFeedback` / `EndTransformFeedback` and writes into feedback buffers that later draws read as vertex streams. The host ignored all of it, so the streams kept whatever was there. Metal has no feedback stage.
 - **Fix:**

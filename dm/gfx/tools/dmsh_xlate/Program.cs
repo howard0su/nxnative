@@ -41,6 +41,25 @@ static partial class SwshXlate
         public uint QueryMetalRequiredVaryings() => _job["metal_required_varyings"] is JsonNode mask ? (uint)mask : 0;
         public bool QueryMetalMeshScratch() => (bool?)_job["metal_mesh_scratch"] == true;
         public bool QueryMetalMeshStage() => (string)_job["mesh_stage"]?["kind"] == "ms";
+        public (int Location, int Components)[][] QueryMetalTransformFeedback()
+        {
+            if (_job["tf"] == null) return null;
+            if (_job["tf"] is not JsonArray { Count: 4 } streams)
+                throw new ArgumentException("Expected four transform feedback streams.");
+            return streams.Select(stream =>
+            {
+                if (stream is JsonArray { Count: 0 }) return Array.Empty<(int, int)>();
+                if (stream is not JsonObject layout || layout["outputs"] is not JsonArray fields ||
+                    fields.Any(output => output is not JsonArray { Count: 2 }))
+                    throw new ArgumentException("Invalid transform feedback outputs.");
+                var outputs = fields.Select(output => ((int)output[0], (int)output[1])).ToArray();
+                if (outputs.Length is < 1 or > 128 ||
+                    outputs.Any(x => (uint)x.Item1 >= 32 || x.Item2 is < 1 or > 4) ||
+                    (int)layout["stride"] != 4 * outputs.Sum(x => x.Item2))
+                    throw new ArgumentException("Invalid transform feedback layout.");
+                return outputs;
+            }).ToArray();
+        }
         public uint QueryMetalUnknownVertexInputs()
         {
             uint mask = uint.MaxValue;
@@ -318,6 +337,8 @@ static partial class SwshXlate
                         ["entry_u_logic"] = metal.EntryTypedLogic,
                         ["entry_discard"] = metal.EntryDiscard,
                         ["entry_geometry_capture"] = metal.EntryGeometryCapture,
+                        ["viewport_mask"] = metal.ViewportMask,
+                        ["entry_tf"] = metal.EntryTransformFeedback,
                         ["loop_sites"] = new JsonArray((metal.LoopSites ?? []).Select(site => (JsonNode)new JsonObject
                         {
                             ["site"] = site.Site, ["function"] = site.Function, ["barrier"] = site.Barrier,

@@ -50,6 +50,68 @@ class MetalCodeGen(unittest.TestCase):
         return self.translate_code(root, backend, (
             ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ldg, ampere.waiting(store), ampere.EXIT), **overrides)
 
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'needs Metal')
+    def test_runtime_integer_arithmetic_wraps_without_offline_flags(self):
+        import metal_kernel
+
+        # R5 gets a dynamic input; R6 is (R5 * R5 + 1) + 0x7fffffff, modulo 2**32.
+        hi, lo = ampere.HalfRed.LDG_R6
+        read = (hi, (lo & ~(0xff << 16)) | 5 << 16)
+        imad = (0x000fc200078e0a05, 0x0000000105067424)
+        add = (0x000fc80007ffe0ff, 0x7fffffff06067810)
+        store = (0x000fe20000000900, 0x0000000608ff7986)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (
+                ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, read, ampere.waiting(imad),
+                add, ampere.waiting(store), ampere.EXIT))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            for value in (0x10001, 0x7fffffff, 0x80000000):
+                with self.subTest(value=value):
+                    self.assertEqual(metal_kernel.run(source, 'main0', [0, value], 1, argument_buffer=True, runtime=True),
+                                     [(value * value + 0x80000000) & 0xffffffff, value])
+
+    def test_wide_image_min_max_use_one_bounded_native_reduction(self):
+        import dmsh_reflect
+        import dmsh_chain
+        from dm.ios.tools import ios_metal
+        from test_dmsh_ampere_mem import SURED64, SURED_ADD_U64, SURED_MAX_U64, SURED_MIN_U64
+
+        inputs = [struct.unpack('<QQ', op)[::-1] for op in SURED64[:-1]]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for operation, op, dimension, shape, guard in (
+                ('max', SURED_MAX_U64, 3, '2d', 'coord < uint2(image.get_width(), image.get_height())'),
+                ('min', SURED_MIN_U64, 4, '2d_array', 'layer < image.get_array_size()'),
+                ('max', SURED_MAX_U64, 5, '3d', 'coord < uint3(image.get_width(), image.get_height(), image.get_depth())'),
+                ('add', SURED_ADD_U64, 3, '2d', ''),
+            ):
+                with self.subTest(operation=operation, shape=shape):
+                    name = f'{operation}_{shape}'
+                    hi, lo = op
+                    result = self.translate_code(root, 'metal', (*inputs, (hi, (lo & ~(7 << 61)) | dimension << 61), ampere.EXIT),
+                                                 key=name, nvn2_cs=[0, 0, 3, 0x40, 0])
+                    if operation == 'add':
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('64-bit image atomics', result.stderr)
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    source = (root / f'{name}.metal').read_text()
+                    self.assertEqual(source.count(f'.atomic_{operation}('), 1)
+                    self.assertNotIn('.atomic_fetch_', source)
+                    self.assertIn(guard, source)
+                    self.assertIn('as_type<ulong>(uint2(lo, hi))', source)
+                    res = json.loads((root / f'{name}.res.json').read_text())
+                    [binding] = dmsh_reflect.reflect(name, 'cs', '', res)
+                    self.assertTrue(binding['atomic'])
+                    self.assertEqual(binding['msl_type'], f'texture{shape}<ulong, access::read_write>')
+                    if sys.platform == 'darwin' and shutil.which('xcrun'):
+                        for flags in (dmsh_chain.MAC_METAL, ios_metal.METAL):
+                            compiled = subprocess.run([*flags, str(root / f'{name}.metal'), '-o', str(root / 'out.air')],
+                                                      capture_output=True, text=True)
+                            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_packed_half_fma_precision_on_gpu(self):
         import dmsh_chain
@@ -445,8 +507,6 @@ kernel void probe(device uint* out [[buffer(0)]]) {
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_vertex_geometry_capture_writes_the_unremapped_record(self):
-        from test_dmsh_alpha import compile_lib
-
         header = struct.pack('<32I', 0x000c444a, *([0] * 31))
         mov_x = (0x000fc20000000fff, 0x3f00000000007802)
         mov_w = (0x000fc20000000fff, 0x3f80000000017802)
@@ -457,17 +517,75 @@ kernel void probe(device uint* out [[buffer(0)]]) {
             result = self.translate_code(root, 'metal', (mov_x, mov_w, ast_x, ast_w, ampere.EXIT),
                                          header=header, stage='vs')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            facts = json.loads((root / 'metal.res.json').read_text())['metal']
-            self.assertEqual(facts['entry_geometry_capture'], 'main0_gs')
-            source = (root / 'metal.metal').read_text()
-            lib = compile_lib(source, root, 'capture')
-            tests = Path(__file__).resolve().parent
-            runner = root / 't_vs_unit'
-            subprocess.run(['clang', '-O1', '-fobjc-arc', str(tests / 't_vs_unit.m'),
-                            '-framework', 'Metal', '-framework', 'Foundation', '-o', str(runner)], check=True)
-            result = subprocess.run([str(runner), str(lib)], cwd=tests,
-                                    env=dict(os.environ, MTL_DEBUG_LAYER='1'), capture_output=True, text=True)
+            self.check_vertex_capture(root, 'entry_geometry_capture', 'main0_gs')
+
+    def test_vertex_viewport_mask_accepts_only_unconditional_uniform_stores(self):
+        header = struct.pack('<32I', 0x000c444a, *([0] * 31))
+        mov_x = (0x000fc20000000fff, 0x3f00000000007802)
+        mov_w = (0x000fc20000000fff, 0x3f80000000017802)
+        ast_x = (0x000fe20000000000, 0x7322 | 255 << 24 | 0x70 << 40)
+        ast_w = (ast_x[0], ast_x[1] + (1 << 32) + (12 << 40))
+        mask = (ast_x[0], ast_x[1] + (1 << 32) + ((0x3a0 - 0x70) << 40))
+        zero = (0x000fc20000000fff, 0x00017802)
+        uniform = (0x000fe20000000f00, 0x7a02 | 1 << 16 | 0x10 << 38 | 3 << 54)
+        varying = (0x000fe20000000000, 0x00017321 | 255 << 24 | 255 << 32 | 0x2fc << 40)
+        tf = [dict(stride=4, outputs=[[0, 1]]), [], [], []]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for name, stores, valid in (
+                ('literal', (zero, mask), True),
+                ('uniform', (uniform, mask), True),
+                ('varying', (varying, mask), False),
+                ('predicated', (zero, (mask[0], mask[1] & ~(0xf << 12))), False),
+                ('multiple', (zero, mask, mov_w, mask), False),
+            ):
+                with self.subTest(case=name):
+                    result = self.translate_code(root, 'metal', (mov_x, mov_w, ast_x, ast_w, *stores, ampere.EXIT),
+                                                 header=header, stage='vs', key=name, tf=tf)
+                    if not valid:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('vertex viewport mask requires one unconditional draw-uniform', result.stderr)
+                        self.assertFalse((root / f'{name}.metal').exists())
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertTrue(json.loads((root / f'{name}.res.json').read_text())['metal']['viewport_mask'])
+                    text = (root / f'{name}.metal').read_text()
+                    raster, capture = text.split('vertex void main0_gs(', 1)
+                    self.assertEqual(raster.count('(ctx.viewportMask & 1) == 0'), 2)
+                    self.assertNotIn('(ctx.viewportMask & 1) == 0', capture)
+                    if sys.platform == 'darwin' and shutil.which('xcrun'):
+                        from test_dmsh_alpha import compile_lib
+
+                        for sdk in ('macosx', 'iphoneos'):
+                            compile_lib(text, root, f'{name}_{sdk}', sdk)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_vertex_transform_feedback_writes_interleaved_streams(self):
+        header = struct.pack('<32I', 0x000c444a, *([0] * 31))
+        mov = (0x000fc20000000fff, 0x3f00000000007802)
+        store = (0x000fe20000000000, 0x7322 | 255 << 24 | 0x80 << 40)
+        tf = [dict(stride=20, outputs=[[0, 1], [1, 4]]), [], [], dict(stride=4, outputs=[[0, 1]])]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (mov, store, ampere.EXIT), header=header, stage='vs', tf=tf)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.check_vertex_capture(root, 'entry_tf', 'main0_tf', 'tf')
+
+    def check_vertex_capture(self, root, field, entry, *args):
+        from test_dmsh_alpha import compile_lib
+
+        facts = json.loads((root / 'metal.res.json').read_text())['metal']
+        self.assertEqual(facts[field], entry)
+        lib = compile_lib((root / 'metal.metal').read_text(), root, 'capture')
+        if field == 'entry_tf':
+            compile_lib((root / 'metal.metal').read_text(), root, 'feedback_ios', 'iphoneos')
+        tests = Path(__file__).resolve().parent
+        runner = root / 't_vs_unit'
+        subprocess.run(['clang', '-O1', '-fobjc-arc', str(tests / 't_vs_unit.m'),
+                        '-framework', 'Metal', '-framework', 'Foundation', '-o', str(runner)], check=True)
+        result = subprocess.run([str(runner), str(lib), *args], cwd=tests,
+                                env=dict(os.environ, MTL_DEBUG_LAYER='1'), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_fragment_emits_typed_color_entry_with_bitcasts(self):

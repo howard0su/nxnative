@@ -23,7 +23,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         bool EntryTypedDual = false,
         bool EntryTypedLogic = false,
         string EntryDiscard = null,
-        string EntryGeometryCapture = null);
+        string EntryGeometryCapture = null,
+        string EntryTransformFeedback = null,
+        bool ViewportMask = false);
 
     public sealed record MetalDriverRead(int[] Vec4Offsets, bool Dynamic);
 }

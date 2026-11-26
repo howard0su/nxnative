@@ -19,6 +19,7 @@ namespace Ryujinx.Graphics.Shader
         uint QueryMetalRequiredVaryings() => 0;
         bool QueryMetalMeshScratch() => false;
         bool QueryMetalMeshStage() => false;
+        (int Location, int Components)[][] QueryMetalTransformFeedback() => null;
         uint QueryMetalUnknownVertexInputs() => 0;
 
         /// <summary>

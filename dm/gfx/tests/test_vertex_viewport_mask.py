@@ -87,6 +87,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
  id<MTLDevice>d=MTLCreateSystemDefaultDevice();if(!d)return 77;NSError*e=nil;
  id<MTLLibrary>l=[d newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&e];if(!l){fprintf(stderr,"%s\n",e.description.UTF8String);return 1;}
  int capture=atoi(argv[3]),has_mask=atoi(argv[4]),pulling=argc>5?atoi(argv[5]):0,layer=strstr(argv[2],"_l")!=NULL;
+ int fixed_mask=argc>6?atoi(argv[6]):-1;
  MTLRenderPipelineDescriptor*p=[MTLRenderPipelineDescriptor new];p.vertexFunction=[l newFunctionWithName:@(argv[2])];
  p.vertexDescriptor=[MTLVertexDescriptor vertexDescriptor];p.vertexDescriptor.attributes[0].format=MTLVertexFormatFloat4;p.vertexDescriptor.attributes[0].bufferIndex=2;p.vertexDescriptor.layouts[2].stride=16;
  if(pulling)p.vertexDescriptor=nil;if(layer)p.inputPrimitiveTopology=MTLPrimitiveTopologyClassTriangle;
@@ -95,9 +96,10 @@ int main(int argc,const char **argv) {@autoreleasepool {
  MTLTextureDescriptor*td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];td.usage=MTLTextureUsageRenderTarget;td.storageMode=MTLStorageModeShared;
  id<MTLTexture>texture=[d newTextureWithDescriptor:td];id<MTLCommandQueue>q=[d newCommandQueue];
  id<MTLBuffer>zero=[d newBufferWithLength:48 options:MTLResourceStorageModeShared],out=[d newBufferWithLength:3*144*4 options:MTLResourceStorageModeShared];
+ if(fixed_mask>=0){float positions[12]={-1,-1,.25,1,3,-1,.25,1,-1,3,.25,1};memcpy(zero.contents,positions,sizeof positions);}
  uint32_t masks[]={0,1,2,3,63,0x80000000u,0xffffffffu};int checks=0;
  for(unsigned clamp=0;clamp<2;clamp++)for(uint32_t points=0;points<2;points++)for(unsigned k=0;k<7;k++){
-  if(layer&&points)continue;
+  if((layer||fixed_mask>=0)&&points)continue;
   memset(out.contents,0xcc,out.length);MTLRenderPassDescriptor*r=[MTLRenderPassDescriptor new];r.renderTargetWidth=16;r.renderTargetHeight=16;r.defaultRasterSampleCount=1;if(layer)r.renderTargetArrayLength=1;
   if(!capture){r.colorAttachments[0].texture=texture;r.colorAttachments[0].loadAction=MTLLoadActionClear;r.colorAttachments[0].storeAction=MTLStoreActionStore;r.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,1);}
   id<MTLCommandBuffer>c=[q commandBuffer];id<MTLRenderCommandEncoder>en=[c renderCommandEncoderWithDescriptor:r];[en setRenderPipelineState:ps];[en setDepthClipMode:clamp?MTLDepthClipModeClamp:MTLDepthClipModeClip];
@@ -110,7 +112,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
   if(capture==1){[en setVertexBytes:&gc length:sizeof gc atIndex:13];[en useResource:out usage:MTLResourceUsageWrite stages:MTLRenderStageVertex];}
   if(capture==2){[en setVertexBuffer:out offset:0 atIndex:8];[en setVertexBytes:&tf length:sizeof tf atIndex:14];}
   [en drawPrimitives:points?MTLPrimitiveTypePoint:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:points?1:3];[en endEncoding];[c commit];[c waitUntilCompleted];if(c.error){fprintf(stderr,"%s\n",c.error.description.UTF8String);return 1;}
-  if(!capture){uint8_t pixel[4];[texture getBytes:pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(8,8,1,1) mipmapLevel:0];if((pixel[0]!=0)!=(has_mask?((masks[k]&1)!=0):1)){fprintf(stderr,"raster mask=%x entry=%s point=%u clamp=%u red=%u\n",masks[k],argv[2],points,clamp,pixel[0]);return 1;}checks++;}
+  if(!capture){uint8_t pixel[4];[texture getBytes:pixel bytesPerRow:4 fromRegion:MTLRegionMake2D(8,8,1,1) mipmapLevel:0];int visible=fixed_mask>=0?(fixed_mask&1):!has_mask||(masks[k]&1);if((pixel[0]!=0)!=visible){fprintf(stderr,"raster mask=%x entry=%s point=%u clamp=%u red=%u\n",masks[k],argv[2],points,clamp,pixel[0]);return 1;}checks++;}
   else {float*got=out.contents;for(unsigned v=0;v<(points?1:3);v++){
    float*at=got+v*(capture==1?144:4);float want[]={points?0:(v==1?3:-1),points?0:(v==2?3:-1),.25,1};
    if(capture==1){for(int j=0;j<4;j++){if(at[j]!=want[j]){fprintf(stderr,"capture mask=%x v=%u c=%d got=%g want=%g\n",masks[k],v,j,at[j],want[j]);return 1;}checks++;}at+=20;}
@@ -123,6 +125,47 @@ int main(int argc,const char **argv) {@autoreleasepool {
 
 
 class VertexViewportMask(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE') and os.environ.get('DMSH_TEST_GPU') and sys.platform == 'darwin',
+                         'needs the native translator and Metal GPU')
+    def test_direct_raster_and_unculled_captures(self):
+        import struct
+
+        from test_dmsh_alpha import compile_lib
+        from test_dmsh_ampere_alu import EXIT
+        from test_dmsh_metal_codegen import MetalCodeGen
+
+        def mov(reg, word):
+            return 0x000fc20000000fff, 0x7802 | reg << 16 | word << 32
+
+        def store(reg, offset):
+            return 0x000fe20000000000, 0x7322 | 255 << 24 | reg << 32 | offset << 40
+
+        with tempfile.TemporaryDirectory(prefix='vs_mask_direct_') as tmp:
+            root = Path(tmp)
+            runner = root / 'run.m'
+            runner.write_text(RUNNER)
+            subprocess.run(['clang', '-fobjc-arc', str(runner), '-framework', 'Foundation', '-framework', 'Metal',
+                            '-o', str(root / 'run')], check=True, capture_output=True)
+            header = struct.pack('<32I', 0x000c444a, *([0] * 31))
+            tf = [dict(stride=16, outputs=[[1, 4]]), [], [], []]
+            position = [(0x000fe20000000c00, 0x7321 | 255 << 24 | 255 << 32 | 0x80 << 40)]
+            position.extend(store(i, 0x70 + 4 * i) for i in range(4))
+            varyings = [inst for i, value in enumerate((0, 0x41500000, 0x41880000, 0x41980000))
+                        for inst in (mov(4, value), store(4, 0x90 + 4 * i))]
+            for mask in (0, 1):
+                result = MetalCodeGen.translate_code(root, 'metal', (*position, *varyings, mov(4, mask),
+                                                                     store(4, 0x3a0), EXIT),
+                                                     header=header, stage='vs', tf=tf)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                lib = compile_lib((root / 'metal.metal').read_text() + PIXEL, root, f'direct_{mask}')
+                for entry, capture in (('main0', 0), ('main0_z', 0), ('main0_gs', 1), ('main0_tf', 2)):
+                    with self.subTest(mask=mask, entry=entry):
+                        result = subprocess.run([str(root / 'run'), str(lib), entry, str(capture), '1', '0', str(mask)],
+                                                capture_output=True, text=True)
+                        if result.returncode == 77:
+                            self.skipTest('no Metal device')
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_absent_mask_is_unchanged(self):
         original = source(False)
         self.assertEqual(dmsh_entry.vs_viewport_mask(original), (original, original))
