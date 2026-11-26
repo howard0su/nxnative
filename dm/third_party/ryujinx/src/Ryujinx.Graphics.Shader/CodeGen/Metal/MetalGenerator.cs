@@ -104,6 +104,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private string EmitBody(StructuredFunction function)
         {
+            if (function.Name == "dmsh_hmma16816_f16" && !_spillShared && !_meshMemoryId.HasValue)
+                return EmitHmmaBody(function);
+
             _body = new();
             _function = function;
             _mayHaveReturned = false;
@@ -119,6 +122,60 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             Block(function.MainBlock, 1);
             return _body.ToString();
+        }
+
+        private string EmitHmmaBody(StructuredFunction function)
+        {
+            var (id, memory) = _parameters.Properties.SharedMemories.Single(m => m.Value.Name == "hmma_scratch");
+            _shared[id] = memory;
+            string Word(int i) => $"as_type<uint>(a{i})";
+            string d0 = TypeName(function.ReturnType);
+            string d1 = TypeName(function.OutArguments[0]);
+            return $$"""
+                threadgroup uint* s = ctx.shared{{id}} + {{Word(1)}};
+                threadgroup half* h = (threadgroup half*)s;
+                uint g = {{Word(0)}} >> 2, t = {{Word(0)}} & 3u;
+                s[g * 8 + t] = {{Word(2)}};
+                s[(g + 8) * 8 + t] = {{Word(3)}};
+                s[g * 8 + 4 + t] = {{Word(4)}};
+                s[(g + 8) * 8 + 4 + t] = {{Word(5)}};
+                s[128 + g * 8 + t] = {{Word(6)}};
+                s[128 + g * 8 + 4 + t] = {{Word(7)}};
+                s[192 + g * 4 + t] = {{Word(8)}};
+                s[192 + (g + 8) * 4 + t] = {{Word(9)}};
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_half8x8 m00, m01, m10, m11, b0, b1, c0, c1;
+                simdgroup_load(m00, h, 16, ulong2(0, 0));
+                simdgroup_load(m01, h, 16, ulong2(8, 0));
+                simdgroup_load(m10, h, 16, ulong2(0, 8));
+                simdgroup_load(m11, h, 16, ulong2(8, 8));
+                simdgroup_load(b0, h + 256, 16, ulong2(0, 0), true);
+                simdgroup_load(b1, h + 256, 16, ulong2(8, 0), true);
+                simdgroup_load(c0, h + 384, 8, ulong2(0, 0));
+                simdgroup_load(c1, h + 384, 8, ulong2(0, 8));
+                simdgroup_float8x8 f0, f1;
+                simdgroup_multiply_accumulate(f0, m00, b0, c0);
+                simdgroup_multiply_accumulate(f1, m10, b0, c1);
+                // Ampere rounds the accumulator once per eight products.
+                for (uint i = 0; i < 2; i++) {
+                    c0.thread_elements()[i] = half(f0.thread_elements()[i]);
+                    c1.thread_elements()[i] = half(f1.thread_elements()[i]);
+                }
+                simdgroup_multiply_accumulate(f0, m01, b1, c0);
+                simdgroup_multiply_accumulate(f1, m11, b1, c1);
+                for (uint i = 0; i < 2; i++) {
+                    c0.thread_elements()[i] = half(f0.thread_elements()[i]);
+                    c1.thread_elements()[i] = half(f1.thread_elements()[i]);
+                }
+                simdgroup_store(c0, h + 384, 8, ulong2(0, 0));
+                simdgroup_store(c1, h + 384, 8, ulong2(0, 8));
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                uint lo = s[192 + g * 4 + t], hi = s[192 + (g + 8) * 4 + t];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                a17 = as_type<{{d1}}>(hi);
+                return as_type<{{d0}}>(lo);
+
+            """;
         }
 
         private string Generate(out MetalReflection reflection, uint requiredVaryings,
@@ -531,7 +588,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             void EmitEntry(string name, bool remapDepth, bool typed = false, bool alpha = false, bool discard = false, bool capture = false, bool feedback = false)
             {
-                if (Stage == ShaderStage.Fragment && def.EarlyZForce)
+                // Host-only pool marks must not turn an otherwise early depth test into a late one.
+                if (Stage == ShaderStage.Fragment && (def.EarlyZForce ||
+                    (_poolKinds.ContainsValue("texture") && !_mayDiscard && !_writesDevice &&
+                     !_stageOutputs.ContainsKey("depth") && !_stageOutputs.ContainsKey("sampleMask"))))
                 {
                     output.AppendLine("[[early_fragment_tests]]");
                 }
@@ -874,7 +934,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         {
             StructuredFunction function = _functions[index];
             List<string> args = new() { "DmContext ctx" };
-            foreach (AggregateType type in function.InArguments) args.Add($"{TypeName(type)} a{args.Count - 1}");
+            for (int i = 0; i < function.InArguments.Length; i++)
+            {
+                // Metal can lose the lane-varying shuffle value across nested noinline mesh calls.
+                string qualifier = i == 0 && _subgroupFunctions.Contains(function) &&
+                    function.Name is "Shuffle" or "ShuffleDown" or "ShuffleUp" or "ShuffleXor"
+                    ? "thread const " : "";
+                string reference = qualifier.Length != 0 ? "&" : "";
+                args.Add($"{qualifier}{TypeName(function.InArguments[i])}{reference} a{i}");
+            }
             foreach (AggregateType type in function.OutArguments) args.Add($"thread {TypeName(type)}& a{args.Count - 1}");
             // Apple can crash when inlining mesh helpers that read subgroup values.
             string attribute = _subgroupFunctions.Contains(function) ? "__attribute__((noinline)) " : "";

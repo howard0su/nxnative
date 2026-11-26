@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -177,9 +178,10 @@ class MetalCodeGen(unittest.TestCase):
                 ampere.waiting(hmma), ampere.s2r_tid(5), ampere.waiting(ISETP_NE_P0_R5),
                 ampere.waiting(exit_if_not_lane_zero), ampere.waiting(store), ampere.EXIT), shared=0x1000)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            self.assertIn('simdgroup_multiply_accumulate(', source)
             # Each block adds half an ULP to 1.0 and ties to even. Rounding just once adds a full ULP.
-            self.assertEqual(metal_kernel.run((root / 'metal.metal').read_text(), 'main0', [0], 32,
-                                              argument_buffer=True), [0x3c003c00])
+            self.assertEqual(metal_kernel.run(source, 'main0', [0], 32, argument_buffer=True), [0x3c003c00])
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_double_reciprocal_lowers_before_direct_metal_emission(self):
@@ -231,6 +233,23 @@ class MetalCodeGen(unittest.TestCase):
                 source = (root / 'metal.metal').read_text()
                 self.assertIn('simd_any(', source)
                 self.assertEqual(source.count('__attribute__((noinline)) '), 2 if kind == 'ms' else 0)
+
+    def test_mesh_shuffle_passes_only_the_data_word_by_reference(self):
+        from test_dmsh_shfl import program
+
+        instructions = [(hi, lo) for lo, hi in struct.iter_unpack('<QQ', program('sm86', 0, False))]
+        for kind in (None, 'ts', 'ms'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                overrides = {'mesh_stage': {'kind': kind}} if kind else {}
+                result = self.translate_code(root, 'metal', instructions, shared=512, **overrides)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / 'metal.metal').read_text()
+                helper = re.search(r'(?m)^([^\n]+dm_func\d+\(DmContext ctx, [^\n]+\))\n\{', source)
+                self.assertIsNotNone(helper)
+                expected = 'thread const int& a0' if kind == 'ms' else 'int a0'
+                self.assertIn(f'DmContext ctx, {expected}, int a1, int a2, thread int& a3)', helper[1])
+                self.assertIn('simd_shuffle(', source)
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_compute_helper_loop_emits_host_containment_state(self):
@@ -376,6 +395,41 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                 self.assertEqual(result.returncode, 0, result.stderr)
                 metal = json.loads((root / 'metal.res.json').read_text())['metal']
                 self.assertIs(metal['may_discard'], may_discard)
+
+    def test_fragment_pool_marks_preserve_early_depth_only_without_guest_side_effects(self):
+        from test_dmsh_nvn2_buffers import ISETP_NE_P0_R5, MOV_R6_C3_10_NP0, PS_SPH
+
+        # A computed texture handle uses the pool; the gather writes the fragment's R0.
+        mov = (0x000fe20000000f00, 0x0100000000107a02)
+        mask = (0x000fe400078ec0ff, 0x00007fff10107812)
+        sampler = (0x000fe400078efcff, 0x1080000010107812)
+        gather = (0x00014200001e0f12, 0x3800001002001364)
+        wait_exit = (ampere.EXIT[0] | 1 << 58, ampere.EXIT[1])
+        kill = (wait_exit[0], (wait_exit[1] & ~0xffff) | 0x95b)  # KILL @P0
+        hi, lo = MOV_R6_C3_10_NP0
+        predicate_input = (hi, (lo & ~0xfff000) | 7 << 12 | 5 << 16)
+        store = (0x000fe20000000900, 0x0000080608ff7986)
+        writes = (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.HalfRed.LDG_R6,
+                  ampere.waiting(store))
+        for case in ('pool', 'no_pool', 'discard', 'sample_mask', 'depth', 'store'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                header = bytearray(PS_SPH)
+                struct.pack_into('<I', header, 19 * 4, {'sample_mask': 1, 'depth': 2}.get(case, 0))
+                pool = case != 'no_pool'
+                ops = (mov, mask, sampler, gather, wait_exit) if pool else (ampere.EXIT,)
+                if case == 'discard':
+                    ops = (*ops[:-1], predicate_input, ISETP_NE_P0_R5, kill, ops[-1])
+                if case == 'store':
+                    ops = writes + ops
+                result = self.translate_code(root, 'metal', ops, header=header, stage='ps', stage_bank=29)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                src = (root / 'metal.metal').read_text()
+                self.assertEqual('dm_pool_mark(ctx.resources->' in src, pool)
+                entries = re.findall(r'(?m)^fragment \w+ (main0\w*)\(', src)
+                self.assertTrue(entries)
+                early = re.findall(r'(?m)^\[\[early_fragment_tests\]\]\nfragment \w+ (main0\w*)\(', src)
+                self.assertEqual(early, entries if case == 'pool' else [])
 
     def test_fragment_reflects_fixed_uniform_extent(self):
         import test_dmsh_nvn2_buffers as graphics
