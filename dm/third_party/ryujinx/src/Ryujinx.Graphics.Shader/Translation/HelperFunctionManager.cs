@@ -179,7 +179,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             return new Function(ControlFlowGraph.Create(context.GetOperations()).Blocks, "ConvertFloatToDouble", false, 1, 2);
         }
 
-        private static Function GenerateFunction(HelperFunctionName functionName, int id)
+        private Function GenerateFunction(HelperFunctionName functionName, int id)
         {
             return functionName switch
             {
@@ -218,7 +218,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         // The block holds A row-major (words 0..127, 8 a row), B transposed (128..191: row n, 8 words of k) and C / D row-major (192..255, 4 a row), so every lane stores its
         // packed words as they are. This body computes D from the block lane by lane; the shader build replaces it in the Metal source (dmsh_build.py, HMMA_MSL) with
         // simdgroup_matrix loads, multiply-accumulates and a store into the same block, which needs no other change: the name, the arguments and the block are the contract
-        private static Function GenerateHmma16816F16(int id)
+        private Function GenerateHmma16816F16(int id)
         {
             EmitterContext context = new();
 
@@ -264,6 +264,13 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Operand bw = context.Load(StorageKind.SharedMemory, id, context.IAdd(colBase, Const(kw)));
                         acc[j] = context.FPFusedMultiplyAdd(context.UnpackHalf2x16Low(aw), context.UnpackHalf2x16Low(bw), acc[j]);
                         acc[j] = context.FPFusedMultiplyAdd(context.UnpackHalf2x16High(aw), context.UnpackHalf2x16High(bw), acc[j]);
+
+                        // Direct Metal uses this body rather than the matrix helper replaced after SPIR-V emission.
+                        // Ampere rounds the half accumulator after each eight products.
+                        if (_language == TargetLanguage.Metal && kw == 3)
+                        {
+                            acc[j] = context.UnpackHalf2x16Low(context.PackHalf2x16(acc[j], Const(0)));
+                        }
                     }
                 }
 
