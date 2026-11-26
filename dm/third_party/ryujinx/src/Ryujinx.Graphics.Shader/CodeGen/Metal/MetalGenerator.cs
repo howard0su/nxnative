@@ -48,6 +48,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedSet<string> _boundedAtomics = new();
         private readonly SortedSet<string> _casSpaces = new();
         private readonly SortedSet<int> _rawVectorWidths = new();
+        private bool _bufferImageLoad;
+        private bool _bufferImageStore;
         private readonly SortedSet<(string Op, string Element, int Dimensions, bool Array)> _imageAtomics = new();
         private bool _indexedFragmentInput;
         private readonly HashSet<int> _atomicImages = new();
@@ -221,6 +223,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("}");
             }
 
+            if (_bufferImageLoad)
+            {
+                output.AppendLine("template<typename T, access A> inline vec<T, 4> dm_buffer_image_load(texture_buffer<T, A> image, uint coord, uint bias) {");
+                output.AppendLine("    uint width = image.get_width();");
+                output.AppendLine("    return bias <= width && coord < width - bias ? image.read(coord + bias) : vec<T, 4>(0);");
+                output.AppendLine("}");
+            }
+            if (_bufferImageStore)
+            {
+                output.AppendLine("template<typename T, access A> inline void dm_buffer_image_store(texture_buffer<T, A> image, uint coord, uint bias, vec<T, 4> value) {");
+                output.AppendLine("    uint width = image.get_width();");
+                output.AppendLine("    if (bias <= width && coord < width - bias) image.write(value, coord + bias);");
+                output.AppendLine("}");
+            }
             foreach (var (op, element, dims, array) in _imageAtomics.Concat(
                 _wideImageOps.Select(o => (o.Op, "ulong", o.Dimensions, o.Array))))
             {
@@ -1591,6 +1607,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             var props = _parameters.Properties;
             var key = op.GetTextureSetAndBinding();
             TextureDefinition def = sampled ? props.Textures[key] : props.Images[key];
+            bool bufferImage = !sampled && op.Type == SamplerType.TextureBuffer;
             if (!sampled && _wideAtomicImages.Contains(def.Binding))
                 throw Unsupported("ordinary access to a 64-bit atomic image");
             TextureDefinition? separateSampler = op.IsSeparate ? props.Textures[op.GetSamplerSetAndBinding()] : null;
@@ -1598,7 +1615,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             bool samplerIndexed = separateSampler is { ArrayLength: not 1 };
             if ((textureIndexed && !def.UniformHandleTable && !def.BindlessPool) ||
                 (samplerIndexed && separateSampler is { BindlessPool: false }) ||
-                props.BufferImageBiases.ContainsKey(key) || props.BufferTextureBiases.ContainsKey(key))
+                (props.BufferImageBiases.ContainsKey(key) && !bufferImage) || props.BufferTextureBiases.ContainsKey(key))
             {
                 throw Unsupported($"image resource {def.Name} ({def.Type}, array length {def.ArrayLength}, " +
                     $"separate {op.IsSeparate}, table {def.UniformHandleTable}, image bias {props.BufferImageBiases.ContainsKey(key)}, " +
@@ -1641,7 +1658,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     (!query && (op.Inst != Instruction.TextureSample || !fetch ||
                         (flags & ~(TextureFlags.IntCoords | TextureFlags.LodLevel)) != 0)))) ||
                 ((shadow || cube) && fetch) ||
-                shape is not (SamplerType.Texture2D or SamplerType.Texture3D or SamplerType.TextureCube) ||
+                (!bufferImage && shape is not (SamplerType.Texture2D or SamplerType.Texture3D or SamplerType.TextureCube)) ||
                 (type & ~(SamplerType.Mask | SamplerType.Array | SamplerType.Shadow | SamplerType.Multisample)) != 0 ||
                 (cube && !sampled) ||
                 (shadow && (!sampled || shape == SamplerType.Texture3D)) ||
@@ -1672,7 +1689,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 _images[(resourceDef.Binding, part)] = (element, name);
                 return resource;
             }
-            string textureType = $"{(shadow ? "depth" : "texture")}{(cube ? "cube" : $"{dims}d")}{(multisample ? "_ms" : "")}{(array ? "_array" : "")}";
+            string textureType = bufferImage ? "texture_buffer" :
+                $"{(shadow ? "depth" : "texture")}{(cube ? "cube" : $"{dims}d")}{(multisample ? "_ms" : "")}{(array ? "_array" : "")}";
             if (query)
             {
                 if (shape == SamplerType.Texture2D && !array && !textureIndexed && op.Index == 2)
@@ -1724,7 +1742,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             string image = Resource(def, 0, def.Name, $"{textureType}<{TypeName(element)}, access::{access}>");
             AggregateType coordType = !sampled || fetch ? AggregateType.U32 : AggregateType.FP32;
-            string coord = $"{TypeName(coordType)}{dims}({string.Join(", ", Enumerable.Range(first, dims).Select(i => As(op.GetSource(i), coordType)))})";
+            string coord = bufferImage ? $"{As(op.GetSource(first), coordType)}, {BufferImageBias(op)}" :
+                $"{TypeName(coordType)}{dims}({string.Join(", ", Enumerable.Range(first, dims).Select(i => As(op.GetSource(i), coordType)))})";
             string layer = array && !queryLod ? $", {As(op.GetSource(first + dims), AggregateType.U32)}" : "";
             string OffsetAt(int index) =>
                 $"int{dims}({string.Join(", ", Enumerable.Range(index, dims).Select(i => As(op.GetSource(i), AggregateType.S32)))})";
@@ -1733,11 +1752,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 string values = string.Join(", ", Enumerable.Range(referenceIndex, 4).Select(i =>
                     i < op.SourcesCount ? As(op.GetSource(i), element) : $"{TypeName(element)}(0)"));
+                if (bufferImage)
+                {
+                    _bufferImageStore = true;
+                    return ($"dm_buffer_image_store({image}, {coord}, {TypeName(element)}4({values}))", AggregateType.Void);
+                }
                 return ($"{image}.write({TypeName(element)}4({values}), {coord}{layer})", AggregateType.Void);
             }
 
             string expr;
-            if (!sampled || fetch)
+            if (bufferImage)
+            {
+                _bufferImageLoad = true;
+                expr = $"dm_buffer_image_load({image}, {coord})";
+            }
+            else if (!sampled || fetch)
             {
                 string lod = multisample || explicitLod ? $", {As(op.GetSource(lodIndex), AggregateType.U32)}" : "";
                 if (offset) coord = $"({coord} + as_type<uint2>({delta}))";
@@ -1829,6 +1858,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private static string ImageShape(int dims, bool array) => dims == 1 ? "_buffer" : $"{dims}d{(array ? "_array" : "")}";
 
+        private string BufferImageBias(AstTextureOperation op)
+        {
+            var props = _parameters.Properties;
+            if (!props.BufferImageBiases.TryGetValue(op.GetTextureSetAndBinding(), out int bias))
+                throw Unsupported("buffer image without an offset table entry");
+
+            string table = UseBuffer(GetUniform(props.BufferImageBiasBinding));
+            return $"{table}[{bias >> 2}][{bias & 3}]";
+        }
+
         private (string, AggregateType) ImageAtomic(AstTextureOperation op)
         {
             _writesDevice = true;
@@ -1868,12 +1907,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             string coord;
             if (buffer)
             {
-                var props = _parameters.Properties;
-                if (!props.BufferImageBiases.TryGetValue(op.GetTextureSetAndBinding(), out int bias))
-                    throw Unsupported("buffer image atomic without an offset table entry");
-
-                string table = UseBuffer(GetUniform(props.BufferImageBiasBinding));
-                coord = $"{U(0)}, {table}[{bias >> 2}][{bias & 3}]";
+                coord = $"{U(0)}, {BufferImageBias(op)}";
             }
             else
             {

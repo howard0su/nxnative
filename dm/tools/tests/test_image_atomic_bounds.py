@@ -493,6 +493,26 @@ class Compiler(unittest.TestCase):
             self.assertEqual(len(re.findall(r'_c%d\)\._m0\[0\]\.x' % TBIAS_BANK, source)), 4, source)   # entry 0, read in each access's sum and again in its comparison (spirv-cross inlines the load)
             self.compile_metal(msl, work, 'ldst')
 
+            direct_jobs = []
+            for x, y, expected in ((5, 0, 3), (-2, 0, 0), (8, 0, 0), (5, -2, 7), (5, 8, 7)):
+                key = f'direct_{x}_{y}'
+                direct_program = [mov(2, 0), mov(4, 7), base('SustD') | surface | (2 << 8) | 4,
+                                  mov(0, x), mov(1, y), *program[2:]]
+                words = []
+                for i, instruction in enumerate(direct_program):
+                    if i % 3 == 0: words.append(0)
+                    words.append(instruction)
+                code = work / (key + '.bin')
+                code.write_bytes(struct.pack('<%dQ' % len(words), *words))
+                direct_jobs.append((dict(key=key, backend='metal', stage='cs', code=str(code),
+                                         img={'0': dict(type='buffer', fmt='R32Uint')}, local=[1, 1, 1]), expected))
+            jp.write_text(json.dumps([job for job, _ in direct_jobs]))
+            subprocess.run([os.environ['DMSH_TEST_XLATE'], str(jp), str(work)], check=True)
+            for job, expected in direct_jobs:
+                key = job['key']
+                self.assertFalse((work / (key + '.spv')).exists())
+                self.compile_metal(work / (key + '.metal'), work, key, gpu=('buffer', expected))
+
     def test_buffer_texture_fetch_and_size_moved(self):
         # TLD R4, R0 of a buffer texture in texture slot 0 (c2 byte 0x20), TXQ R5 of its size, then SUST.D of each to buffer image slot 0: the fetch's coordinate moves by the
         # texture's table entry (taken first: 0), the size query gives the view's width less it, and the stores' coordinates move by the image's (1)
