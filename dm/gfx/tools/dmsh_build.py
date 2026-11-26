@@ -1109,6 +1109,7 @@ def finish_direct(key, w, j, c1, msl, lib):
             **({'entry_z': 'main0_z', **({'entry_object': 'main0_o'} if not mesh.get('task', True) else {})} if stage == 'ms' else {}),
             **({'entry_z': metal['entry_z']} if metal['entry_z'] else {}),
             **({'entry_u': metal['entry_u']} if metal.get('entry_u') else {}),
+            **({'blend_zero': True} if metal['blend_fixup'] else {}),
             'threadgroup_size': j.get('local'), 'c1': c1.hex(), 'notes': res['notes'],
             'drv_reads': {}, 'drv_unfillable': [], 'bindings': binds, 'vertex_inputs': vertex_inputs,
             'raster': raster, 'vs_pad': [], 'metal': metal}

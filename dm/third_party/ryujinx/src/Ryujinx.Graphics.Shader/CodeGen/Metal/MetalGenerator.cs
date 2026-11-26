@@ -43,6 +43,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly HashSet<int> _atomicImages = new();
         private readonly SortedDictionary<string, string> _preciseArithmetic = new(StringComparer.Ordinal);
         private bool _boundedUniform;
+        private bool _sharedHalfStore;
         private ShaderStage Stage => _parameters.Definitions.Stage;
 
         private MetalGenerator(CodeGenParameters parameters, IReadOnlyList<StructuredFunction> functions, uint integerInputs,
@@ -101,6 +102,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
             }
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
+            if (_sharedHalfStore)
+            {
+                output.AppendLine("typedef ushort __attribute__((may_alias)) DmSharedHalfWord;");
+            }
             bool meshPayload = _meshMemoryId.HasValue && _shared.ContainsKey(_meshPayloadId);
             if (meshPayload)
             {
@@ -244,6 +249,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (outputs.Length != 0) EmitInterface(output, "DmStageOut", outputs);
             bool typedOutput = Stage == ShaderStage.Fragment &&
                 _stageOutputs.Values.Any(f => f.Attribute.StartsWith("color(", StringComparison.Ordinal));
+            MetalInterfaceField[] blendOutputs = Stage == ShaderStage.Fragment
+                ? outputs.Where(f => f.Type == "float4" && f.Attribute.StartsWith("color(", StringComparison.Ordinal)).ToArray()
+                : Array.Empty<MetalInterfaceField>();
+            if (blendOutputs.Length != 0)
+            {
+                EmitBlendFixup(output);
+                args.Add("constant DmBlendState& blend [[buffer(28)]]"); // DMSH_BLEND_BUFFER
+            }
             if (typedOutput) EmitTypedFragmentInterface(output);
 
             output.AppendLine("struct DmContext\n{");
@@ -388,16 +401,44 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     {
                         output.AppendLine("    ctx.stageOut.position.z = fma(ctx.stageOut.position.z, 0.5f, ctx.stageOut.position.w * 0.5f);");
                     }
-                    output.AppendLine(typed ? "    return dm_type_outputs(ctx.stageOut);" : "    return ctx.stageOut;");
+                    if (!typed)
+                    {
+                        foreach (var field in blendOutputs)
+                        {
+                            int shift = 2 * (field.Attribute[6] - '0'); // DMSH_BLEND_ZERO_BITS and DMSH_BLEND_ROUND_BITS
+                            output.AppendLine($"    ctx.stageOut.{field.Name} = dm_blend_color(ctx.stageOut.{field.Name}, blend, {shift}u);");
+                        }
+                    }
+                    output.AppendLine(typed
+                        ? $"    return dm_type_outputs(ctx.stageOut{(blendOutputs.Length != 0 ? ", blend" : "")});"
+                        : "    return ctx.stageOut;");
                 }
                 output.AppendLine("}");
             }
             reflection = new("main0", Stage == ShaderStage.Vertex ? "main0_z" : null, resources.ToArray(), inputs, outputs,
-                EntryTyped: typedOutput ? "main0_u" : null);
+                EntryTyped: typedOutput ? "main0_u" : null, BlendFixup: blendOutputs.Length != 0);
             EmitEntry(reflection.Entry, remapDepth: reflection.EntryZeroDepth != null);
             if (reflection.EntryZeroDepth != null) EmitEntry(reflection.EntryZeroDepth, remapDepth: false);
             if (reflection.EntryTyped != null) EmitEntry(reflection.EntryTyped, remapDepth: false, typed: true);
             return output.ToString();
+        }
+
+        private static void EmitBlendFixup(StringBuilder output)
+        {
+            // Same draw-state ABI and arithmetic as the legacy blend_zero lowering.
+            output.AppendLine("struct DmBlendState { uint zero; uint round; };");
+            output.AppendLine("constant bool dm_blend_off [[function_constant(217)]];"); // DMSH_BLEND_OFF_FC
+            output.AppendLine("inline float4 dm_blend_color(float4 c, constant DmBlendState& state, uint shift)");
+            output.AppendLine("{");
+            output.AppendLine("    if (is_function_constant_defined(dm_blend_off) && dm_blend_off) return c;");
+            output.AppendLine("    uint zero = (state.zero >> shift) & 3u;");
+            output.AppendLine("    if ((zero == 1u && c.w == 0.0f) || (zero == 2u && c.w == 1.0f))");
+            output.AppendLine("        c.xyz = select(c.xyz, float3(0.0f), (as_type<uint3>(c.xyz) & uint3(0x7f800000u)) == uint3(0x7f800000u));");
+            output.AppendLine("    uint roundMode = (state.round >> shift) & 3u;");
+            output.AppendLine("    if (roundMode == 0u) return c;");
+            output.AppendLine("    float4 scale = roundMode == 1u ? float4(255.0f) : (roundMode == 2u ? float4(65535.0f) : float4(1023.0f, 1023.0f, 1023.0f, 3.0f));");
+            output.AppendLine("    return rint(precise::clamp(c, 0.0f, 1.0f) * scale) / scale;");
+            output.AppendLine("}");
         }
 
         private void EmitTypedFragmentInterface(StringBuilder output)
@@ -405,6 +446,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             // Match DMSH_UINT_FC and DMSH_SINT_FC in dmsh_abi.h.
             const int uintConstant = 208, sintConstant = 224;
             StringBuilder members = new(), stores = new();
+            bool blendFixup = false;
             foreach (var (name, (type, attribute)) in _stageOutputs)
             {
                 if (!attribute.StartsWith("color(", StringComparison.Ordinal))
@@ -423,12 +465,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     AggregateType variant = (type & ~AggregateType.ElementTypeMask) | element;
                     string msl = TypeName(variant);
                     string value = type == variant ? $"value.{name}" : $"as_type<{msl}>(value.{name})";
+                    if (type == (AggregateType.FP32 | AggregateType.Vector4) && element == AggregateType.FP32)
+                    {
+                        blendFixup = true;
+                        value = $"dm_blend_color({value}, blend, {2 * n}u)";
+                    }
                     members.AppendLine($"    {msl} {name}_{suffix} [[{attribute}, function_constant(dm_{suffix}{n})]];");
                     stores.AppendLine($"    if (dm_{suffix}{n}) result.{name}_{suffix} = {value};");
                 }
             }
             output.AppendLine("struct DmTypedStageOut\n{").Append(members).AppendLine("};");
-            output.AppendLine("inline DmTypedStageOut dm_type_outputs(DmStageOut value)\n{");
+            output.AppendLine($"inline DmTypedStageOut dm_type_outputs(DmStageOut value{(blendFixup ? ", constant DmBlendState& blend" : "")})\n{{");
             output.AppendLine("    DmTypedStageOut result = {};");
             output.Append(stores).AppendLine("    return result;\n}");
         }
@@ -575,6 +622,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.Store when op.StorageKind == StorageKind.SharedMemory:
                     (string shared, AggregateType sharedType) = Shared(op, 3);
                     Line(depth, $"{shared} = {As(op.GetSource(2), sharedType)};");
+                    break;
+                case Instruction.Store when op.StorageKind is StorageKind.SharedMemory8 or StorageKind.SharedMemory16:
+                    var (_, wordType) = Shared(op, 3);
+                    if (wordType != AggregateType.U32) throw Unsupported("narrow shared store requires uint words");
+                    int sharedId = Constant(op.GetSource(0));
+                    bool halfWord = op.StorageKind == StorageKind.SharedMemory16;
+                    _sharedHalfStore |= halfWord;
+                    string narrowType = halfWord ? "DmSharedHalfWord" : "uchar";
+                    string narrowIndex = As(op.GetSource(1), AggregateType.U32);
+                    if (halfWord) narrowIndex = $"({narrowIndex} >> 1u)";
+                    Line(depth, $"(({SharedSpace(sharedId)} {narrowType}*)ctx.shared{sharedId})[{narrowIndex}] = {narrowType}({As(op.GetSource(2), AggregateType.U32)});");
                     break;
                 case Instruction.Store when op.StorageKind == StorageKind.LocalMemory:
                     var (local, localType) = PrivateMemory(op, op.SourcesCount - 1);

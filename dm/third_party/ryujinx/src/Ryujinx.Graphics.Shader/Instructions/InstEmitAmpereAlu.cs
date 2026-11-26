@@ -1557,16 +1557,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             Operand res;
+            // IR select does not guard evaluation of either operand. Keep even the
+            // unselected shifts in range for SPIR-V and Metal.
+            Operand wordShift = context.BitwiseAnd(sh, Const(31));
 
             if (!right && !high)
             {
                 // the low word of {hi:lo} << sh
-                res = context.ConditionalSelect(context.ICompareLessUnsigned(sh, Const(32)), context.ShiftLeft(lo, sh), Const(0));
+                res = context.ConditionalSelect(context.ICompareLessUnsigned(sh, Const(32)), context.ShiftLeft(lo, wordShift), Const(0));
             }
             else if (right && high)
             {
                 // the high word of {hi:lo} >> sh
-                Operand shr = signed ? context.ShiftRightS32(hi, context.IMinimumU32(sh, Const(31))) : context.ShiftRightU32(hi, sh);
+                Operand shr = signed ? context.ShiftRightS32(hi, context.IMinimumU32(sh, Const(31))) : context.ShiftRightU32(hi, wordShift);
                 res = signed ? shr : context.ConditionalSelect(context.ICompareLessUnsigned(sh, Const(32)), shr, Const(0));
             }
             else
@@ -1574,22 +1577,23 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 // the other word of the funnel: left .HI, or right low
                 Operand inner = context.ICompareEqual(sh, Const(0));
                 Operand under32 = context.ICompareLessUnsigned(sh, Const(32));
-                Operand back = context.ISubtract(Const(32), sh);
+                Operand back = context.BitwiseAnd(context.ISubtract(Const(0), sh), Const(31));
                 Operand over = context.ISubtract(sh, Const(32));
+                Operand inSecondWord = context.ICompareLessUnsigned(over, Const(32));
 
                 if (!right)
                 {
-                    Operand v = context.BitwiseOr(context.ShiftLeft(hi, sh), context.ShiftRightU32(lo, back));
+                    Operand v = context.BitwiseOr(context.ShiftLeft(hi, wordShift), context.ShiftRightU32(lo, back));
                     v = context.ConditionalSelect(inner, hi, v);
-                    Operand big = context.ConditionalSelect(context.ICompareLessUnsigned(over, Const(32)), context.ShiftLeft(lo, over), Const(0));
+                    Operand big = context.ConditionalSelect(inSecondWord, context.ShiftLeft(lo, wordShift), Const(0));
                     res = context.ConditionalSelect(under32, v, big);
                 }
                 else
                 {
-                    Operand v = context.BitwiseOr(context.ShiftRightU32(lo, sh), context.ShiftLeft(hi, back));
+                    Operand v = context.BitwiseOr(context.ShiftRightU32(lo, wordShift), context.ShiftLeft(hi, back));
                     v = context.ConditionalSelect(inner, lo, v);
-                    Operand shiftedHi = signed ? context.ShiftRightS32(hi, context.IMinimumU32(over, Const(31))) : context.ShiftRightU32(hi, over);
-                    Operand big = signed ? shiftedHi : context.ConditionalSelect(context.ICompareLessUnsigned(over, Const(32)), shiftedHi, Const(0));
+                    Operand shiftedHi = signed ? context.ShiftRightS32(hi, context.IMinimumU32(over, Const(31))) : context.ShiftRightU32(hi, wordShift);
+                    Operand big = signed ? shiftedHi : context.ConditionalSelect(inSecondWord, shiftedHi, Const(0));
                     res = context.ConditionalSelect(under32, v, big);
                 }
             }

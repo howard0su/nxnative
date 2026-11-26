@@ -5,6 +5,8 @@ program goes through the translator (dmsh_xlate, arch sm86, the build's debug an
 MSL rewrites dmsh_build.py's finish() makes of every shader, is compiled with the chain's Metal flags and run on this Mac's GPU on the same inputs, and every
 output word is compared with the GPU's bit for bit.
 
+DirectAgainstAmpere also runs selected programs through the native Metal backend, with only the test readback harness added.
+
 An op is expected to match except for what Metal's float arithmetic itself gives (compare.PLATFORM: NaN bits, denormals). KNOWN lists the ops that still
 differ, each with its reason and where it is tracked; APPROX the ones that run Metal's own approximation of a function (bit-exact only by accident). The test
 fails when an op outside those lists differs, and when a KNOWN op matches, so that its entry is taken out with the fix.
@@ -595,7 +597,7 @@ int main(int argc, char **argv) { @autoreleasepool {
 '''
 
 
-def run_op(o, work, runner, steps, xc, env):
+def run_op(o, work, runner, steps, xc, env, *, direct=False):
     """('ok', metal rows) or (stage that failed, its message)"""
     import array
     import dmsh_geometry
@@ -608,21 +610,28 @@ def run_op(o, work, runner, steps, xc, env):
                 shared=32 * w * 4)]
     if arch == 'sm86':
         job[0]['nvn2_cs'] = [0, 0, 3, 0x40, 0]
+    if direct:
+        job[0]['backend'] = 'metal'
     (d / 'jobs.json').write_text(json.dumps(job))
     r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(d / 'jobs.json'), str(d)], capture_output=True, text=True, env=env)
-    if r.returncode or not (d / 'k.spv').exists():
+    shader = d / ('k.metal' if direct else 'k.spv')
+    if r.returncode or not shader.exists():
         return 'translator', next((ln for ln in (r.stdout + r.stderr).splitlines() if '[RED]' in ln), (r.stdout + r.stderr).strip()[-300:])
-    dmsh_geometry.flatten_sets(d / 'k.spv')
-    r = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), *xc, str(d / 'k.spv')], capture_output=True, text=True)
-    if r.returncode:
-        return 'spirv-cross', r.stderr.strip()[-300:]
-    src = r.stdout
+    if direct:
+        src = shader.read_text()
+    else:
+        dmsh_geometry.flatten_sets(shader)
+        r = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), *xc, str(shader)], capture_output=True, text=True)
+        if r.returncode:
+            return 'spirv-cross', r.stderr.strip()[-300:]
+        src = r.stdout
     try:
-        for _, fn in steps:
-            src = fn(src)
+        if not direct:
+            for _, fn in steps:
+                src = fn(src)
         src = harness(src, w)
     except Exception as e:
-        return 'MSL rewrite', f'{type(e).__name__}: {e}'
+        return 'readback harness' if direct else 'MSL rewrite', f'{type(e).__name__}: {e}'
     (d / 'k.metal').write_text(src)
     r = subprocess.run(MAC_METAL + [str(d / 'k.metal'), '-o', str(d / 'k.air')], capture_output=True, text=True)
     if r.returncode:
@@ -731,6 +740,55 @@ class AgainstAmpere(unittest.TestCase):
     def test_every_listed_op_is_recorded(self):   # a KNOWN or APPROX entry for an op the fixture lacks is a typo
         names = {o['name'] for o in self.doc['ops']}
         self.assertFalse((set(KNOWN) | APPROX) - names)
+
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
+@unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs a Mac with Xcode')
+class DirectAgainstAmpere(unittest.TestCase):
+    def test_funnel_shifts_match_recorded_bits(self):
+        names = {'shf_l_wrap', 'shf_l_clamp', 'shf_r_wrap', 'shf_r_clamp', 'shl64', 'shr64_u', 'shr64_s'}
+        ops = [o for o in load_fixture()['ops'] if o['name'] in names]
+        self.assertEqual({o['name'] for o in ops}, names)
+        with tempfile.TemporaryDirectory(prefix='ampere_shift_') as tmp:
+            work = Path(tmp)
+            (work / 'run.m').write_text(RUNNER)
+            runner = work / 'run'
+            subprocess.run(['clang', '-fobjc-arc', '-O1', str(work / 'run.m'),
+                            '-framework', 'Metal', '-framework', 'Foundation', '-o', str(runner)], check=True)
+            for o in ops:
+                with self.subTest(op=o['name']):
+                    stage, got = run_op(o, work, runner, (), (), os.environ, direct=True)
+                    self.assertEqual(stage, 'ok', got if stage != 'ok' else None)
+                    self.assertEqual(got, o['rows_gpu'])
+
+    def test_reciprocal_special_values_and_accuracy(self):
+        names = {'mufu_rcp', 'mufu_rcp_ftz', 'mufu_rsqrt', 'mufu_rsqrt_ftz'}
+        ops = [o for o in load_fixture()['ops'] if o['name'] in names]
+        self.assertEqual({o['name'] for o in ops}, names)
+        with tempfile.TemporaryDirectory(prefix='ampere_direct_') as tmp:
+            work = Path(tmp)
+            (work / 'run.m').write_text(RUNNER)
+            runner = work / 'run'
+            subprocess.run(['clang', '-fobjc-arc', '-O1', str(work / 'run.m'),
+                            '-framework', 'Metal', '-framework', 'Foundation', '-o', str(runner)], check=True)
+            for o in ops:
+                with self.subTest(op=o['name']):
+                    stage, got = run_op(o, work, runner, (), (), os.environ, direct=True)
+                    self.assertEqual(stage, 'ok', got if stage != 'ok' else None)
+                    for inputs, [expected], [actual] in zip(o['rows_in'], o['rows_gpu'], got, strict=True):
+                        if not o['name'].endswith('_ftz') and compare.is_denorm(inputs[0], 'f'):
+                            continue  # Metal arithmetic can flush a subnormal input.
+                        mag = expected & 0x7fffffff
+                        detail = f'{inputs[0]:#010x}: expected {expected:#010x}, got {actual:#010x}'
+                        if mag > 0x7f800000:
+                            self.assertTrue(compare.is_nan(actual, 'f'), detail)
+                        elif mag in (0, 0x7f800000):
+                            self.assertEqual(actual, expected, detail)
+                        elif mag < 0x00800000:
+                            self.assertLessEqual(actual & 0x7fffffff, 0x00800000, detail)
+                        else:
+                            self.assertLess(actual & 0x7fffffff, 0x7f800000, detail)
+                            self.assertLessEqual(compare.ulps(expected, actual, 'f'), 2, detail)
 
 
 class NaNClassification(unittest.TestCase):

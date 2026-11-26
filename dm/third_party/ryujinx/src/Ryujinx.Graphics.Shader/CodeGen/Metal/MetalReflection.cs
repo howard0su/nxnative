@@ -11,5 +11,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         MetalInterfaceField[] Inputs,
         MetalInterfaceField[] Outputs,
         MetalMeshBody MeshBody = null,
-        string EntryTyped = null);
+        string EntryTyped = null,
+        bool BlendFixup = false);
 }

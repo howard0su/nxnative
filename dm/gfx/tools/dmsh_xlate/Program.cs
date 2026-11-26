@@ -297,6 +297,7 @@ static partial class SwshXlate
                     res["metal"] = new JsonObject
                     {
                         ["entry"] = metal.Entry, ["entry_z"] = metal.EntryZeroDepth, ["entry_u"] = metal.EntryTyped,
+                        ["blend_fixup"] = metal.BlendFixup,
                         ["arguments"] = new JsonArray(metal.Arguments.Select(a => (JsonNode)new JsonObject
                         {
                             ["arg_id"] = a.Id, ["binding"] = a.Binding, ["msl_name"] = a.Name, ["msl_type"] = a.Type,

@@ -11,7 +11,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
     {
         public static bool IsEnabled(IGpuAccessor gpuAccessor, ShaderStage stage, TargetLanguage targetLanguage, FeatureFlags usedFeatures)
         {
-            return stage == ShaderStage.Compute && usedFeatures.HasFlag(FeatureFlags.SharedMemory);
+            return targetLanguage != TargetLanguage.Metal && stage == ShaderStage.Compute && usedFeatures.HasFlag(FeatureFlags.SharedMemory);
         }
 
         public static LinkedListNode<INode> RunPass(TransformContext context, LinkedListNode<INode> node)
