@@ -184,6 +184,32 @@ class MetalCodeGen(unittest.TestCase):
             self.assertEqual(metal_kernel.run(source, 'main0', [0], 32, argument_buffer=True), [0x3c003c00])
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_hmma_chain_keeps_packed_accumulator(self):
+        import metal_kernel
+        from test_dmsh_hmma import TranslatorFlags
+        from test_dmsh_nvn2_buffers import ISETP_NE_P0_R5
+
+        def mov(reg, word):
+            return 0x000fc20000000fff, word << 32 | 0xff007802 | reg << 16
+
+        exit_if_not_lane_zero = (ampere.EXIT[0], ampere.EXIT[1] & ~(0xf << 12))
+        store = (0x000fe20000000900, 0x0000002e08ff7986)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (
+                ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5,
+                *(mov(r, 0x34003400) for r in range(36, 40)),
+                *(mov(r, 0x3c003c00) for r in (4, 5)),
+                *(mov(r, 0x38003800) for r in (6, 7)),
+                ampere.waiting(TranslatorFlags.HMMA0), ampere.waiting(TranslatorFlags.HMMA1),
+                ampere.s2r_tid(5), ampere.waiting(ISETP_NE_P0_R5),
+                ampere.waiting(exit_if_not_lane_zero), ampere.waiting(store), ampere.EXIT), shared=0x1000)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            self.assertIn('dm_hmma_acc', source)
+            self.assertEqual(metal_kernel.run(source, 'main0', [0], 32, argument_buffer=True), [0x46004600])
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_double_reciprocal_lowers_before_direct_metal_emission(self):
         import metal_kernel
 

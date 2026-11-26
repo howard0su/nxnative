@@ -1,6 +1,7 @@
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.StructuredIr;
 using Ryujinx.Graphics.Shader.Translation;
+using Ryujinx.Graphics.Shader.Translation.Transforms;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -102,9 +103,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 meshScratch, meshStage, vertexLayer, writesViewportMask).Generate(out reflection, requiredVaryings, transformFeedback);
         }
 
+        private bool NativeHmma(StructuredFunction function) =>
+            function.Name == "dmsh_hmma16816_f16" && !_spillShared && !_meshMemoryId.HasValue;
+
+        private bool CallsNativeHmma(IAstNode node) => node switch
+        {
+            AstBlock block => block.Any(CallsNativeHmma),
+            AstAssignment assignment => CallsNativeHmma(assignment.Source),
+            AstOperation { Inst: Instruction.Call } call => NativeHmma(_functions[Constant(call.GetSource(0))]),
+            _ => false,
+        };
+
         private string EmitBody(StructuredFunction function)
         {
-            if (function.Name == "dmsh_hmma16816_f16" && !_spillShared && !_meshMemoryId.HasValue)
+            if (NativeHmma(function))
                 return EmitHmmaBody(function);
 
             _body = new();
@@ -114,6 +126,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _viewportUniforms.Clear();
             if (_loopBudgetFunctions.Contains(function))
                 Line(1, "uint dm_lg = 0u;");
+            if (CallsNativeHmma(function.MainBlock))
+            {
+                Line(1, "simdgroup_half8x8 dm_hmma_a[4];");
+                Line(1, $"simdgroup_half8x8 dm_hmma_acc[{TensorPass.Slots * 2}];");
+            }
             foreach (AstOperand local in function.Locals)
             {
                 string name = $"v{_locals.Count}";
@@ -135,37 +152,61 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 threadgroup uint* s = ctx.shared{{id}} + {{Word(1)}};
                 threadgroup half* h = (threadgroup half*)s;
                 uint g = {{Word(0)}} >> 2, t = {{Word(0)}} & 3u;
-                s[g * 8 + t] = {{Word(2)}};
-                s[(g + 8) * 8 + t] = {{Word(3)}};
-                s[g * 8 + 4 + t] = {{Word(4)}};
-                s[(g + 8) * 8 + 4 + t] = {{Word(5)}};
+                const uint flags = {{Word(10)}}, slot = (flags >> 8) * 2;
+                const bool reuse = flags & {{TensorPass.FlagAReuse}}, from_slot = flags & {{TensorPass.FlagCSlot}};
+                const bool to_slot = flags & {{TensorPass.FlagDSlot}}, zero = flags & {{TensorPass.FlagCZero}};
+                if (!reuse) {
+                    s[g * 8 + t] = {{Word(2)}};
+                    s[(g + 8) * 8 + t] = {{Word(3)}};
+                    s[g * 8 + 4 + t] = {{Word(4)}};
+                    s[(g + 8) * 8 + 4 + t] = {{Word(5)}};
+                }
                 s[128 + g * 8 + t] = {{Word(6)}};
                 s[128 + g * 8 + 4 + t] = {{Word(7)}};
-                s[192 + g * 4 + t] = {{Word(8)}};
-                s[192 + (g + 8) * 4 + t] = {{Word(9)}};
+                if (!from_slot && !zero) {
+                    s[192 + g * 4 + t] = {{Word(8)}};
+                    s[192 + (g + 8) * 4 + t] = {{Word(9)}};
+                }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                simdgroup_half8x8 m00, m01, m10, m11, b0, b1, c0, c1;
-                simdgroup_load(m00, h, 16, ulong2(0, 0));
-                simdgroup_load(m01, h, 16, ulong2(8, 0));
-                simdgroup_load(m10, h, 16, ulong2(0, 8));
-                simdgroup_load(m11, h, 16, ulong2(8, 8));
+                simdgroup_half8x8 b0, b1, c0, c1;
+                if (!reuse) {
+                    simdgroup_load(am[0], h, 16, ulong2(0, 0));
+                    simdgroup_load(am[1], h, 16, ulong2(8, 0));
+                    simdgroup_load(am[2], h, 16, ulong2(0, 8));
+                    simdgroup_load(am[3], h, 16, ulong2(8, 8));
+                }
                 simdgroup_load(b0, h + 256, 16, ulong2(0, 0), true);
                 simdgroup_load(b1, h + 256, 16, ulong2(8, 0), true);
-                simdgroup_load(c0, h + 384, 8, ulong2(0, 0));
-                simdgroup_load(c1, h + 384, 8, ulong2(0, 8));
+                if (zero) {
+                    c0 = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
+                    c1 = c0;
+                } else if (from_slot) {
+                    c0 = acc[slot];
+                    c1 = acc[slot + 1];
+                } else {
+                    simdgroup_load(c0, h + 384, 8, ulong2(0, 0));
+                    simdgroup_load(c1, h + 384, 8, ulong2(0, 8));
+                }
                 simdgroup_float8x8 f0, f1;
-                simdgroup_multiply_accumulate(f0, m00, b0, c0);
-                simdgroup_multiply_accumulate(f1, m10, b0, c1);
+                simdgroup_multiply_accumulate(f0, am[0], b0, c0);
+                simdgroup_multiply_accumulate(f1, am[2], b0, c1);
                 // Ampere rounds the accumulator once per eight products.
                 for (uint i = 0; i < 2; i++) {
                     c0.thread_elements()[i] = half(f0.thread_elements()[i]);
                     c1.thread_elements()[i] = half(f1.thread_elements()[i]);
                 }
-                simdgroup_multiply_accumulate(f0, m01, b1, c0);
-                simdgroup_multiply_accumulate(f1, m11, b1, c1);
+                simdgroup_multiply_accumulate(f0, am[1], b1, c0);
+                simdgroup_multiply_accumulate(f1, am[3], b1, c1);
                 for (uint i = 0; i < 2; i++) {
                     c0.thread_elements()[i] = half(f0.thread_elements()[i]);
                     c1.thread_elements()[i] = half(f1.thread_elements()[i]);
+                }
+                if (to_slot) {
+                    acc[slot] = c0;
+                    acc[slot + 1] = c1;
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    a17 = as_type<{{d1}}>(0u);
+                    return as_type<{{d0}}>(0u);
                 }
                 simdgroup_store(c0, h + 384, 8, ulong2(0, 0));
                 simdgroup_store(c1, h + 384, 8, ulong2(0, 8));
@@ -946,6 +987,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             foreach (AggregateType type in function.OutArguments) args.Add($"thread {TypeName(type)}& a{args.Count - 1}");
             // Apple can crash when inlining mesh helpers that read subgroup values.
             string attribute = _subgroupFunctions.Contains(function) ? "__attribute__((noinline)) " : "";
+            if (NativeHmma(function))
+            {
+                args.Add("thread simdgroup_half8x8 (&am)[4]");
+                args.Add($"thread simdgroup_half8x8 (&acc)[{TensorPass.Slots * 2}]");
+                attribute = "__attribute__((always_inline)) ";
+            }
             return $"{attribute}{TypeName(function.ReturnType)} dm_func{index}({string.Join(", ", args)})";
         }
 
@@ -963,6 +1010,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 var (name, type) = LValue(op.GetSource(inputs + i + 1));
                 if (type != callee.OutArguments[i]) throw Unsupported("out argument type");
                 args.Add(name);
+            }
+            if (NativeHmma(callee))
+            {
+                args.Add("dm_hmma_a");
+                args.Add("dm_hmma_acc");
             }
             return ($"dm_func{index}({string.Join(", ", args)})", callee.ReturnType);
         }
