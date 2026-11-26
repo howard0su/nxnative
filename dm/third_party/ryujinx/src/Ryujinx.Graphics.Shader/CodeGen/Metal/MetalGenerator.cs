@@ -1608,6 +1608,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             var key = op.GetTextureSetAndBinding();
             TextureDefinition def = sampled ? props.Textures[key] : props.Images[key];
             bool bufferImage = !sampled && op.Type == SamplerType.TextureBuffer;
+            bool bufferTexture = sampled && (query ? def.Type : op.Type) == SamplerType.TextureBuffer;
             if (!sampled && _wideAtomicImages.Contains(def.Binding))
                 throw Unsupported("ordinary access to a 64-bit atomic image");
             TextureDefinition? separateSampler = op.IsSeparate ? props.Textures[op.GetSamplerSetAndBinding()] : null;
@@ -1615,7 +1616,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             bool samplerIndexed = separateSampler is { ArrayLength: not 1 };
             if ((textureIndexed && !def.UniformHandleTable && !def.BindlessPool) ||
                 (samplerIndexed && separateSampler is { BindlessPool: false }) ||
-                (props.BufferImageBiases.ContainsKey(key) && !bufferImage) || props.BufferTextureBiases.ContainsKey(key))
+                (props.BufferImageBiases.ContainsKey(key) && !bufferImage) ||
+                (props.BufferTextureBiases.ContainsKey(key) && !bufferTexture))
             {
                 throw Unsupported($"image resource {def.Name} ({def.Type}, array length {def.ArrayLength}, " +
                     $"separate {op.IsSeparate}, table {def.UniformHandleTable}, image bias {props.BufferImageBiases.ContainsKey(key)}, " +
@@ -1630,6 +1632,28 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             bool shadow = type.HasFlag(SamplerType.Shadow);
             bool cube = shape == SamplerType.TextureCube;
             bool fetch = flags.HasFlag(TextureFlags.IntCoords);
+            if (bufferTexture)
+            {
+                if (textureIndexed || op.IsSeparate || (!query && (op.Inst != Instruction.TextureSample ||
+                    flags != TextureFlags.IntCoords || op.SourcesCount != 1)))
+                    throw Unsupported($"buffer texture {op.Inst}, {op.Flags}");
+
+                _images[(def.Binding, 0)] = ("texture_buffer<float, access::read>", def.Name);
+                string resource = $"ctx.resources->{def.Name}";
+                string bias = BufferBias(key, props.BufferTextureBiases);
+                if (query)
+                {
+                    if (op.Index != 0) throw Unsupported($"buffer texture size component {op.Index}");
+                    string width = $"{resource}.get_width()";
+                    return ($"as_type<int>({width} - min({width}, {bias}))", AggregateType.S32);
+                }
+
+                if (op.Index is <= 0 or > 15) throw Unsupported($"image result mask {op.Index}");
+                _bufferImageLoad = true;
+                string components = new("xyzw".Where((_, i) => (op.Index & (1 << i)) != 0).ToArray());
+                return ($"dm_buffer_image_load({resource}, {As(op.GetSource(0), AggregateType.U32)}, {bias}).{components}",
+                    op.GetVectorType(AggregateType.FP32));
+            }
             bool explicitLod = flags.HasFlag(TextureFlags.LodLevel);
             bool lodBias = flags.HasFlag(TextureFlags.LodBias);
             bool offset = flags.HasFlag(TextureFlags.Offset);
@@ -1742,7 +1766,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             string image = Resource(def, 0, def.Name, $"{textureType}<{TypeName(element)}, access::{access}>");
             AggregateType coordType = !sampled || fetch ? AggregateType.U32 : AggregateType.FP32;
-            string coord = bufferImage ? $"{As(op.GetSource(first), coordType)}, {BufferImageBias(op)}" :
+            string coord = bufferImage ? $"{As(op.GetSource(first), coordType)}, {BufferBias(key, props.BufferImageBiases)}" :
                 $"{TypeName(coordType)}{dims}({string.Join(", ", Enumerable.Range(first, dims).Select(i => As(op.GetSource(i), coordType)))})";
             string layer = array && !queryLod ? $", {As(op.GetSource(first + dims), AggregateType.U32)}" : "";
             string OffsetAt(int index) =>
@@ -1858,13 +1882,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private static string ImageShape(int dims, bool array) => dims == 1 ? "_buffer" : $"{dims}d{(array ? "_array" : "")}";
 
-        private string BufferImageBias(AstTextureOperation op)
+        private string BufferBias(SetBindingPair key, IReadOnlyDictionary<SetBindingPair, int> biases)
         {
-            var props = _parameters.Properties;
-            if (!props.BufferImageBiases.TryGetValue(op.GetTextureSetAndBinding(), out int bias))
-                throw Unsupported("buffer image without an offset table entry");
+            if (!biases.TryGetValue(key, out int bias))
+                throw Unsupported("buffer resource without an offset table entry");
 
-            string table = UseBuffer(GetUniform(props.BufferImageBiasBinding));
+            string table = UseBuffer(GetUniform(_parameters.Properties.BufferImageBiasBinding));
             return $"{table}[{bias >> 2}][{bias & 3}]";
         }
 
@@ -1907,7 +1930,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             string coord;
             if (buffer)
             {
-                coord = $"{U(0)}, {BufferImageBias(op)}";
+                coord = $"{U(0)}, {BufferBias(op.GetTextureSetAndBinding(), _parameters.Properties.BufferImageBiases)}";
             }
             else
             {

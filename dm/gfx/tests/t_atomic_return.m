@@ -1,6 +1,6 @@
 // Execute a generated IGN image atomic fixture on a native atomic texture (dmsh_atomic.py). First max(value, 1) at the fixture's
 // coordinate, then add its returned old value to texel zero; invalid first coordinates add zero. Every other texel must stay 3.
-// Usage: t_atomic_return <metallib> <expected texel 0> <buffer|2d|2darray|3d> [<bias> <table id> <image id>]; the image is 8 wide, 4 high, 3 layers or slices deep.
+// Usage: t_atomic_return <metallib> <expected texel 0> <buffer|2d|2darray|3d> [<bias> <table id> <image id> [<sampled id>]].
 // A buffer image is bound as the host binds one (nvn_mtl.m tbias_view): a view from word 0 of its buffer, bias elements wider, its texel 0 at word bias, and bias in the
 // shader's offset table (dmsh_abi.h DMSH_TBIAS_BANK, argument buffer member <table id>), so the words before the image are checked to stay 3 as well
 #import <Foundation/Foundation.h>
@@ -9,8 +9,9 @@
 #include <string.h>
 
 int main(int argc, const char **argv) { @autoreleasepool {
-    assert(argc == 4 || argc == 7);   // the image is argument buffer member 0 unless the shader has the offset table, whose member comes first
-    const uint32_t bias = argc == 7 ? (uint32_t)atoi(argv[4]) : 0; const int table_id = argc == 7 ? atoi(argv[5]) : -1, image_id = argc == 7 ? atoi(argv[6]) : 0;
+    assert(argc == 4 || argc == 7 || argc == 8);
+    const uint32_t bias = argc >= 7 ? (uint32_t)atoi(argv[4]) : 0; const int table_id = argc >= 7 ? atoi(argv[5]) : -1, image_id = argc >= 7 ? atoi(argv[6]) : 0;
+    const int sampled_id = argc == 8 ? atoi(argv[7]) : -1;
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); assert(dev);
     NSError *error = nil;
     id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
@@ -45,9 +46,21 @@ int main(int argc, const char **argv) { @autoreleasepool {
     id<MTLBuffer> ab = [dev newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
     [args setArgumentBuffer:ab offset:0];
     [args setTexture:tex atIndex:(NSUInteger)image_id];
+    id<MTLTexture> sampled = nil;
+    if (sampled_id >= 0) {
+        id<MTLBuffer> backing = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        ((float *)backing.contents)[7] = 2.5f;  // coordinate 5 plus two prefix elements
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Float width:10 resourceOptions:backing.resourceOptions usage:MTLTextureUsageShaderRead];
+        sampled = [backing newTextureWithDescriptor:desc offset:0 bytesPerRow:48];
+        assert(sampled);
+        [args setTexture:sampled atIndex:(NSUInteger)sampled_id];
+    }
     id<MTLBuffer> table = nil;
     if (table_id >= 0) {   // the offset table: four uint4, the image's element offset at index 0
-        table = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared]; memset(table.contents, 0, 64); memcpy(table.contents, &bias, 4);
+        table = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared]; memset(table.contents, 0, 64);
+        uint32_t *offsets = table.contents;
+        if (sampled) { offsets[0] = 2; offsets[1] = bias; }
+        else offsets[0] = bias;
         [args setBuffer:table offset:0 atIndex:(NSUInteger)table_id];
     }
     id<MTLCommandQueue> queue = [dev newCommandQueue];
@@ -56,6 +69,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     [enc setComputePipelineState:pso];
     [enc setBuffer:ab offset:0 atIndex:0];
     [enc useResource:tex usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    if (sampled) [enc useResource:sampled usage:MTLResourceUsageRead];
     if (table) [enc useResource:table usage:MTLResourceUsageRead];
     [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     [enc endEncoding]; [command commit]; [command waitUntilCompleted];
@@ -66,7 +80,11 @@ int main(int argc, const char **argv) { @autoreleasepool {
         for (NSUInteger s = 0; s < L; s++) [tex getBytes:out + s * W * H bytesPerRow:W * 4 bytesPerImage:W * H * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 slice:s];
     else [tex getBytes:out bytesPerRow:W * 4 bytesPerImage:W * H * 4 fromRegion:MTLRegionMake3D(0, 0, 0, W, H, tex.depth) mipmapLevel:0 slice:0];
     assert(out[bias] == (uint32_t)atoi(argv[2]));
-    for (NSUInteger i = 0; i < n; i++) assert(i == bias || out[i] == 3);
-    printf("returning IGN atomic on a native %s texture (element offset %u): result and sentinel checks passed\n", shape, bias);
+    for (NSUInteger i = 0; i < n; i++) {
+        if (sampled && i == bias + 6) assert(out[i] == 0x40200000u); // float 2.5
+        else if (sampled && i == bias + 7) assert(out[i] == 8);
+        else assert(i == bias || out[i] == 3);
+    }
+    printf("native %s texture (element offset %u): result and sentinel checks passed\n", shape, bias);
     return 0;
 }}

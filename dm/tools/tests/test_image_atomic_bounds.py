@@ -367,7 +367,7 @@ class Compiler(unittest.TestCase):
             images = json.loads((work / 'unresolved.res.json').read_text())['images']
             self.assertEqual([(i['format'], i['handle'], i['array'] > 32) for i in images], [('R32Uint', 0x40000000, True)])
 
-    def compile_metal(self, msl, work, key, gpu=None):
+    def compile_metal(self, msl, work, key, gpu=None, sampled_id=None):
         if os.environ.get('DMSH_TEST_METAL') != '1':
             return
         metal_sdks = os.environ.get('DMSH_TEST_METAL_SDKS', 'macosx').split(',')
@@ -390,11 +390,12 @@ class Compiler(unittest.TestCase):
                         '-framework', 'Metal', '-o', str(executable)], check=True)
                 shape, expected = gpu
                 table = re.search(r'_c%d\s*\[\[id\((\d+)\)\]\]' % TBIAS_BANK, msl.read_text())   # a buffer image's offset table (buffer_image_bias)
-                image = re.search(r'texture_buffer<[^>]*>\s+\w+\s*\[\[id\((\d+)\)\]\]', msl.read_text())
+                image = re.search(r'texture_buffer<[^>]*>\s+\w+_i_\w+\s*\[\[id\((\d+)\)\]\]', msl.read_text())
                 self.assertEqual(table is not None, shape == 'buffer', key)
                 self.assertEqual(image is not None, shape == 'buffer', key)
                 for bias in ((0, 2) if table else (None,)):   # 2: the image at word 2 of its view, as the host binds one at a pool offset 8 mod 16
-                    subprocess.run([str(executable), str(library), str(expected), shape, *([str(bias), table.group(1), image.group(1)] if table and image else [])], check=True,
+                    subprocess.run([str(executable), str(library), str(expected), shape, *([str(bias), table.group(1), image.group(1)] if table and image else []),
+                                    *([str(sampled_id)] if sampled_id is not None else [])], check=True,
                                    env=dict(os.environ, MTL_DEBUG_LAYER='1'))
 
     def test_dimension_routes(self):
@@ -560,7 +561,21 @@ class Compiler(unittest.TestCase):
             msl = work / 'tbuf.metal'
             subprocess.run([str(SPIRV_CROSS), *XC, str(spv), '--output', str(msl)], check=True)
             self.assertRegex(msl.read_text(), r'_c%d\s*\[\[id\(\d+\)\]\]' % TBIAS_BANK)
-            self.compile_metal(msl, work, 'tbuf')
+            import dmsh_reflect
+            legacy = next(b for b in dmsh_reflect.reflect('tbuf', 'cs', msl.read_text(), res) if b['kind'] == dmsh_abi.KIND_TBUF)
+            self.compile_metal(msl, work, 'tbuf', gpu=('buffer', 3), sampled_id=legacy['arg_id'])
+
+            jobs = json.loads(jp.read_text())
+            jobs[0].update(key='tbuf_direct', backend='metal')
+            jp.write_text(json.dumps(jobs))
+            subprocess.run([os.environ['DMSH_TEST_XLATE'], str(jp), str(work)], check=True)
+            self.assertFalse((work / 'tbuf_direct.spv').exists())
+            res = json.loads((work / 'tbuf_direct.res.json').read_text())
+            bindings = {b['kind']: b for b in dmsh_reflect.reflect('tbuf_direct', 'cs', '', res)}
+            self.assertEqual(bindings[dmsh_abi.KIND_TBUF]['tbx'], 0)
+            self.assertEqual(bindings[dmsh_abi.KIND_IMG]['tbx'], 1)
+            self.compile_metal(work / 'tbuf_direct.metal', work, 'tbuf_direct', gpu=('buffer', 3),
+                               sampled_id=bindings[dmsh_abi.KIND_TBUF]['arg_id'])
 
     def test_buffer_pool_live_offset_msl(self):
         import dmsh_reflect
