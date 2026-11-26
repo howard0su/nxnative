@@ -566,7 +566,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             int cbufSlot,
             int handle,
             int arrayLength = 1,
-            bool separate = false)
+            bool separate = false,
+            bool bindlessPool = false)
         {
             inst &= Instruction.Mask;
             bool isImage = inst.IsImage();
@@ -591,7 +592,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 isWrite,
                 accurateType,
                 coherent,
-                separate);
+                separate,
+                bindlessPool);
 
             _gpuAccessor.RegisterTexture(handle, cbufSlot);
 
@@ -609,7 +611,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             bool write,
             bool accurateType,
             bool coherent,
-            bool separate)
+            bool separate,
+            bool bindlessPool = false)
         {
             int dimensions = type == SamplerType.None ? 0 : type.Dimensions;
             Dictionary<TextureInfo, TextureMeta> dict = isImage ? _usedImages : _usedTextures;
@@ -721,7 +724,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 info.Format,
                 meta.UsageFlags,
                 !isImage && !separate && arrayLength >= 33 && cbufSlot is >= 3 and <= 16 &&
-                    TextureHandle.UnpackOffsets(handle).Item3 == TextureHandleType.CombinedSampler);
+                    TextureHandle.UnpackOffsets(handle).Item3 == TextureHandleType.CombinedSampler,
+                bindlessPool);
 
             if (isImage)
             {
@@ -821,7 +825,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                 Properties.AddOrUpdateTexture(new TextureDefinition(
                     definition.Set, definition.Binding, definition.ArrayLength, definition.Separate, definition.Name, definition.Type | SamplerType.Array,
-                    definition.Format, definition.Flags, definition.UniformHandleTable));
+                    definition.Format, definition.Flags, definition.UniformHandleTable, definition.BindlessPool));
 
                 foreach ((TextureInfo info, TextureMeta meta) in new List<KeyValuePair<TextureInfo, TextureMeta>>(_usedTextures))
                 {

@@ -179,6 +179,23 @@ class PoolTable(unittest.TestCase):
 
 
 class DirectMetalBindings(unittest.TestCase):
+    def test_texture_depth_uses_the_same_replay_slot_as_the_texture(self):
+        res = {'sbufs': [], 'metal': {'arguments': [
+            {'binding': 44, 'arg_id': 0, 'msl_name': 'fp_t_tcb_12_depth', 'msl_type': 'uint2',
+             'atomic': False, 'texture_depth': True},
+        ]}}
+        binding, = REFLECT('synthetic', 'ps', '', res)
+        self.assertEqual((binding['kind'], binding['reg'], binding['texture_depth']), (dmsh_abi.KIND_TEX, 5, True))
+
+    def test_pool_kind_does_not_depend_on_resource_name(self):
+        elem = 'depth2d<float>'
+        res = {'sbufs': [], 'metal': {'arguments': [
+            {'binding': 44, 'arg_id': 0, 'msl_name': 'renamed', 'msl_type': 'constant DmHandleTable_renamed*',
+             'atomic': False, 'table_element': elem, 'pool_kind': 'texture'},
+        ]}}
+        binding, = REFLECT('synthetic', 'ps', '', res)
+        self.assertEqual((binding['kind'], binding['elem']), (dmsh_abi.KIND_TEX_POOL, elem))
+
     def test_typed_bindings_do_not_depend_on_emitted_source(self):
         res = {
             'sbufs': [{'binding': 43, 'slot': 0, 'cb_slot': 0, 'cb_offset': 0x510 // 4, 'flags': 1}],

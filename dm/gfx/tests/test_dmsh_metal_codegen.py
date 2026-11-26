@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,7 +33,7 @@ class DirectReflection(unittest.TestCase):
 class MetalCodeGen(unittest.TestCase):
     def translate_code(self, root, backend, instructions, **overrides):
         code = root / 'k.bin'
-        code.write_bytes(b''.join(ampere.inst(*x) for x in instructions))
+        code.write_bytes(overrides.pop('header', b'') + b''.join(ampere.inst(*x) for x in instructions))
         job = dict(key=backend, backend=backend, stage='cs', arch='sm86', code=str(code),
                    tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], nvn2_cs=[0, 1, 0, 0x20, 0], debug=True)
         job.update(overrides)
@@ -133,6 +134,32 @@ class MetalCodeGen(unittest.TestCase):
             self.assertEqual(storage['binding'], res['sbufs'][0]['binding'])
             for arg in metal['arguments']:
                 self.assertIn(f"{arg['msl_type']} {arg['msl_name']} [[id({arg['arg_id']})]];", source)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_fragment_emits_typed_color_entry_with_bitcasts(self):
+        import dmsh_abi
+        import test_dmsh_nvn2_buffers as graphics
+
+        header = bytearray(graphics.PS_SPH)
+        struct.pack_into('<I', header, 18 * 4, 0x11)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (
+                graphics.ULDC64_C29_10, graphics.LDG_R0_UR4, ampere.EXIT),
+                header=header, stage='ps', stage_bank=29)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            metal = json.loads((root / 'metal.res.json').read_text())['metal']
+            self.assertEqual(metal['entry_u'], 'main0_u')
+            self.assertEqual([x['attribute'] for x in metal['outputs']], ['color(0)', 'color(1)'])
+            source = root / 'metal.metal'
+            text = source.read_text()
+            self.assertIn(f'dm_ui0 [[function_constant({dmsh_abi.UINT_FC})]]', text)
+            self.assertIn(f'dm_si1 [[function_constant({dmsh_abi.SINT_FC + 1})]]', text)
+            self.assertIn('as_type<uint4>(value.color0)', text)
+            self.assertIn('as_type<int4>(value.color1)', text)
+            compiled = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(source), '-o', str(root / 'out.air')],
+                                      capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_bounded_copy_matches_legacy_gpu_result(self):

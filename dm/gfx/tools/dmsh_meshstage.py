@@ -200,6 +200,31 @@ def _device(msl):   # twin of the rewrite at the end of dmsh_build.py tg_spill: 
     return '\n'.join(out)
 
 
+def stage_scratch(i, size):
+    return i['kind'] == 'ms' and i['threads'] == 32 and SPILL_MIN <= size <= abi.MESH_SCRATCH_STRIDE
+
+
+def direct_stage(msl, i, body, reads=None):
+    _, size = memory(i)
+    params, args = [], []
+    if body['resources']:
+        params.append('constant spvDescriptorSetBuffer0& resources [[buffer(0)]]')
+        args.append('resources')
+    if body['thread_id']:
+        params.append('uint3 tid [[thread_position_in_threadgroup]]')
+        args.append('tid')
+    if body['group_id']:
+        params.append('uint3 gid [[threadgroup_position_in_grid]]')
+        args.append('gid')
+    if body['lane_id']:
+        params.append('uint lane [[thread_index_in_simdgroup]]')
+        args.append('lane')
+    args.append('dm_mem')
+    if body['payload']:
+        args.append('dm_in')
+    return _stage(msl, i, reads, params, args, size // 4, 'dm_mem', body['payload'], direct=True)
+
+
 def to_stage(msl, i, reads=None):
     """The translated kernel as the object function main0 (kind 'ts'), or the mesh functions main0 and main0_z (kind 'ms': the two depth conventions, as dmsh_entry.py vs_depth gives a
     vertex shader, near = -w and near = 0). reads: {user(locnN) location: component mask} of what a mesh shader's paired pixel shaders read (pixel_reads), None when not known.
@@ -230,11 +255,18 @@ def to_stage(msl, i, reads=None):
            (f'    {local}\n' if local else '') + rest)
     # A mesh shader's stage array of SPILL_MIN bytes or more leaves threadgroup memory: 5-16 KB a 32-thread group limited how many groups an Apple GPU held at once (about 0.09 ms a KB per
     # 16k groups on an M3 Pro), and the body ran 20-46 % faster with the array in a per-group device slice (Ocarina of Time's foliage meshes)
-    spill = kind == 'ms' and i['threads'] == 32 and SPILL_MIN <= words * 4 <= abi.MESH_SCRATCH_STRIDE
+    if stage_scratch(i, words * 4):
+        src = _device(src)
+    return _stage(src, i, reads, params, names + [mem] + (['dm_in'] if sin else []), words, mem, sin)
+
+
+def _stage(src, i, reads, params, args, words, mem, sin, direct=False):
+    kind = i['kind']
+    pspill, slice_w = (kind == 'ts' or i.get('task')) and payload_spill(i), payload_words(i)
+    spill = stage_scratch(i, words * 4)
     if spill:
         i['spill'] = 1   # the build writes the reflection's mesh_spill from it: the host binds the scratch buffer at abi.MESH_SCRATCH_SLOT
-        src = _device(src)
-    call = f'dm_stage_body({", ".join(names + [mem] + (["dm_in"] if sin else []))});'
+    call = f'dm_stage_body({", ".join(args)});'
     # The thread's and the threadgroup's numbers: the kernel's parameters where it has them (an attribute may appear once in a function), else parameters of the wrapper's own
     own = {t[3]: t[2] + ('.x' if t[1] == 'uint3' else '') for t in map(_THREAD.match, params) if t}
     lid, tg = own.get('thread_position_in_threadgroup', 'dm_lid'), own.get('threadgroup_position_in_grid', 'dm_tg')
@@ -266,14 +298,15 @@ def to_stage(msl, i, reads=None):
                  f'        if (dm_t == ~0u) atomic_fetch_add_explicit({h} + {abi.MESH_SCRATCH_OVER}, 1u, memory_order_relaxed);\n    }}\n'
                  '    dm_t = simd_broadcast_first(dm_t);\n'
                  f'    if (dm_t == ~0u)\n    {{\n        if ({lid} == 0u) dm_out.set_primitive_count(0u);\n        return;\n    }}\n' + fence +
-                 f'    device spvUnsafeArray<uint, {words}>& {mem} = *(device spvUnsafeArray<uint, {words}>*)(dm_scr + {abi.MESH_SCRATCH_HEAD}ul + ulong(dm_t) * {abi.MESH_SCRATCH_STRIDE}ul);\n'
+                 (f'    device uint* {mem} = (device uint*)(dm_scr + {abi.MESH_SCRATCH_HEAD}ul + ulong(dm_t) * {abi.MESH_SCRATCH_STRIDE}ul);\n' if direct else
+                  f'    device spvUnsafeArray<uint, {words}>& {mem} = *(device spvUnsafeArray<uint, {words}>*)(dm_scr + {abi.MESH_SCRATCH_HEAD}ul + ulong(dm_t) * {abi.MESH_SCRATCH_STRIDE}ul);\n') +
                  f'    for (uint i = {lid}; i < {w4}u; i += {thr}u) ((device uint4*)&{mem}[0])[i] = uint4(0u);\n' +
                  (f'    for (uint i = {w4 * 4}u + {lid}; i < {words}u; i += {thr}u) {mem}[i] = 0u;\n' if words % 4 else '') +
                  f'    threadgroup_barrier({bar});\n')
         release = (f'    threadgroup_barrier({bar});\n' + fence +   # every lane has read its outputs
                    f'    if ({lid} == 0u) atomic_store_explicit({flag}, 0u, memory_order_relaxed);\n')
     else:
-        start = (f'    threadgroup spvUnsafeArray<uint, {words}> {mem};\n'
+        start = ((f'    threadgroup uint {mem}[{words}];\n' if direct else f'    threadgroup spvUnsafeArray<uint, {words}> {mem};\n') +
                  f'    for (uint i = {lid}; i < {words}u; i += {thr}u) {mem}[i] = 0u;\n'
                  f'    threadgroup_barrier({bar});\n')
         release = ''
@@ -334,7 +367,7 @@ def to_stage(msl, i, reads=None):
 
     def entry(name, gl):
         # With a task the payload is the input, its word 0 the workgroup's number among the task's launches, as the hardware leaves it (+0 is not a word the task writes: it starts at +4)
-        fill = ((('' if spill else fence) + (f'    dm_in_t dm_in = {{ dm_spill + dm_payload.off, {tg} }};\n' if sin else '') + f'    if ({lid} == 0u) {mem}[{wg}] = {tg};\n') if pspill else
+        fill = ((('' if spill else fence) + (f'    {"DmMeshPayload" if direct else "dm_in_t"} dm_in = {{ dm_spill + dm_payload.off, {tg} }};\n' if sin else '') + f'    if ({lid} == 0u) {mem}[{wg}] = {tg};\n') if pspill else
                 (f'    for (uint i = {lid}; i < {pay}u; i += {thr}u) {mem}[{inp}u + i] = dm_payload.w[i];\n'
                  f'    threadgroup_barrier({bar});\n'
                  f'    if ({lid} == 0u) {{ {mem}[{wg}] = {tg}; {mem}[{inp}] = {tg}; }}\n')) if i['task'] else f'    if ({lid} == 0u) {mem}[{wg}] = dm_block.first + {tg};\n'

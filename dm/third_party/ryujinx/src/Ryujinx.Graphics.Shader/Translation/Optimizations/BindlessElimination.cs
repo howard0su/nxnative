@@ -455,7 +455,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 0,
                 poolHandle,
                 texturePoolLength,
-                hasSampler);
+                hasSampler,
+                bindlessPool: pooled);
 
             if (hasSampler)
             {
@@ -474,7 +475,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     TextureFlags.None,
                     0,
                     TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct),
-                    samplerPoolLength);
+                    samplerPoolLength,
+                    bindlessPool: pooled);
 
                 texOp.TurnIntoArray(textureSetAndBinding, samplerSetAndBinding);
             }

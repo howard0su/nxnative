@@ -7,6 +7,7 @@ namespace Ryujinx.Graphics.Shader
         public int ArrayLength { get; }
         public bool Separate { get; }
         public bool UniformHandleTable { get; }
+        public bool BindlessPool { get; }
         public string Name { get; }
         public SamplerType Type { get; }
         public TextureFormat Format { get; }
@@ -21,13 +22,15 @@ namespace Ryujinx.Graphics.Shader
             SamplerType type,
             TextureFormat format,
             TextureUsageFlags flags,
-            bool uniformHandleTable = false)
+            bool uniformHandleTable = false,
+            bool bindlessPool = false)
         {
             Set = set;
             Binding = binding;
             ArrayLength = arrayLength;
             Separate = separate;
             UniformHandleTable = uniformHandleTable;
+            BindlessPool = bindlessPool;
             Name = name;
             Type = type;
             Format = format;
@@ -40,7 +43,7 @@ namespace Ryujinx.Graphics.Shader
 
         public TextureDefinition SetFlag(TextureUsageFlags flag)
         {
-            return new TextureDefinition(Set, Binding, ArrayLength, Separate, Name, Type, Format, Flags | flag, UniformHandleTable);
+            return new TextureDefinition(Set, Binding, ArrayLength, Separate, Name, Type, Format, Flags | flag, UniformHandleTable, BindlessPool);
         }
     }
 }

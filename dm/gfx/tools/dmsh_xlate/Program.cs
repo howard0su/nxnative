@@ -39,6 +39,7 @@ static partial class SwshXlate
         public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; }
         public bool QueryRawGlobalMemory() => _job["rt"] != null;
         public uint QueryMetalRequiredVaryings() => _job["metal_required_varyings"] is JsonNode mask ? (uint)mask : 0;
+        public bool QueryMetalMeshScratch() => (bool?)_job["metal_mesh_scratch"] == true;
         public uint QueryMetalUnknownVertexInputs()
         {
             uint mask = uint.MaxValue;
@@ -295,13 +296,19 @@ static partial class SwshXlate
                         }).ToArray());
                     res["metal"] = new JsonObject
                     {
-                        ["entry"] = metal.Entry, ["entry_z"] = metal.EntryZeroDepth,
+                        ["entry"] = metal.Entry, ["entry_z"] = metal.EntryZeroDepth, ["entry_u"] = metal.EntryTyped,
                         ["arguments"] = new JsonArray(metal.Arguments.Select(a => (JsonNode)new JsonObject
                         {
                             ["arg_id"] = a.Id, ["binding"] = a.Binding, ["msl_name"] = a.Name, ["msl_type"] = a.Type,
-                            ["atomic"] = a.Atomic, ["table_element"] = a.TableElement,
+                            ["atomic"] = a.Atomic, ["table_element"] = a.TableElement, ["pool_kind"] = a.PoolKind,
+                            ["texture_depth"] = a.TextureDepth,
                         }).ToArray()),
                         ["inputs"] = Interface(metal.Inputs), ["outputs"] = Interface(metal.Outputs),
+                        ["mesh_body"] = metal.MeshBody is { } body ? new JsonObject
+                        {
+                            ["resources"] = body.Resources, ["thread_id"] = body.ThreadId,
+                            ["group_id"] = body.GroupId, ["lane_id"] = body.LaneId, ["payload"] = body.Payload,
+                        } : null,
                     };
                 }
                 if (rt != null) res["rt"] = new JsonObject

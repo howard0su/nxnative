@@ -576,6 +576,7 @@ def job_for(key, name, rec, w):
             lay, size = dmsh_meshstage.memory(mesh)
             if dmsh_meshstage.own_shared(code[0x80:]) or size > dmsh_meshstage.METAL_MAX_SHARED: mesh['refused'] = 'shared memory of its own, or stage memory past Metal\'s limit'
             if mesh['kind'] == 'ms' and mesh['task'] and dmsh_meshstage.payload_spill(mesh): extra['stage_input_words'] = dmsh_meshstage.payload_words(mesh)
+            if METAL_DIRECT: extra['metal_mesh_scratch'] = dmsh_meshstage.stage_scratch(mesh, size)
             extra.update(mesh_stage=mesh, stage_memory=lay, local=[mesh['threads'], 1, 1], shared=size); code = code[0x80:]; stage = 'cs'
     else:
         c1o, c1t = struct.unpack_from('<2I', rec, ci + 0x700)   # control segment +0x700: c1 relative to the start of the instruction area, +0x704: total length of the instruction area (c1 = what lies between the two; lengths across the whole library are 0 / 256 / 512 / 768)
@@ -691,7 +692,7 @@ def partner_inputs(key):
         if data is not None: want |= {int(x) for x in re.findall(r'\[\[user\(locn(\d+)\)', data.decode())}
     return want
 
-def partner_reads(key):
+def partner_reads(key, *, typed=False):
     """{location: component mask} the pixel shaders paired with a mesh shader read (dmsh_meshstage.to_stage's reads), from their SPH input maps (dmsh_meshstage.pixel_reads), None without
     pairs. A location a partner's MSL declares that its input map does not name (a record not found, a fixed-function input the translator moved to a user location) counts as all four."""
     if not PAIRS.get(key): return None
@@ -701,8 +702,12 @@ def partner_reads(key):
         if ps in loc:
             rec = rec_of(ps)[1]; ci = rec.find(bytes.fromhex('34127698'), 0x38); code = rec[0x38:ci]
             got = dmsh_meshstage.pixel_reads(code[:0x80] if dmsh_ampere.is_nvn2(rec[ci:]) else code[0x30:0x80])   # an Ampere SPH leads the code, a Maxwell one follows its 0x30 header
-        data = output('mac', ps + '_b.metal')
-        for n in ({int(x) for x in re.findall(r'\[\[user\(locn(\d+)\)', data.decode())} if data is not None else set()) - got.keys(): got[n] = 0xf
+        data = output('mac', ps + ('_b.json' if typed else '_b.metal'))
+        if data is not None:
+            locations = (int(m[1]) for f in json.loads(data)['metal']['inputs'] if (m := re.match(r'user\(locn(\d+)\)', f['attribute']))) if typed else (
+                int(x) for x in re.findall(r'\[\[user\(locn(\d+)\)', data.decode()))
+            for n in locations:
+                got.setdefault(n, 0xf)
         for n, m in got.items(): reads[n] |= m
     return dict(reads)
 
@@ -1065,10 +1070,20 @@ def finish_direct(key, w, j, c1, msl, lib):
         return 'translation failed', 'direct Metal job produced non-Metal output', None
     metal = res['metal']
     stage = j['stage']
+    mesh = j.get('mesh_stage')
+    if mesh:
+        stage = mesh['kind']
+        if mesh.get('refused'): return 'mesh stage failed', mesh['refused'], None
+        if not metal.get('mesh_body'): return 'mesh stage failed', 'missing typed Metal mesh body', None
+        try:
+            with open(msl) as f: source = dmsh_meshstage.direct_stage(f.read(), mesh, metal['mesh_body'], partner_reads(key, typed=True))
+            with open(msl, 'w') as f: f.write(source)
+        except ValueError as e: return 'mesh stage failed', str(e), None
     try:
         binds = dmsh_reflect.reflect(key, stage, '', res)
-        if any(b['kind'] == abi.KIND_UNKNOWN or ('reg' in b and b['reg'] is None) for b in binds):
-            raise ValueError(f'{key}: unresolved direct Metal binding')
+        unresolved = [b for b in binds if b['kind'] == abi.KIND_UNKNOWN or ('reg' in b and b['reg'] is None)]
+        if unresolved:
+            raise ValueError(f'{key}: unresolved direct Metal bindings: {unresolved}')
     except ValueError as e: return 'reflection failed', str(e), None
     try:
         if 'mac' in TARGETS: MTL.compile('mac', msl, lib)
@@ -1088,8 +1103,12 @@ def finish_direct(key, w, j, c1, msl, lib):
                      for f in metal['inputs'] if f['attribute'].startswith('attribute(')]
     refl = {'key': key + '_b', 'route': 'B', 'chain': CHAIN, 'dm_ctl': key, 'source': f'{name}#{index}',
             'pc_paired': pc_of[key], 'stage': stage, 'entry': metal['entry'],
-            'msl_entry_kind': {'vs': 'vertex', 'ps': 'fragment', 'cs': 'kernel'}[stage],
+            'msl_entry_kind': {'vs': 'vertex', 'ps': 'fragment', 'cs': 'kernel', 'ms': 'mesh', 'ts': 'object'}[stage],
+            **({'mesh_stage': {k: mesh[k] for k in ('kind', 'threads', 'payload', 'task', 'prim') if k in mesh}} if mesh else {}),
+            **({'mesh_spill': 1} if mesh and mesh.get('spill') else {}),
+            **({'entry_z': 'main0_z', **({'entry_object': 'main0_o'} if not mesh.get('task', True) else {})} if stage == 'ms' else {}),
             **({'entry_z': metal['entry_z']} if metal['entry_z'] else {}),
+            **({'entry_u': metal['entry_u']} if metal.get('entry_u') else {}),
             'threadgroup_size': j.get('local'), 'c1': c1.hex(), 'notes': res['notes'],
             'drv_reads': {}, 'drv_unfillable': [], 'bindings': binds, 'vertex_inputs': vertex_inputs,
             'raster': raster, 'vs_pad': [], 'metal': metal}

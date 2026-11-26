@@ -439,7 +439,10 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             if (Options.TargetLanguage == TargetLanguage.Metal)
             {
-                string code = CodeGen.Metal.MetalGenerator.Generate(sInfo, parameters, out var reflection, GpuAccessor.QueryMetalRequiredVaryings(), integerInputs);
+                string code = CodeGen.Metal.MetalGenerator.Generate(sInfo, parameters, out var reflection,
+                    GpuAccessor.QueryMetalRequiredVaryings(), integerInputs,
+                    GpuAccessor.QueryAmpereStageMemory() != null ? resourceManager.SharedMemoryId : null,
+                    resourceManager.StageInputMemoryId, GpuAccessor.QueryMetalMeshScratch());
                 return new ShaderProgram(info, code, reflection);
             }
 

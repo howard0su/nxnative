@@ -739,7 +739,39 @@ kernel void main0(device atomic_uint* dm_rep [[buffer(1)]], uint3 gl_LocalInvoca
 }}
 """
         t_src = ms.to_stage(t_kernel, ti)
-        m_src = ms.to_stage(m_kernel, mi) + '\nfragment float4 dm_fs() { return float4(0.0); }\n'
+        m_src = ms.to_stage(m_kernel, mi)
+        body = dict(resources=False, thread_id=True, group_id=False, lane_id=False, payload=False)
+        t_direct = ms.direct_stage(HEAD + f"""
+inline void dm_stage_body(uint3 tid, threadgroup uint* mem)
+{{
+    uint g = mem[0], lane = tid.x;
+    if (lane == 0u) mem[{t_out + 1}u] = 4u;
+    for (uint k = 2u + lane; k < {pay_words}u; k += 32u)
+        mem[{t_out}u + k] = ((g + 1u) * 0x9E3779B1u) ^ (k * 0x85EBCA6Bu);
+}}
+""", ti, body)
+        m_direct = ms.direct_stage(f"""
+#include <metal_stdlib>
+using namespace metal;
+struct DmMeshPayload {{
+    const device uint* words;
+    uint group;
+    uint operator[](int i) const {{ return i ? words[i] : group; }}
+}};
+struct spvDescriptorSetBuffer0 {{ device atomic_uint* report [[id(0)]]; }};
+inline void dm_stage_body(constant spvDescriptorSetBuffer0& resources, uint3 tid,
+                          threadgroup uint* mem, DmMeshPayload payload)
+{{
+    uint lane = tid.x, tag = payload[2] ^ (2u * 0x85EBCA6Bu), bad = payload[0] != mem[0];
+    for (uint k = 2u + lane; k < {pay_words}u; k += 26u)
+        if (payload[k] != (tag ^ (k * 0x85EBCA6Bu))) bad = 1u;
+    if (bad) atomic_fetch_add_explicit(resources.report, 1u, memory_order_relaxed);
+    if (lane == 0u) {{
+        atomic_fetch_add_explicit(resources.report + 1, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(resources.report + 2, tag, memory_order_relaxed);
+    }}
+}}
+""", mi, dict(body, resources=True, payload=True))
         runner = r"""#import <Metal/Metal.h>
 #include <stdio.h>
 #include <string.h>
@@ -760,6 +792,13 @@ int main(int argc, char **argv) { @autoreleasepool {
     td.usage = MTLTextureUsageRenderTarget; id<MTLTexture> tgt = [dev newTextureWithDescriptor:td];
     id<MTLBuffer> spill = [dev newBufferWithLength:16 + 64 * PAY_BYTES options:MTLResourceStorageModeShared];
     id<MTLBuffer> rep = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> resources = nil;
+    if (argc > 3) {
+        id<MTLArgumentEncoder> ae = [pd.meshFunction newArgumentEncoderWithBufferIndex:0];
+        resources = [dev newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+        [ae setArgumentBuffer:resources offset:0];
+        [ae setBuffer:rep offset:0 atIndex:0];
+    }
     uint32_t rec[2] = {64, 10};
     id<MTLBuffer> draw = [dev newBufferWithBytes:rec length:sizeof rec options:MTLResourceStorageModeShared];
     id<MTLCommandQueue> q = [dev newCommandQueue];
@@ -774,7 +813,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         [en setRenderPipelineState:ps];
         [en setObjectBuffer:draw offset:0 atIndex:DRAW_SLOT];
         [en setObjectBuffer:spill offset:0 atIndex:SPILL_SLOT];
-        [en setMeshBuffer:rep offset:0 atIndex:1];
+        if (resources) {
+            [en useResource:rep usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
+            [en setMeshBuffer:resources offset:0 atIndex:0];
+        } else {
+            [en setMeshBuffer:rep offset:0 atIndex:1];
+        }
         [en setMeshBuffer:spill offset:0 atIndex:SPILL_SLOT];
         [en drawMeshThreadgroups:MTLSizeMake(64, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(32, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(26, 1, 1)];
         [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -789,16 +833,21 @@ int main(int argc, char **argv) { @autoreleasepool {
         defs = dict(PAY_BYTES=pay_bytes, DRAW_SLOT=abi.MESH_DRAW_SLOT, SPILL_SLOT=abi.MESH_SPILL_SLOT)
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            (d / 't.metal').write_text(t_src); (d / 'm.metal').write_text(m_src)
-            for name in ('t', 'm'):
-                subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(d / f'{name}.metal'), '-o', str(d / f'{name}.air')], check=True)
-                subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(d / f'{name}.air'), '-o', str(d / f'{name}.metallib')], check=True)
             (d / 'run.m').write_text(''.join(f'#define {k} {v}\n' for k, v in defs.items()) + runner)
             subprocess.run(['clang', '-fobjc-arc', '-O1', str(d / 'run.m'), '-framework', 'Metal', '-framework', 'Foundation', '-o', str(d / 'run')], check=True)
-            r = subprocess.run([str(d / 'run'), str(d / 't.metallib'), str(d / 'm.metallib')], capture_output=True, text=True)
-            print(r.stdout, end='')
-            if r.returncode == 2: self.skipTest(r.stdout.strip().splitlines()[-1])
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for name, task, mesh in [('legacy', t_src, m_src), ('direct', t_direct, m_direct)]:
+                with self.subTest(backend=name):
+                    fragment = '\nfragment float4 dm_fs() { return float4(0.0); }\n'
+                    (d / 't.metal').write_text(task)
+                    (d / 'm.metal').write_text(mesh + fragment)
+                    for stage in ('t', 'm'):
+                        subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(d / f'{stage}.metal'), '-o', str(d / f'{stage}.air')], check=True)
+                        subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(d / f'{stage}.air'), '-o', str(d / f'{stage}.metallib')], check=True)
+                    r = subprocess.run([str(d / 'run'), str(d / 't.metallib'), str(d / 'm.metallib'),
+                                        *(['direct'] if name == 'direct' else [])], capture_output=True, text=True)
+                    print(r.stdout, end='')
+                    if r.returncode == 2: self.skipTest(r.stdout.strip().splitlines()[-1])
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == '__main__':

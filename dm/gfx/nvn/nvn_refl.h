@@ -42,6 +42,7 @@ typedef struct {
     uint16_t soff;           // TEXA / SAMPA: c2 byte of a separate sampler word ORed into every element's handle (handle type 1), 0 = none; TEXU / SAMPU / TBUFU: byte of the other word ORed into the handle (handle type 1) + 1, in uniform slot sreg (DMSH_SREG_C2: SAMPU's sampler is the word at that c2 byte), 0 = none
     uint8_t sreg;
     uint8_t f1d;             // Wrapped 1D fetches ("fetch1d"): slot binds use 2D rows (tbuf_as_2d), TEXP binds paired tables of 2D and native buffer textures.
+    uint8_t texture_depth;   // TEX / TEXU: inline {depth or array length, is 3D}, not a texture ID
     uint8_t atom;            // IMG, IMGU or IMGP: the shader runs atomics (reflection "atomic"); 2: 64-bit (texture2d<ulong>, an RG32Uint texture: pf_atomic)
     uint16_t fixw;           // CBUF: the slot's words the shader reads at fixed offsets, from its start to the end of the highest (dmsh_reflect.py "fixed"): a binding shorter than that is encoded with zeros up to there (nvn_mtl.m ub_padded)
     uint8_t bw;              // SAMP / SAMPT / SAMPU / SAMPI: a twin sampler for border colours (dmsh_rewrite.py border_emu), its bit in the BORDER block + 1; 0 = an ordinary sampler binding

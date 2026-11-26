@@ -516,15 +516,15 @@ def reflect(key, stage, msl, res):
     binds = []
     direct = 'metal' in res
     if direct:
-        members = [(a['msl_type'], a['msl_name'], a['arg_id'], a['binding'], a['atomic'], a.get('table_element')) for a in res['metal']['arguments']]
+        members = [(a['msl_type'], a['msl_name'], a['arg_id'], a['binding'], a['atomic'], a.get('table_element'), a.get('pool_kind'), a.get('texture_depth')) for a in res['metal']['arguments']]
     else:
         body = re.search(r'struct spvDescriptorSetBuffer0\s*\{(.*?)\};', msl, re.S)
         # SPIRV-Cross can mark interlock resources with raster_order_group after the id.
         matches = list(re.finditer(r'^\s*(.+?)\s+(\w+)\s*\[\[id\((\d+)\)(?:\s*,\s*\w+\(\d+\))*\]\];', body.group(1) if body else '', re.M))
         if body and len(matches) != body.group(1).count('[[id('): raise ValueError(f'{key}: an argument buffer member the reflection cannot read')
-        members = [(m.group(1).strip(), m.group(2), int(m.group(3)), None, None, None) for m in matches]
+        members = [(m.group(1).strip(), m.group(2), int(m.group(3)), None, None, None, None, False) for m in matches]
     storage_bindings = {}
-    for ty, nm, aid, binding, atomic, table_elem in members:
+    for ty, nm, aid, binding, atomic, table_elem, pool_kind, texture_depth in members:
         e = {'msl_name': nm, 'msl_type': ty, 'arg_id': aid}
         prefix = 'spvPoolRows' if pool_row_fetch(nm) else 'spvPool'
         pool = re.search(r'struct %s_%s\s*\{\s*uint n;\s*(?:uint bias;\s*)?ulong seen;\s*array<(.+), \d+> e;' % (prefix, re.escape(nm)), msl) if ty == f'constant spvPool_{nm}*' else None
@@ -532,6 +532,8 @@ def reflect(key, stage, msl, res):
             nm = nm[:-len(abi.BORDER_TWIN)]; e['border_bit'] = sum(1 for b in binds if 'border_bit' in b)
         if nm == abi.BORDER_MEMBER: e.update(kind=abi.KIND_BORDER)
         elif nm in dmsh_geometry.HELPERS: e.update(kind=abi.KIND_GEOMETRY, reg=dmsh_geometry.HELPERS[nm])
+        elif pool_kind:
+            e.update(kind={'sampler': abi.KIND_SAMP_POOL, 'image': abi.KIND_IMG_POOL, 'texture': abi.KIND_TEX_POOL}[pool_kind], elem=table_elem)
         elif table_elem or pool and not pool_fallback(nm):
             handle = decode_ubo_tex(nm.removesuffix('Smplr'))
             if handle is None: raise ValueError(f'{key}: cannot decode handle table {nm}')
@@ -583,6 +585,16 @@ def reflect(key, stage, msl, res):
             if handle_type == 3: e.update(kind=abi.KIND_SAMP_ID, reg=const_sampler(nm[:-5]))
             elif handle_type or (t is None and s is not None and s < abi.C2_SEP_SLOTS): e.update(kind=abi.KIND_SAMP, reg=s)
             else: e.update(kind=abi.KIND_SAMP_TEX, reg=t)
+        elif texture_depth:
+            name = nm.removesuffix('_depth')
+            if u := decode_ubo_tex(name):
+                ut, us = u
+                e.update(kind=abi.KIND_TEX_UBO, reg=ut[0], off=ut[1], **({'soff': us[1], 'sreg': us[0]} if us[0] not in ('id', 'c2') and us != ut else {}))
+            elif d := decode_tex(name):
+                e.update(kind=abi.KIND_TEX, reg=d[0])
+            else:
+                e.update(kind=abi.KIND_UNKNOWN)
+            e['texture_depth'] = True
         else:
             d = decode_tex(nm)
             if not d: e.update(kind=abi.KIND_UNKNOWN)
