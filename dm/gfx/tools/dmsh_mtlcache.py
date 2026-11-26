@@ -38,7 +38,7 @@ def compiler_id(sdk):
 
 class Cache:
     def __init__(self, store: 'shader_cache.Store | shader_cache.Remote', targets, work):
-        """store: the compile cache (in a worker process of dmsh_build.py, its Remote); targets: {name: (sdk, record, compile)}, compile(msl, air, lib) as ios_metal.compile; work: a folder for temporary .air files"""
+        """store: the compile cache (in a worker process of dmsh_build.py, its Remote); targets: {name: (sdk, record, compile)}, compile(msl, lib) as ios_metal.compile; work: a folder for verification files"""
         self.store, self.targets, self.work = store, targets, work
         self.ident = {t: hashlib.sha256(FORMAT + b'\0' + rec.encode() + b'\0' + compiler_id(sdk).encode()).digest() for t, (sdk, rec, _) in targets.items()}
         self.stats, self.lock = collections.Counter(), threading.Lock()
@@ -54,10 +54,7 @@ class Cache:
         with self.lock: self.stats[what] += n
 
     def _compile(self, target, msl, lib):
-        air = os.path.join(self.work, f'mtlcache-{target}-{os.getpid()}-{threading.get_ident()}.air')
-        try: self.targets[target][2](msl, air, lib)
-        finally:
-            if os.path.exists(air): os.unlink(air)
+        self.targets[target][2](msl, lib)
 
     def compile(self, target, msl, lib):
         """msl → lib for target: a clone of the library that the same source compiled to before, or a compile (then kept). Raises CalledProcessError as the compile does"""
@@ -87,7 +84,7 @@ class Cache:
             with open(whole, 'wb') as f: f.write(data)
             os.replace(whole, lib)
         with self.store.batch():
-            for path, lib in zip(paths, libs): self.store.put_file(path, lib)
+            for path, data in zip(paths, pieces): self.store.put(path, data)
         self.count((target, 'compiled'))
 
     def _check(self, target, d, stems, mac_dir):

@@ -76,9 +76,8 @@ MAC_LINK = [] if SOURCE_ONLY else [xcrun_out('-f', 'metallib')]
 METAL_DEPTH = ['-fbracket-depth=1024']
 # The outer shader cache restores compiled libraries directly, before the MSL compile cache can check their compiler. Keep override builds separate there too.
 METAL_FP = 'runtime source' if SOURCE_ONLY else dmsh_mtlcache.compiler_id('macosx') + ('\0iphoneos\0' + dmsh_mtlcache.compiler_id('iphoneos') if IOSOUT else '')
-def mac_compile(msl, air, lib):   # same interface as ios_metal.compile; the precompiled header and METAL_DEPTH change no output, so MAC_RECORD does not name them (dmsh_pch.py)
-    dmsh_pch.compile(MAC_RUN + METAL_DEPTH, msl, air)
-    subprocess.run([*MAC_LINK, air, '-o', lib], check=True)
+def mac_compile(msl, lib):   # the precompiled header and METAL_DEPTH change no output, so MAC_RECORD does not name them
+    dmsh_pch.library(MAC_RUN + METAL_DEPTH, MAC_LINK, msl, lib)
 
 
 class SourceOutputs:
@@ -311,11 +310,10 @@ def publish_cache(key, digest, rule_fp, code_fp):
         for label, names in files.items():
             for name in names:
                 src = os.path.join(out if label == 'mac' else IOSOUT, name)
-                if name.endswith('.json'):
-                    value = json.load(open(src))
-                    if not METAL_DIRECT:
-                        for field in ('fetch', 'vin', 'pull', 'alpha', 'logic', 'chain_metal_cut'):
-                            value.pop(field, None)   # fin regenerates the legacy side libraries
+                if name.endswith('.json') and not METAL_DIRECT:
+                    with open(src) as f: value = json.load(f)
+                    for field in ('fetch', 'vin', 'pull', 'alpha', 'logic', 'chain_metal_cut'):
+                        value.pop(field, None)   # fin regenerates the legacy side libraries
                     STORE.put(f'{root}/{label}/{name}', json.dumps(value, ensure_ascii=False, indent=1).encode())
                 else: STORE.put_file(f'{root}/{label}/{name}', src)
         STORE.put(cache_meta_path(key), json.dumps({'digest': digest, 'rule_fp': rule_fp, 'code_fp': code_fp}).encode())
@@ -1282,7 +1280,7 @@ def build_job(key, wb):
                         mask |= 1 << int(m.group(1))
             j['metal_required_varyings'] = mask
     return j, c1
-def translate(batch):
+def translate(batch, translators):
     """A batch's misses translated into a working folder of its own (removed once the batch is finished) → that folder"""
     wb = tempfile.mkdtemp(prefix='batch_', dir=w)
     miss = [k for k in batch if k not in cache_hits]
@@ -1291,8 +1289,7 @@ def translate(batch):
     def xl(ch):
         jp = os.path.join(wb, f'job_{abs(hash(ch[0]))}.json'); json.dump([jobs[k] for k in ch], open(jp, 'w'))
         return subprocess.run([XLATE, jp, wb], capture_output=True, text=True)
-    with cf.ThreadPoolExecutor(NJ) as ex:
-        for r in ex.map(xl, [c for c in (miss[i::NJ] for i in range(NJ)) if c]): xlate_errors(r)
+    for r in translators.map(xl, [c for c in (miss[i::NJ] for i in range(NJ)) if c]): xlate_errors(r)
     return wb
 def restored(key, wb):
     """A cache hit's outputs back on disk while it is finished. When another build pruned them since the look (cache_lookup), the shader is translated now, in the batch's folder: False"""
@@ -1372,31 +1369,38 @@ if px:
     if IOSOUT: dmsh_pch.header(ios_metal.METAL + ios_metal.DEPTH)
     px.submit(int).result()   # forks every worker now, while this process has no other thread
     assert SERVED is not None; SERVED.start()
-# Two phases: paired vertex shaders read their pixel shaders' MSL (vs_pad), so they go last, in batches of their own, once every shader before them is finished. The next batch is
-# translated while this one is finished, and handed out before this one is done, so that no worker waits for the slowest shader of a batch; a batch's working folder goes when it is done
+# Keep a bounded window of batches; a slow shader need not block collection of later batches.
+# Paired vertex translation can read pixel outputs, so drain the first phase before starting the second.
 batches = [b[i:i + BATCH] for b in ([k for k in keys if k not in PAIRS], [k for k in keys if k in PAIRS]) for i in range(0, len(b), BATCH)]
-res, busy = [], []   # busy: the batches handed out, oldest first: (working folder, futures)
-def collect(left):   # the results of the oldest batches handed out, until left are
-    while len(busy) > left:
-        wb, fs = busy.pop(0); res.extend(results(fs)); shutil.rmtree(wb, ignore_errors=True)
+res, busy, completed = [], {}, {}
+def collect(limit):
+    while len(busy) >= limit:
+        pending = []
+        for i, (wb, fs) in list(busy.items()):
+            todo = [f for f in fs if not f.done()]
+            if todo: pending.extend(todo); continue
+            completed[i] = results(fs)
+            shutil.rmtree(wb, ignore_errors=True)
+            del busy[i]
+        if len(busy) >= limit: cf.wait(pending, return_when=cf.FIRST_COMPLETED)
 try:
-    with cf.ThreadPoolExecutor(1) as tx, cf.ThreadPoolExecutor(NJ) as ex:
-        nxt = tx.submit(translate, batches[0]) if batches else None
+    with cf.ThreadPoolExecutor(NJ) as translators, cf.ThreadPoolExecutor(1) as tx, cf.ThreadPoolExecutor(NJ) as ex:
+        nxt = tx.submit(translate, batches[0], translators) if batches else None
         for i, batch in enumerate(batches):
             assert nxt is not None
             wb = nxt.result()
             next_batch = batches[i + 1] if i + 1 < len(batches) else None
-            barrier = METAL_DIRECT and next_batch and next_batch[0] in PAIRS and batch[0] not in PAIRS
-            nxt = tx.submit(translate, next_batch) if next_batch and not barrier else None
-            if batch[0] in PAIRS and i and batches[i - 1][0] not in PAIRS: collect(0)   # the first paired batch
-            busy.append((wb, submit(batch, wb)))
-            collect(1)
+            barrier = next_batch and next_batch[0] in PAIRS and batch[0] not in PAIRS
+            nxt = tx.submit(translate, next_batch, translators) if next_batch and not barrier else None
+            busy[i] = wb, submit(batch, wb)
             if barrier:
-                collect(0)
-                nxt = tx.submit(translate, next_batch)
-        collect(0)
+                collect(1)
+                nxt = tx.submit(translate, next_batch, translators)
+            else: collect(3)
+        collect(1)
+    res = [r for i in range(len(batches)) for r in completed[i]]
 except cf.process.BrokenProcessPool:
-    sys.exit(f'[RED] a shader build worker process stopped (killed, or out of memory) with {len(keys) - len(res)} of {len(keys)} shaders unfinished; run the build again, '
+    sys.exit(f'[RED] a shader build worker process stopped (killed, or out of memory) with {len(keys) - sum(map(len, completed.values()))} of {len(keys)} shaders not collected; run the build again, '
              f'with fewer workers (DMSH_PROCS) if memory ran out, or with DMSH_PROCS=0 (threads) if it stops again: what it finished is in the cache')
 if px: px.shutdown()
 def rt_finish(plan):

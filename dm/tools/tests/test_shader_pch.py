@@ -108,6 +108,12 @@ class RealCompiler(Tmp):
                 dmsh_pch.compile(metal, str(src), str(used))
             self.assertIn('-include-pch', run.call_args_list[0].args[0]); self.assertEqual(run.call_count, 1, f'{name}: the compile with the header failed')
             self.assertEqual(plain.read_bytes(), used.read_bytes(), name)
+            link = [*metal[:3], 'metallib']
+            expected, streamed = self.tmp / 'file.metallib', self.tmp / 'pipe.metallib'
+            subprocess.run([*link, plain, '-o', expected], check=True)
+            with mock.patch.dict(dmsh_pch._headers, {tuple(metal): pch}):
+                dmsh_pch.library(metal, link, src, streamed)
+            self.assertEqual(expected.read_bytes(), streamed.read_bytes(), name)
 
     @unittest.skipUnless(has_sdk('macosx'), 'no macOS Metal compiler')
     def test_mac_output_is_byte_identical(self):
@@ -145,9 +151,26 @@ class RealCompiler(Tmp):
     @unittest.skipUnless(has_sdk('macosx'), 'no macOS Metal compiler')
     def test_a_missing_header_falls_back(self):
         src = self.tmp / 'ok.metal'; src.write_text('#include <metal_stdlib>\nfragment float4 main0() { return float4(1); }\n')
+        link = ['xcrun', '-sdk', 'macosx', 'metallib']
+        lib = self.tmp / 'ok.metallib'
         with mock.patch.dict(dmsh_pch._headers, {tuple(MAC): str(self.tmp / 'gone.pch')}):
-            dmsh_pch.compile(MAC, str(src), str(self.tmp / 'ok.air'))
-        self.assertTrue((self.tmp / 'ok.air').is_file())
+            dmsh_pch.library(MAC, link, src, lib)
+        self.assertTrue(lib.read_bytes().startswith(b'MTLB'))
+
+    @unittest.skipUnless(has_sdk('macosx'), 'no macOS Metal compiler')
+    def test_a_pipeline_failure_does_not_leave_a_library(self):
+        src, lib = self.tmp / 'bad.metal', self.tmp / 'bad.metallib'
+        src.write_text('#include <metal_stdlib>\nfragment float4 main0() { return undeclared; }\n')
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            dmsh_pch.library(MAC, ['xcrun', '-sdk', 'macosx', 'metallib'], src, lib)
+        self.assertIn('metal', failed.exception.cmd)
+        self.assertFalse(lib.exists())
+        src.write_text('#include <metal_stdlib>\nfragment float4 main0() { return float4(1); }\n')
+        link = [sys.executable, '-c', 'import sys; sys.stdin.buffer.read(); sys.exit(7)']
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            dmsh_pch.library(MAC, link, src, lib)
+        self.assertEqual(failed.exception.cmd[:len(link)], link)
+        self.assertFalse(lib.exists())
 
 
 class BracketDepth(Tmp):

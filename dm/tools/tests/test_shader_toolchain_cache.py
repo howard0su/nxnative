@@ -53,7 +53,7 @@ class ShaderCache(unittest.TestCase):
                        BF_WANT=set(), STORE=shader_cache.Store(root / 'cas.db'), out=str(root / 'out'),
                        CHAIN='test-chain', clone=shutil.copyfile, shader_rule_source=lambda name: b'',
                        STAGE='stage/test', want=set(), OUT_KEY=re.compile(r'([0-9a-f]{16})_b'), OLD_IMAGE={}, shader_lib=shader_lib, romfs=romfs, shutil=shutil,
-                       STAMP_BEFORE=None, INPUTS='inputs', dmsh_rt_compile=dmsh_rt_compile, RT_KEYS=set())
+                       STAMP_BEFORE=None, INPUTS='inputs', dmsh_rt_compile=dmsh_rt_compile, RT_KEYS=set(), METAL_DIRECT=False)
         (root / 'out').mkdir()
         names = {'tool_fingerprint', 'shader_key', 'cache_path', 'cache_outputs', 'restore_cache', 'publish_cache', 'atomic_json', 'cache_meta_path',
                  'vs_pad', 'partner_inputs', 'label_dir', 'output', 'commit', 'publish_library', 'owned_output', 'submit', 'results'}
@@ -204,7 +204,7 @@ class ShaderCache(unittest.TestCase):
         start = next(i for i, n in enumerate(self.tree.body) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'batches' for t in n.targets))
         end = next(i for i, n in enumerate(self.tree.body) if i > start and isinstance(n, ast.Try)) + 1
         work = Path(self.tmp.name) / 'work'
-        def translate(batch): work.mkdir(exist_ok=True); return str(work)
+        def translate(batch, translators): work.mkdir(exist_ok=True); return str(work)
         self.ns.update(cf=cf, NJ=1, BATCH=1, keys=keys, fin=lambda key, wb: finish_key(key), translate=translate, px=None)   # finished in threads (DMSH_PROCS=0)
         exec(compile(ast.Module(body=self.tree.body[start:end], type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), self.ns)
         self.assertEqual(built, [pixel, vertex])
@@ -217,6 +217,26 @@ class ShaderCache(unittest.TestCase):
         self.assertEqual({p.name: json.loads(p.read_text()) if p.suffix == '.json' else p.read_bytes() for p in out.iterdir()}, expected)
         self.assertEqual(json.loads((out / (vertex + '_b.json')).read_text())['vs_pad'], [7])
 
+    def test_slow_batch_does_not_block_later_work_or_reorder_results(self):
+        release, finished = threading.Event(), set()
+        self.addCleanup(release.set)
+        keys = ['a', 'b', 'c', 'd', 'paired']
+
+        def finish(key, wb):
+            if key == 'a' and not release.wait(5): raise TimeoutError('later batch never started')
+            finished.add(key)
+            if key == 'd': release.set()
+            return key
+
+        def translate(batch, translators):
+            if batch == ['paired']: self.assertEqual(finished, set(keys[:-1]))
+            return tempfile.mkdtemp(dir=self.tmp.name)
+
+        start = next(i for i, n in enumerate(self.tree.body) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'batches' for t in n.targets))
+        end = next(i for i, n in enumerate(self.tree.body) if i > start and isinstance(n, ast.Try)) + 1
+        self.ns.update(cf=cf, NJ=2, BATCH=1, keys=keys, PAIRS={'paired': {'a'}}, fin=finish, translate=translate, px=None)
+        exec(compile(ast.Module(body=self.tree.body[start:end], type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), self.ns)
+        self.assertEqual(self.ns['res'], keys)
 
     def test_finished_shaders_leave_the_disk_and_the_image_holds_them(self):
         # commit moves a finished shader's files into the cache's stage; output reads them back; publish_library writes the image and removes the folder and the stage
@@ -468,7 +488,7 @@ class MetalPrefill(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name); self.old = self.root / 'b-old'; self.old.mkdir()
-        def compile_current(msl, air, lib): Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
+        def compile_current(msl, lib): Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
         with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
             self.cache = dmsh_mtlcache.Cache(shader_cache.Store(self.root / 'cas.db'), {'mac': ('macosx', 'flags', compile_current)}, str(self.root))
 
@@ -539,7 +559,7 @@ class MetalPrefill(unittest.TestCase):
 
     def test_a_cut_library_is_told_in_its_own_targets_folder(self):   # an iPhone-only build: the Mac folder holds the sources and no library that would tell
         ios = self.root / 'ios-old'; ios.mkdir()
-        def compile_current(msl, air, lib): Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
+        def compile_current(msl, lib): Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
         with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
             cache = dmsh_mtlcache.Cache(shader_cache.Store(self.root / 'cas-ios.db'), {'ios': ('iphoneos', 'flags', compile_current)}, str(self.root))
         for i in range(3):
@@ -554,7 +574,7 @@ class MetalPrefill(unittest.TestCase):
     def test_a_cut_ios_base_cannot_prefill_after_packing_omits_its_pulling_library(self):
         ios = self.root / 'b-ios'; ios.mkdir()
 
-        def compile_current(msl, air, lib):
+        def compile_current(msl, lib):
             Path(lib).write_bytes(b'TESTED ' + Path(msl).read_bytes())
 
         with mock.patch.object(dmsh_mtlcache, 'compiler_id', return_value='tested compiler and SDK'):
@@ -650,7 +670,7 @@ class BuildProgress(unittest.TestCase):
         seen.clear()
         start = next(i for i, n in enumerate(self.tree.body) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_mesh' for t in n.targets))
         end = next(i for i, n in enumerate(self.tree.body) if i > start and isinstance(n, ast.If)) + 1
-        ns.update(cf=cf, NJ=2, GAME=None, dm_dir='', mesh_finish=lambda pair: None,
+        ns.update(cf=cf, NJ=2, GAME=None, dm_dir='', METAL_DIRECT=False, mesh_finish=lambda pair: None,
                   dmsh_chain=types.SimpleNamespace(mesh_pairs=lambda g, d: {('v1', 'g1'), ('v2', 'g2')}, asked_mesh_pairs=lambda g: set()))
         exec(compile(ast.Module(body=self.tree.body[start:end], type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
         self.assertEqual(seen[0], {'step': 'compiling mesh libraries', 'done': 0, 'total': 2, 'unit': 'pairs'})

@@ -71,3 +71,29 @@ def compile(metal, msl, air):
             return
     try: _run(metal, msl, air, check=True)
     except subprocess.CalledProcessError: print(f'{msl}: does not compile (the messages above say <stdin>)', file=sys.stderr, flush=True); raise
+
+
+def library(metal, metallib, msl, lib):
+    """Compile and link through a pipe, retrying without the PCH on failure."""
+    def run(extra=(), quiet=False):
+        link = [*metallib, '-', '-o', '-']
+        with open(lib, 'wb') as out, subprocess.Popen(link, stdin=subprocess.PIPE, stdout=out,
+                                                        stderr=subprocess.DEVNULL if quiet else None) as linker:
+            try: compiled = _run([*metal, *extra], msl, '-', stdout=linker.stdin,
+                                 stderr=subprocess.PIPE if quiet else None)
+            finally: linker.stdin.close()
+            status = linker.wait()
+        if compiled.returncode: raise subprocess.CalledProcessError(compiled.returncode, compiled.args)
+        if status: raise subprocess.CalledProcessError(status, link)
+        if quiet:
+            sys.stderr.buffer.write(compiled.stderr); sys.stderr.flush()
+
+    pch = header(metal)
+    if pch:
+        try: run(('-include-pch', pch), quiet=True); return
+        except subprocess.CalledProcessError: pass
+    try: run()
+    except subprocess.CalledProcessError:
+        os.unlink(lib)
+        print(f'{msl}: Metal compile or link failed (the messages above say <stdin>)', file=sys.stderr, flush=True)
+        raise

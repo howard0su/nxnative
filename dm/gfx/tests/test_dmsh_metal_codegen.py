@@ -154,7 +154,7 @@ class MetalCodeGen(unittest.TestCase):
                         from dm.ios.tools import ios_metal
 
                         (root / 'ios.metal').write_text(source)
-                        ios_metal.compile(str(root / 'ios.metal'), str(root / 'ios.air'), str(root / 'ios.metallib'))
+                        ios_metal.compile(str(root / 'ios.metal'), str(root / 'ios.metallib'))
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_hmma_half_accumulator_rounds_after_each_eight_products(self):
