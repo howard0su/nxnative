@@ -1806,6 +1806,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_image_primitive_id` draws four full-screen triangles that store into the layer of their primitive ID through the host's draw path (an attachment-less pass, a metallib loaded as game shaders are). Each of the four layers holds its own primitive's value; without the flag, layers 1 to 3 stay empty (macOS 27.0.1, M3 Pro). `test_pso_offline.py` checks that such a pair is left out.
 - **Found on:** [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md): `b6726be4afc44691`.
 
+### Zero fragment position W in a specialized Metal 4 mesh pipeline
+
+- **Symptom:** non-finite RGB in an opaque HDR pass before mist or bloom. A fragment that reconstructs its position divides by zero because Metal supplies zero in `[[position]].w`.
+- **Cause (open):** on an M1, the affected Direct Metal fragment receives zero W when specialized from a Metal 4 base, but not in full Metal 4 or MTLDevice builds. Standalone replay reproduces the discrepancy with the instrumented material and captured geometry, without the game's command stream. The bitmap update in `dm_pool_mark` distinguishes failing and passing variants; the precise specialization defect is not yet isolated.
+- **Check:** the game probe exercised the same task and mesh keys and the same draw counts at frames 6,000 and 6,200 with identical instrumented shader bytes. The specialized path marked zero W at both frames; the whole path did not. The HDR pass had 1,342 and 2,036 non-finite pixels versus one and zero; the diagnostic itself writes NaN to mark a zero W, and the replays are not pixel-matched. The whole build is a diagnostic control, not a production fix.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), Direct Metal, M1.
+
 ### Every start after play captures the whole pipeline archive again
 
 - **Symptom:** the start after a play session spends minutes in the prepare step ("Preparing shaders") with MTLCompilerService at 700-980% CPU, and only a few bases are new: `pipeline prepare: 30838 lines (…) in 713.42 s on 10 workers before the first frame, progress screen shown; bases 262 compiled, 8346 from the archive, 637 reused`, then `pipeline archive compacted: 14 files of bases with a vertex layout gave 8543 bases to the files just written and were removed`.
