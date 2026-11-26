@@ -557,19 +557,15 @@ class Stage(unittest.TestCase):
 
 # The fragment stage reads the mesh's [[primitive_id]]: a mesh function from to_stage whose body writes two full-screen triangles with the ids 1000 + 77 and 1000 + 99 (the
 # second drawn last), and a fragment function that returns its [[primitive_id]] into an R32Uint target. Metal's own index would read 1
-GPU_KERNEL = HEAD + """
-kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
-{
-    threadgroup spvUnsafeArray<uint, %(words)d> _23;
-    if (gl_LocalInvocationID.x != 0u) return;
+GPU_PRIMITIVES = """
+    if (%(lane)s.x != 0u) return;
     float4 pos[3] = { float4(-1.0, -1.0, 0.5, 1.0), float4(3.0, -1.0, 0.5, 1.0), float4(-1.0, 3.0, 0.5, 1.0) };
     for (uint v = 0u; v < 3u; v++) for (uint c = 0u; c < 4u; c++) _23[%(out)du + c * 32u + v] = as_type<uint>(pos[v][c]);
     _23[%(pid)du] = 1077u; _23[%(pid)du + 1u] = 1099u;
     _23[%(count)du] = 2u << 24;
     _23[%(count)du + 1u] = 0x00020100u; _23[%(count)du + 2u] = 0x00000201u;
-}
-fragment uint fs(uint id [[primitive_id]]) { return id; }
 """
+GPU_FRAGMENT = '\nfragment uint fs(uint id [[primitive_id]]) { return id; }\n'
 GPU_HOST = r"""
 #import <Metal/Metal.h>
 #include <stdio.h>
@@ -599,14 +595,29 @@ class PrimitiveIdOnTheGpu(unittest.TestCase):
         i = ms.info(control(7, payload=128, max_v=32, max_p=2, prim_at=0x80), sph(0xf0) + sph(0x01))
         # The guest's addresses: one block of 32 vertices of the 4 position components, then the primitive block, whose component 0 is the id (a word per primitive)
         lay, size = ms.memory(i); out = lay[2] // 4; pid = out + 4 * ms.BLOCK
-        src = ms.to_stage(GPU_KERNEL % {'words': size // 4, 'out': out, 'pid': pid, 'count': lay[3] // 4}, i)
+        params = dict(out=out, pid=pid, count=lay[3] // 4)
+        legacy = ms.to_stage(HEAD + f"""
+kernel void main0(uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+{{
+    threadgroup spvUnsafeArray<uint, {size // 4}> _23;
+""" + GPU_PRIMITIVES % dict(params, lane='gl_LocalInvocationID') + '}\n', i)
+        direct = ms.direct_stage(HEAD + """
+inline void dm_stage_body(uint3 tid, threadgroup uint* _23)
+{
+""" + GPU_PRIMITIVES % dict(params, lane='tid') + '}\n', i,
+            dict(resources=False, thread_id=True, group_id=False, lane_id=False, payload=False))
         with tempfile.TemporaryDirectory() as d:
-            f = Path(d, 'm.metal'); f.write_text(src); lib = Path(d, 'm.metallib'); host = Path(d, 'h.m'); host.write_text(GPU_HOST); exe = Path(d, 'h')
-            r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', str(f), '-o', str(lib)], capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+            f = Path(d, 'm.metal'); lib = Path(d, 'm.metallib'); host = Path(d, 'h.m'); host.write_text(GPU_HOST); exe = Path(d, 'h')
             r = subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(host), '-o', str(exe)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-            r = subprocess.run([str(exe), str(lib)], capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertEqual(r.stdout.split(), ['1099'] * 16)
+            for backend, source in (('legacy', legacy), ('direct', direct)):
+                with self.subTest(backend=backend):
+                    f.write_text(source + GPU_FRAGMENT)
+                    r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', str(f), '-o', str(lib)], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+                    r = subprocess.run([str(exe), str(lib)], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(r.stdout.split(), ['1099'] * 16)
 
 
 class IntegerPassThrough(unittest.TestCase):
