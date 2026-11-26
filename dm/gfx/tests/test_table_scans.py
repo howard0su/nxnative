@@ -62,6 +62,26 @@ class Scans(unittest.TestCase):
         reflection = {'metal': {}, 'bindings': [{'kind': dmsh_abi.KIND_SBUF, 'reg': 0, 'msl_name': 'fp_s0'}]}
         self.assertEqual(cb_extent.tokens(json.dumps(reflection).encode(), source), '')
 
+    def test_direct_extents_use_typed_bounds_and_omit_dynamic_slots(self):
+        reflection = {
+            'metal': {'fixed_uniform_bytes': {'fp_c3': 48, 'fp_c4': 16, 'other_c4': -1}},
+            'bindings': [
+                {'kind': dmsh_abi.KIND_CBUF, 'reg': reg, 'msl_name': name}
+                for reg, name in ((0, 'fp_c3'), (1, 'fp_c4'), (1, 'other_c4'), (2, 'fp_c5'))
+            ],
+        }
+        self.assertEqual(cb_extent.tokens(json.dumps(reflection).encode(), None), '0:48')
+
+    def test_direct_storage_requires_every_alias_to_be_read_only(self):
+        reflection = {
+            'metal': {},
+            'bindings': [
+                {'kind': dmsh_abi.KIND_SBUF, 'reg': reg, 'rw': rw}
+                for reg, rw in ((0, False), (1, False), (1, True), (2, None))
+            ],
+        }
+        self.assertEqual(cb_extent.tokens(json.dumps(reflection).encode(), None), 's0')
+
     def test_assignments_with_the_literal_first(self):
         for text in (built(VERTEX), 'uint _1 = 2u; _1 += 3u; a._2 = 1; x_3 = 2; _4 == 5; _6 <<= 1; bool _7 = _1 >= _6; _8\n = 1; int _9 = 0;',
                      'int _1 = 0; _1++; --_2; int _3 = _1-- - 2; uint _4 = 1u;', 'int _1 = 0; for (int _2 = 0; _2 < 4; _2++) { _1 = _2; }'):

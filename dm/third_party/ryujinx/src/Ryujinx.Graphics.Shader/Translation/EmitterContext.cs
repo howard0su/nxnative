@@ -472,6 +472,12 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                 bool supportsBgra = TranslatorContext.GpuAccessor.QueryHostSupportsBgraFormat();
 
+                if (TranslatorContext.Options.TargetLanguage == TargetLanguage.Metal && TranslatorContext.Definitions.OmapSampleMask)
+                {
+                    Operand mask = Register(TranslatorContext.GetDepthRegister() - 1, RegisterType.Gpr);
+                    this.Store(StorageKind.Output, IoVariable.FragmentOutputSampleMask, null, mask);
+                }
+
                 if (TranslatorContext.Definitions.OmapDepth)
                 {
                     Operand src = Register(TranslatorContext.GetDepthRegister(), RegisterType.Gpr);

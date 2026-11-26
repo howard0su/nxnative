@@ -86,6 +86,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             Add(Instruction.FindMSBU32,               AggregateType.S32,    AggregateType.U32);
             Add(Instruction.Floor,                    AggregateType.Scalar, AggregateType.Scalar);
             Add(Instruction.FusedMultiplyAdd,         AggregateType.Scalar, AggregateType.Scalar,  AggregateType.Scalar,  AggregateType.Scalar);
+            Add(Instruction.HalfAdd,                  AggregateType.FP32,   AggregateType.FP32,    AggregateType.FP32);
+            Add(Instruction.HalfMultiply,             AggregateType.FP32,   AggregateType.FP32,    AggregateType.FP32);
             Add(Instruction.HalfFusedMultiplyAdd,     AggregateType.FP32,   AggregateType.FP32,    AggregateType.FP32,    AggregateType.FP32);
             Add(Instruction.ImageLoad,                AggregateType.FP32);
             Add(Instruction.ImageStore,               AggregateType.Void);

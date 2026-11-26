@@ -818,9 +818,11 @@ namespace Ryujinx.Graphics.Shader.Translation
             return context.Add(Instruction.PackDouble2x32, Local(), a, b);
         }
 
-        public static Operand PackHalf2x16(this EmitterContext context, Operand a, Operand b)
+        public static Operand PackHalf2x16(this EmitterContext context, Operand a, Operand b, bool preserveRounding = false)
         {
-            return context.Add(Instruction.PackHalf2x16, Local(), a, b);
+            Operand packed = context.Add(Instruction.PackHalf2x16, Local(), a, b);
+            ((Operation)packed.AsgOp).PreserveHalfRounding = preserveRounding;
+            return packed;
         }
 
         public static void Return(this EmitterContext context)

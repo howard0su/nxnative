@@ -13,6 +13,10 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 static const uint32_t want[4][4] = {{0x3e800000, 0xbf000000, 0x3f800000, 0x3e800000}, {0x3e800000, 0xbf000000, 0x3f800000, 0x40400000}, {0xc0400000, 0, 0, 0}, {0x7fc00001, 0xffffffff, 0x00000001, 0x807fffff}};
+static void bind_blend(id<MTLRenderCommandEncoder> en) {
+    uint32_t state[2] = {0, 0};
+    [en setFragmentBytes:state length:sizeof state atIndex:DMSH_BLEND_BUFFER];
+}
 static MTLPixelFormat fmt(int target, int kind) {   // kind 0 float, 1 unsigned, 2 signed; 32 bits a channel, so every bit pattern is kept
     static const MTLPixelFormat wide[3] = {MTLPixelFormatRGBA32Float, MTLPixelFormatRGBA32Uint, MTLPixelFormatRGBA32Sint}, one[3] = {MTLPixelFormatR32Float, MTLPixelFormatR32Uint, MTLPixelFormatR32Sint};
     return target == 2 ? one[kind] : wide[kind];
@@ -34,6 +38,7 @@ static int typed_draw(NvShader *vs, NvShader *fs, const int kind[4], int alpha, 
     }
     id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
     [en setRenderPipelineState:ps];
+    bind_blend(en);
     struct { uint32_t func; float ref; } st = {(uint32_t)alpha, 0.5f}; if (alpha) [en setFragmentBytes:&st length:sizeof st atIndex:DMSH_ALPHA_BUFFER];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
     CHECK(cb.status == MTLCommandBufferStatusCompleted);
@@ -56,6 +61,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
     NvShader *vs = [NvShader new]; vs->fn = fn4_note([lib newFunctionWithName:@"vertex_main"], lib, @"vertex_main", nil); vs->stage = 0; snprintf(vs->key, sizeof vs->key, "vt_b");
     NvShader *fs = [NvShader new]; fs->fn = fn4_note([lib newFunctionWithName:@"main0"], lib, @"main0", nil); fs->stage = 1; snprintf(fs->key, sizeof fs->key, "%s_b", key.UTF8String);
+    if (fs->fn.functionConstantsDictionary.count) fs->fn = fn_spec(lib, @"main0", [MTLFunctionConstantValues new], &e);
+    if (!fs->fn) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
     fs->u_name = @"main0_u"; fs->u_side = 1; fs->u_alpha = 1; fs->u_logic = 1; fs->u_dual = 1; fs->has_alpha = 1;   // as the reflection of a shader the build cut says (entry_u, entry_u_side, entry_u_alpha, entry_u_logic, entry_u_dual, alpha)
     fs->rf.color_known = 1; fs->rf.color_mask = 15; fs->rf.fcols_known = 1; fs->rf.fcols = 15;   // main0 declares every colour float, as the translator does
     CHECK(!fs->xlib_state);   // the side library is not loaded before a pipeline needs it
@@ -86,6 +93,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             rp.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.5, 0.5, 0.5);
             id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
             [en setRenderPipelineState:dps];
+            bind_blend(en);
             struct { uint32_t func; float ref; } st = {(uint32_t)(at == 1 ? NVN_ALPHA_FUNC_LESS : NVN_ALPHA_FUNC_GREATER), 0.5f};
             if (at) [en setFragmentBytes:&st length:sizeof st atIndex:DMSH_ALPHA_BUFFER];
             [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -116,6 +124,39 @@ int main(int argc, char **argv) { @autoreleasepool {
         MTLRenderPipelineDescriptor *id_ = pso_desc(&ik, vs, fs, nil, 0);
         CHECK(!id_.colorAttachments[0].blendingEnabled && id_.colorAttachments[1].writeMask == MTLColorWriteMaskAll);
         id<MTLRenderPipelineState> ips = pso_build(id_, !ik.border, &e); CHECK(ips != nil);
+    }
+    {
+        pso_key lk = {0}; lk.samples = 1; lk.chmask = 0xff; lk.logic = 1;
+        lk.cfmt[0] = MTLPixelFormatRGBA8Unorm; lk.cfmt[1] = MTLPixelFormatRGBA32Uint;
+        MTLRenderPipelineDescriptor *d = pso_desc(&lk, vs, fs, nil, 0);
+        id<MTLRenderPipelineState> ps = pso_build(d, !lk.border, &e);
+        if (!ps) fprintf(stderr, "logic pipeline: %s\n", e.localizedDescription.UTF8String);
+        CHECK(ps != nil);
+        if (ps) {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            id<MTLTexture> tex[2];
+            for (int i = 0; i < 2; i++) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:lk.cfmt[i] width:2 height:2 mipmapped:NO];
+                td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
+                tex[i] = [g_dev newTextureWithDescriptor:td];
+                rp.colorAttachments[i].texture = tex[i]; rp.colorAttachments[i].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[i].storeAction = MTLStoreActionStore;
+                double clear = i ? 1 : 1.0 / 255.0;
+                rp.colorAttachments[i].clearColor = MTLClearColorMake(clear, clear, clear, clear);
+            }
+            id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+            [en setRenderPipelineState:ps]; bind_blend(en);
+            uint32_t state[36] = {NVN_LOGIC_OP_OR, 0, 0, 0, 255, 255, 255, 255, ~0u, ~0u, ~0u, ~0u};
+            [en setFragmentBytes:state length:sizeof state atIndex:DMSH_LOGIC_BUFFER];
+            [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted);
+            uint8_t norm[4]; uint32_t integer[4];
+            [tex[0] getBytes:norm bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+            [tex[1] getBytes:integer bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+            CHECK(norm[0] == 65 && norm[1] == 1 && norm[2] == 255 && norm[3] == 65);
+            for (int i = 0; i < 4; i++) CHECK(integer[i] == (want[1][i] | 1));
+            draws++;
+        }
     }
     printf("typed outputs: %d draws, %d checks, %d failed\n", draws, checks, failed);
     return failed != 0;

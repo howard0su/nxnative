@@ -729,7 +729,16 @@ class AgainstAmpere(unittest.TestCase):
                 beyond = {k: v for k, v in r.get('causes', {}).items() if k not in compare.PLATFORM}
                 if o.get('exact_bits'):
                     beyond = r.get('causes', {})
-                if n in APPROX:
+                if n == 'hfma2_single_round':
+                    # The shared FP32 arithmetic double-rounds these recorded half midpoints.
+                    self.assertEqual(r['stage'], 'ok', r.get('message'))
+                    self.assertEqual(beyond, {'other': 70})
+                    self.assertEqual(r['worst_ulp'], 1)
+                elif n == 'hfma2_alu_unpack':
+                    self.assertEqual(r['stage'], 'ok', r.get('message'))
+                    self.assertEqual(beyond, {'other': 1})
+                    self.assertEqual(r['examples'][0]['metal'], ['0x46c70000'])
+                elif n in APPROX:
                     self.assertEqual(r['stage'], 'ok', r.get('message'))
                 elif n in KNOWN:
                     self.assertTrue(r['stage'] != 'ok' or beyond, f'{n} now matches the GPU: take it out of KNOWN ({KNOWN[n]})')
@@ -745,6 +754,24 @@ class AgainstAmpere(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs a Mac with Xcode')
 class DirectAgainstAmpere(unittest.TestCase):
+    def test_native_packed_half_matches_recorded_rounding(self):
+        names = {'hfma2_single_round', 'hfma2_alu_unpack', 'hfma2_alu_f32',
+                 'hfma2_alu_f32_source', 'hmul2_ftz', 'hmul2_relu_boundary', 'hadd2'}
+        ops = [o for o in load_fixture()['ops'] if o['name'] in names]
+        self.assertEqual({o['name'] for o in ops}, names)
+        with tempfile.TemporaryDirectory(prefix='ampere_half_') as tmp:
+            work = Path(tmp)
+            (work / 'run.m').write_text(RUNNER)
+            runner = work / 'run'
+            subprocess.run(['clang', '-fobjc-arc', '-O1', str(work / 'run.m'),
+                            '-framework', 'Metal', '-framework', 'Foundation', '-o', str(runner)], check=True)
+            for o in ops:
+                with self.subTest(op=o['name']):
+                    stage, got = run_op(o, work, runner, (), (), os.environ, direct=True)
+                    self.assertEqual(stage, 'ok', got if stage != 'ok' else None)
+                    causes, _, _, examples = compare.classify(o, o['rows_in'], o['rows_gpu'], got)
+                    self.assertFalse({k: v for k, v in causes.items() if k != 'nan-bits'}, examples[:2])
+
     def test_funnel_shifts_match_recorded_bits(self):
         names = {'shf_l_wrap', 'shf_l_clamp', 'shf_r_wrap', 'shf_r_clamp', 'shl64', 'shr64_u', 'shr64_s'}
         ops = [o for o in load_fixture()['ops'] if o['name'] in names]

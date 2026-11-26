@@ -750,7 +750,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // The swizzle fields: A 74..76, B (in the 32 slot) 60..62, C (in the 64 slot) 81..83. Half-pair ops keep A's abs / neg at 73 / 72, C's at 83 / 84.
-        private static (Operand[] A, Operand[] B, Operand[] C, bool AllHalf) AHalfSrcs(EmitterContext context, AmpereOp x)
+        private static (Operand[] A, Operand[] B, Operand[] C, bool HalfA, bool HalfB, bool HalfC) AHalfSrcs(EmitterContext context, AmpereOp x)
         {
             (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, abs: false, neg: false);
 
@@ -768,16 +768,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] ha = AHalfLanes(context, a, swizzleA);
             Operand[] h32 = AHalfLanes(context, slot32, swizzle32);
             Operand[] h64 = AHalfLanes(context, slot64, swizzle64);
-            bool allHalf = swizzleA != 1 && (slot32.Kind == AKind.Imm || swizzle32 != 1) && swizzle64 != 1;
-
-            return bIn32 ? (ha, h32, h64, allHalf) : (ha, h64, h32, allHalf);
+            bool half32 = slot32.Kind == AKind.Imm || swizzle32 != 1;
+            bool half64 = swizzle64 != 1;
+            return bIn32 ? (ha, h32, h64, swizzleA != 1, half32, half64)
+                : (ha, h64, h32, swizzleA != 1, half64, half32);
         }
 
         // The sources of a two-source half-pair operation, as ASecond: the second is B in forms 1, 4, 5, 6 and C in forms 2, 3, 7, where B would be the unused register field at 64.
         // Pokemon Pokopia's bilateral blur steps its loop with HADD2 Rd, Rd, imm: reading that field instead stepped by the bits of whatever R0 held, and hung the GPU
         private static (Operand[] A, Operand[] B) AHalfSecond(EmitterContext context, AmpereOp x)
         {
-            (Operand[] a, Operand[] b, Operand[] c, _) = AHalfSrcs(context, x);
+            var (a, b, c, _, _, _) = AHalfSrcs(context, x);
 
             return (a, x.Form is 1 or 4 or 5 or 6 ? b : c);
         }
@@ -836,7 +837,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return;
             }
 
-            Operand res = context.PackHalf2x16(context.FPSaturate(lo, sat), context.FPSaturate(hi, sat));
+            Operand res = context.PackHalf2x16(context.FPSaturate(lo, sat), context.FPSaturate(hi, sat), preserveRounding: true);
 
             if (x.Bit(80))
             {
@@ -850,26 +851,31 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res);
         }
 
-        public static void AHadd2(EmitterContext context)
+        private static bool AUseNativeHalf(EmitterContext context, AmpereOp op) =>
+            !op.Bit(78) && context.TranslatorContext.Options.TargetLanguage == TargetLanguage.Metal;
+
+        private static void AHalfBinary(EmitterContext context, bool add)
         {
             AmpereOp x = new(context.CurrOp);
-            (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
+            var (a, b, c, halfA, halfB, halfC) = AHalfSrcs(context, x);
+            bool useB = x.Form is 1 or 4 or 5 or 6;
+            var (first, second) = AHalfFtz(context, x, (a, useB ? b : c));
+            bool native = halfA && (useB ? halfB : halfC) && AUseNativeHalf(context, x);
 
-            AHalfResult(context, x, context.FPAdd(a[0], b[0]), context.FPAdd(a[1], b[1]));
+            Operand Lane(int i) => native
+                ? context.Add(add ? Instruction.HalfAdd : Instruction.HalfMultiply, Local(), first[i], second[i])
+                : add ? context.FPAdd(first[i], second[i]) : context.FPMultiply(first[i], second[i]);
+            AHalfResult(context, x, Lane(0), Lane(1));
         }
 
-        public static void AHmul2(EmitterContext context)
-        {
-            AmpereOp x = new(context.CurrOp);
-            (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
+        public static void AHadd2(EmitterContext context) => AHalfBinary(context, add: true);
 
-            AHalfResult(context, x, context.FPMultiply(a[0], b[0]), context.FPMultiply(a[1], b[1]));
-        }
+        public static void AHmul2(EmitterContext context) => AHalfBinary(context, add: false);
 
         public static void AHfma2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
-            (Operand[] a, Operand[] b, Operand[] c, bool allHalf) = AHalfSrcs(context, x);
+            var (a, b, c, halfA, halfB, halfC) = AHalfSrcs(context, x);
 
             if (x.Bit(80))
             {
@@ -883,10 +889,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 b = [context.FPNegate(b[1]), b[0]];
             }
 
-            // For packed half operands and results, round the exact FMA straight to half.
-            // A .F32 operand or destination goes through the full-width path.
-            bool roundToHalf = allHalf && !x.Bit(78);
-            Operand Fma(int lane) => roundToHalf
+            bool native = halfA && halfB && halfC && AUseNativeHalf(context, x);
+            Operand Fma(int lane) => native
                 ? context.Add(Instruction.HalfFusedMultiplyAdd, Local(), a[lane], b[lane], c[lane])
                 : context.FPFusedMultiplyAdd(a[lane], b[lane], c[lane]);
 

@@ -43,7 +43,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             GlobalToStorage.RunPass(context.Hfm, context.Blocks, context.ResourceManager, context.GpuAccessor, context.TargetLanguage, context.Ampere, hasGlobalWrite);
 
-            bool hostSupportsShaderFloat64 = context.GpuAccessor.QueryHostSupportsShaderFloat64();
+            bool hostSupportsShaderFloat64 = context.TargetLanguage != TargetLanguage.Metal &&
+                context.GpuAccessor.QueryHostSupportsShaderFloat64();
 
             // Those passes are looking for specific patterns and only needs to run once.
             for (int blkIndex = 0; blkIndex < context.Blocks.Length; blkIndex++)
@@ -134,7 +135,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                                 modified = true;
                             }
-                            else if ((operation.Inst == Instruction.PackHalf2x16 && PropagatePack(operation)) ||
+                            else if ((operation.Inst == Instruction.PackHalf2x16 && !operation.PreserveHalfRounding && PropagatePack(operation)) ||
                                      (operation.Inst == Instruction.ShuffleXor && MatchDdxOrDdy(operation)))
                             {
                                 if (DestHasNoUses(operation))

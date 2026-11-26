@@ -40,6 +40,7 @@ static partial class SwshXlate
         public bool QueryRawGlobalMemory() => _job["rt"] != null;
         public uint QueryMetalRequiredVaryings() => _job["metal_required_varyings"] is JsonNode mask ? (uint)mask : 0;
         public bool QueryMetalMeshScratch() => (bool?)_job["metal_mesh_scratch"] == true;
+        public bool QueryMetalMeshStage() => (string)_job["mesh_stage"]?["kind"] == "ms";
         public uint QueryMetalUnknownVertexInputs()
         {
             uint mask = uint.MaxValue;
@@ -294,10 +295,34 @@ static partial class SwshXlate
                         {
                             ["name"] = f.Name, ["type"] = f.Type, ["attribute"] = f.Attribute,
                         }).ToArray());
+                    var fixedUniformBytes = new JsonObject();
+                    if (metal.FixedUniformBytes != null)
+                        foreach (var (name, bytes) in metal.FixedUniformBytes) fixedUniformBytes[name] = bytes;
+                    var driverReads = new JsonObject();
+                    if (metal.DriverReads != null)
+                        foreach (var (bank, read) in metal.DriverReads)
+                            driverReads[bank.ToString()] = new JsonObject
+                            {
+                                ["vec4_offsets"] = new JsonArray(read.Vec4Offsets.Select(n => (JsonNode)JsonValue.Create(n)).ToArray()),
+                                ["dynamic"] = read.Dynamic,
+                            };
                     res["metal"] = new JsonObject
                     {
                         ["entry"] = metal.Entry, ["entry_z"] = metal.EntryZeroDepth, ["entry_u"] = metal.EntryTyped,
                         ["blend_fixup"] = metal.BlendFixup,
+                        ["may_discard"] = metal.MayDiscard,
+                        ["fixed_uniform_bytes"] = fixedUniformBytes,
+                        ["tg_spill"] = metal.ThreadgroupSpillBytes,
+                        ["entry_alpha"] = metal.EntryAlpha,
+                        ["entry_u_dual"] = metal.EntryTypedDual,
+                        ["entry_u_logic"] = metal.EntryTypedLogic,
+                        ["entry_discard"] = metal.EntryDiscard,
+                        ["entry_geometry_capture"] = metal.EntryGeometryCapture,
+                        ["loop_sites"] = new JsonArray((metal.LoopSites ?? []).Select(site => (JsonNode)new JsonObject
+                        {
+                            ["site"] = site.Site, ["function"] = site.Function, ["barrier"] = site.Barrier,
+                        }).ToArray()),
+                        ["driver_reads"] = driverReads,
                         ["arguments"] = new JsonArray(metal.Arguments.Select(a => (JsonNode)new JsonObject
                         {
                             ["arg_id"] = a.Id, ["binding"] = a.Binding, ["msl_name"] = a.Name, ["msl_type"] = a.Type,

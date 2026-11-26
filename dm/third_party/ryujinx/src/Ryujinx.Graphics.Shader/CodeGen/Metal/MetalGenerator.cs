@@ -14,8 +14,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly IReadOnlyList<StructuredFunction> _functions;
         private readonly uint _integerInputs;
         private readonly int? _meshMemoryId;
+        private readonly bool _meshStage;
         private readonly int _meshPayloadId;
         private readonly bool _meshScratch;
+        private bool _spillShared;
         private readonly Dictionary<AstOperand, string> _locals = new();
         private readonly Dictionary<int, BufferDefinition> _buffers = new();
         private readonly SortedDictionary<(int Binding, int Part), (string Type, string Name)> _images = new();
@@ -29,7 +31,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedSet<string> _vertexBuiltins = new(StringComparer.Ordinal);
         private StringBuilder _body;
         private StructuredFunction _function;
+        private readonly HashSet<StructuredFunction> _subgroupFunctions = new();
+        private readonly Dictionary<AstBlock, MetalLoopSite> _loopSites = new();
+        private readonly HashSet<int> _barrierFunctions = new();
+        private readonly HashSet<StructuredFunction> _loopBudgetFunctions = new();
         private bool _mayHaveReturned;
+        private bool _mayDiscard;
+        private readonly SortedDictionary<string, int> _fixedUniformBytes = new(StringComparer.Ordinal);
+        private readonly SortedDictionary<int, SortedSet<int>> _driverOffsets = new();
+        private readonly HashSet<int> _dynamicDriverReads = new();
         private bool _threadId;
         private bool _groupId;
         private bool _laneId;
@@ -44,24 +54,29 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedDictionary<string, string> _preciseArithmetic = new(StringComparer.Ordinal);
         private bool _boundedUniform;
         private bool _sharedHalfStore;
+        private readonly bool _vertexLayer;
+        private bool _privatePointSize;
+        private bool _writesDevice;
         private ShaderStage Stage => _parameters.Definitions.Stage;
 
         private MetalGenerator(CodeGenParameters parameters, IReadOnlyList<StructuredFunction> functions, uint integerInputs,
-            int? meshMemoryId, int meshPayloadId, bool meshScratch)
+            int? meshMemoryId, int meshPayloadId, bool meshScratch, bool meshStage, bool vertexLayer)
         {
             _parameters = parameters;
             _functions = functions;
             _integerInputs = integerInputs;
             _meshMemoryId = meshMemoryId;
+            _meshStage = meshStage;
             _meshPayloadId = meshPayloadId;
             _meshScratch = meshScratch;
+            _vertexLayer = vertexLayer;
         }
 
         public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, uint requiredVaryings = 0) =>
             Generate(info, parameters, out _, requiredVaryings);
 
         public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, out MetalReflection reflection,
-            uint requiredVaryings, uint integerInputs = 0, int? meshMemoryId = null, int meshPayloadId = -1, bool meshScratch = false)
+            uint requiredVaryings, uint integerInputs = 0, int? meshMemoryId = null, int meshPayloadId = -1, bool meshScratch = false, bool meshStage = false)
         {
             if (parameters.Definitions.Stage is not (ShaderStage.Compute or ShaderStage.Vertex or ShaderStage.Fragment) ||
                 parameters.Definitions.TransformFeedbackEnabled)
@@ -69,7 +84,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 throw Unsupported("shader stage or transform feedback");
             }
 
-            return new MetalGenerator(parameters, info.Functions, integerInputs, meshMemoryId, meshPayloadId, meshScratch).Generate(out reflection, requiredVaryings);
+            bool vertexLayer = parameters.Definitions.Stage == ShaderStage.Vertex &&
+                info.IoDefinitions.Contains(new IoDefinition(StorageKind.Output, IoVariable.Layer));
+            return new MetalGenerator(parameters, info.Functions, integerInputs, meshMemoryId, meshPayloadId,
+                meshScratch, meshStage, vertexLayer).Generate(out reflection, requiredVaryings);
         }
 
         private string EmitBody(StructuredFunction function)
@@ -78,6 +96,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _function = function;
             _mayHaveReturned = false;
             _locals.Clear();
+            if (_loopBudgetFunctions.Contains(function))
+                Line(1, "uint dm_lg = 0u;");
             foreach (AstOperand local in function.Locals)
             {
                 string name = $"v{_locals.Count}";
@@ -90,7 +110,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private string Generate(out MetalReflection reflection, uint requiredVaryings)
         {
+            if (Stage == ShaderStage.Compute && !_meshMemoryId.HasValue)
+                FindLoopSites();
             string[] bodies = _functions.Select(EmitBody).ToArray();
+            int sharedBytes = _shared.Where(m => !_meshMemoryId.HasValue || m.Key != _meshPayloadId)
+                .Sum(m => SharedBytes(m.Value));
+            if (sharedBytes > 0x8000) // DMSH_TG_MAX
+            {
+                if (Stage != ShaderStage.Compute || _meshMemoryId.HasValue)
+                    throw Unsupported("threadgroup memory beyond 32 KiB");
+                _spillShared = true;
+                _casSpaces.Clear();
+                bodies = _functions.Select(EmitBody).ToArray();
+            }
             if (Stage == ShaderStage.Vertex)
             {
                 for (int location = 0; location < 32; location++)
@@ -102,6 +134,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
             }
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
+            if (_loopSites.Count != 0)
+                output.AppendLine(LoopGuardSource);
             if (_sharedHalfStore)
             {
                 output.AppendLine("typedef ushort __attribute__((may_alias)) DmSharedHalfWord;");
@@ -187,6 +221,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
             List<string> args = new();
             List<MetalArgument> resources = new();
+            bool captureVertex = Stage == ShaderStage.Vertex && _stageOutputs.ContainsKey("position");
+            if (captureVertex)
+            {
+                output.AppendLine("struct DmGeometryCapture { device uint* dst; uint4 info; uint stride; short slot[144]; };");
+                output.AppendLine("inline void dm_capture_word(constant DmGeometryCapture& g, device uint* p, uint k, uint v) { short s = g.slot[k]; if (s >= 0) p[s] = v; }");
+            }
             bool hasResources = _buffers.Count != 0 || _images.Count != 0;
             if (hasResources)
             {
@@ -224,7 +264,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             if (_threadId) args.Add("uint3 tid [[thread_position_in_threadgroup]]");
             if (_groupId) args.Add("uint3 gid [[threadgroup_position_in_grid]]");
+            else if (_spillShared) args.Add("uint3 dm_tgid [[threadgroup_position_in_grid]]");
+            if (_spillShared)
+            {
+                args.Add("uint3 dm_ntg [[threadgroups_per_grid]]");
+                args.Add("device uchar* dm_tg [[buffer(30)]]"); // DMSH_TG_SLOT
+            }
             if (_laneId) args.Add("uint lane [[thread_index_in_simdgroup]]");
+            if (_loopSites.Count != 0) args.Add("device DmLoopState& dm_loop [[buffer(28)]]"); // DMSH_LOOP_SLOT
             foreach (string name in _vertexBuiltins) args.Add($"uint {name} [[{name}]]");
             MetalInterfaceField[] inputs = InterfaceFields(_stageInputs);
             MetalInterfaceField[] outputs = InterfaceFields(_stageOutputs);
@@ -257,10 +304,32 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 EmitBlendFixup(output);
                 args.Add("constant DmBlendState& blend [[buffer(28)]]"); // DMSH_BLEND_BUFFER
             }
-            if (typedOutput) EmitTypedFragmentInterface(output);
+            bool dualOutput = typedOutput &&
+                _stageOutputs.TryGetValue("color0", out var primary) &&
+                _stageOutputs.TryGetValue("color1", out var secondary) &&
+                (primary.Type & ~AggregateType.ElementTypeMask) == (secondary.Type & ~AggregateType.ElementTypeMask);
+            List<(string Type, string Name, string Attribute, string Gate)> logicArgs = new();
+            string typedStores = typedOutput ? EmitTypedFragmentInterface(output, dualOutput, logicArgs) : "";
+            MetalInterfaceField alphaOutput = Stage == ShaderStage.Fragment
+                ? outputs.FirstOrDefault(field => field.Attribute == "color(0)" && field.Type == "float4")
+                : null;
+            if (alphaOutput != null)
+            {
+                output.AppendLine(AlphaTestSource);
+                if (typedOutput)
+                {
+                    output.AppendLine("constant bool dm_alpha_on [[function_constant(232)]];"); // DMSH_TYPED_ALPHA_FC
+                    output.AppendLine("constant bool dm_has_alpha = is_function_constant_defined(dm_alpha_on) && dm_alpha_on;");
+                }
+            }
 
             output.AppendLine("struct DmContext\n{");
             List<string> state = new();
+            if (_loopSites.Count != 0)
+            {
+                output.AppendLine("    device DmLoopState* loop;");
+                state.Add("&dm_loop");
+            }
             if (hasResources)
             {
                 output.AppendLine("    constant spvDescriptorSetBuffer0* resources;");
@@ -296,7 +365,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("    DmStageOut stageOut;");
                 state.Add("{}");
             }
-            long sharedBytes = 0;
+            if (_privatePointSize)
+            {
+                output.AppendLine("    float pointSize;");
+                state.Add("1.0f");
+            }
             foreach (var (id, memory) in _shared)
             {
                 if (meshPayload && id == _meshPayloadId)
@@ -305,11 +378,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     state.Add("payload");
                     continue;
                 }
-                sharedBytes += (long)memory.ArrayLength * memory.Type.GetSizeInBytes();
                 output.AppendLine($"    {SharedSpace(id)} {TypeName(memory.Type & AggregateType.ElementTypeMask)}* shared{id};");
                 state.Add($"shared{id}");
             }
-            if (sharedBytes > 32768) throw Unsupported("threadgroup memory beyond 32 KiB");
             foreach (var (id, memory) in _private)
             {
                 output.AppendLine($"    thread {TypeName(memory.Type & ~AggregateType.Array)}* local{id};");
@@ -344,7 +415,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 EmitPrivateState();
                 output.Append(bodies[0]).AppendLine("}");
                 reflection = new("main0", null, resources.ToArray(), inputs, outputs,
-                    new(hasResources, _threadId, _groupId, _laneId, meshPayload));
+                    new(hasResources, _threadId, _groupId, _laneId, meshPayload),
+                    FixedUniformBytes: _fixedUniformBytes, DriverReads: DriverReads());
                 return output.ToString();
             }
             if (Stage == ShaderStage.Compute)
@@ -370,17 +442,63 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 output.AppendLine($"    DmContext ctx = {{{string.Join(", ", state)}}};");
             }
-            void EmitEntry(string name, bool remapDepth, bool typed = false)
+            void EmitEntry(string name, bool remapDepth, bool typed = false, bool alpha = false, bool discard = false, bool capture = false)
             {
                 if (Stage == ShaderStage.Fragment && def.EarlyZForce)
                 {
                     output.AppendLine("[[early_fragment_tests]]");
                 }
-                output.AppendLine($"{qualifier} {(typed ? "DmTypedStageOut" : returnType)} {name}({string.Join(", ", args)})");
+                string parameters = string.Join(", ", args);
+                if (capture)
+                {
+                    List<string> captureArgs = new(args);
+                    foreach (string builtin in new[] { "vertex_id", "instance_id" })
+                        if (!_vertexBuiltins.Contains(builtin))
+                            captureArgs.Add($"uint {builtin} [[{builtin}]]");
+                    captureArgs.Add("constant DmGeometryCapture& geom [[buffer(13)]]");
+                    parameters = string.Join(", ", captureArgs);
+                }
+                if (typed)
+                {
+                    foreach (var (type, argument, attribute, gate) in logicArgs)
+                    {
+                        if (parameters.Length != 0) parameters += ", ";
+                        parameters += $"{type} {argument} [[{attribute}, function_constant({gate})]]";
+                    }
+                }
+                if (alpha || typed && alphaOutput != null)
+                {
+                    if (parameters.Length != 0) parameters += ", ";
+                    parameters += typed
+                        ? "constant DmAlphaState& alpha [[buffer(30), function_constant(dm_has_alpha)]]"
+                        : "constant DmAlphaState& alpha [[buffer(30)]]"; // DMSH_ALPHA_BUFFER
+                }
+                output.AppendLine($"{qualifier} {(discard || capture ? "void" : typed ? "DmTypedStageOut" : returnType)} {name}({parameters})");
                 output.AppendLine("{");
+                if (capture)
+                {
+                    output.AppendLine("    uint v = vertex_id - geom.info.x, i = instance_id - geom.info.z;");
+                    output.AppendLine("    if (v >= geom.info.y || i >= geom.info.w) return;");
+                    output.AppendLine("    device uint* dst = geom.dst + (ulong(i) * geom.info.y + v) * geom.stride;");
+                }
+                int sharedOffset = 0;
+                if (_spillShared)
+                {
+                    string gid = _groupId ? "gid" : "dm_tgid";
+                    output.AppendLine($"    ulong dm_tgbase = ((ulong({gid}.z) * dm_ntg.y + {gid}.y) * dm_ntg.x + {gid}.x) * {sharedBytes}ul;");
+                }
                 foreach (var (id, memory) in _shared)
                 {
-                    output.AppendLine($"    threadgroup {TypeName(memory.Type & AggregateType.ElementTypeMask)} shared{id}[{memory.ArrayLength}];");
+                    string type = TypeName(memory.Type & AggregateType.ElementTypeMask);
+                    if (_spillShared)
+                    {
+                        output.AppendLine($"    device {type}* shared{id} = (device {type}*)(dm_tg + dm_tgbase + {sharedOffset});");
+                        sharedOffset += SharedBytes(memory);
+                    }
+                    else
+                    {
+                        output.AppendLine($"    threadgroup {type} shared{id}[{memory.ArrayLength}];");
+                    }
                 }
                 EmitPrivateState();
                 if (_stageOutputs.Count == 0)
@@ -397,6 +515,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         }
                     }
                     output.AppendLine("    dm_stage_body(ctx);");
+                    if (discard || capture)
+                    {
+                        if (capture) EmitCaptureWords(output);
+                        output.AppendLine("}");
+                        return;
+                    }
+                    if (alpha || typed && alphaOutput != null)
+                    {
+                        string enabled = typed ? "dm_has_alpha && " : "";
+                        output.AppendLine($"    if ({enabled}!dm_alpha_pass(ctx.stageOut.{alphaOutput.Name}.w, alpha)) discard_fragment();");
+                    }
                     if (remapDepth)
                     {
                         output.AppendLine("    ctx.stageOut.position.z = fma(ctx.stageOut.position.z, 0.5f, ctx.stageOut.position.w * 0.5f);");
@@ -409,19 +538,73 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                             output.AppendLine($"    ctx.stageOut.{field.Name} = dm_blend_color(ctx.stageOut.{field.Name}, blend, {shift}u);");
                         }
                     }
-                    output.AppendLine(typed
-                        ? $"    return dm_type_outputs(ctx.stageOut{(blendOutputs.Length != 0 ? ", blend" : "")});"
-                        : "    return ctx.stageOut;");
+                    if (typed)
+                    {
+                        output.AppendLine("    DmStageOut value = ctx.stageOut;");
+                        output.AppendLine("    DmTypedStageOut result = {};");
+                        output.Append(typedStores).AppendLine("    return result;");
+                    }
+                    else
+                    {
+                        output.AppendLine("    return ctx.stageOut;");
+                    }
                 }
                 output.AppendLine("}");
             }
             reflection = new("main0", Stage == ShaderStage.Vertex ? "main0_z" : null, resources.ToArray(), inputs, outputs,
-                EntryTyped: typedOutput ? "main0_u" : null, BlendFixup: blendOutputs.Length != 0);
+                EntryTyped: typedOutput ? "main0_u" : null, BlendFixup: blendOutputs.Length != 0,
+                MayDiscard: _mayDiscard, FixedUniformBytes: _fixedUniformBytes, DriverReads: DriverReads(),
+                ThreadgroupSpillBytes: _spillShared ? sharedBytes : 0, LoopSites: _loopSites.Values.ToArray(),
+                EntryAlpha: alphaOutput != null ? "main0_a" : null, EntryTypedDual: dualOutput, EntryTypedLogic: typedOutput,
+                EntryDiscard: Stage == ShaderStage.Vertex && _writesDevice ? "main0_discard" : null,
+                EntryGeometryCapture: captureVertex ? "main0_gs" : null);
             EmitEntry(reflection.Entry, remapDepth: reflection.EntryZeroDepth != null);
             if (reflection.EntryZeroDepth != null) EmitEntry(reflection.EntryZeroDepth, remapDepth: false);
             if (reflection.EntryTyped != null) EmitEntry(reflection.EntryTyped, remapDepth: false, typed: true);
+            if (reflection.EntryAlpha != null) EmitEntry(reflection.EntryAlpha, remapDepth: false, alpha: true);
+            if (reflection.EntryDiscard != null) EmitEntry(reflection.EntryDiscard, remapDepth: false, discard: true);
+            if (reflection.EntryGeometryCapture != null) EmitEntry(reflection.EntryGeometryCapture, remapDepth: false, capture: true);
             return output.ToString();
         }
+
+        private void EmitCaptureWords(StringBuilder output)
+        {
+            for (int word = 0; word < 144; word++)
+            {
+                string value = word switch
+                {
+                    < 4 => $"ctx.stageOut.position[{word}]",
+                    4 when _privatePointSize => "ctx.pointSize",
+                    4 when _stageOutputs.ContainsKey("pointSize") => "ctx.stageOut.pointSize",
+                    >= 5 and <= 12 when _stageOutputs.ContainsKey("clipDistance") => $"ctx.stageOut.clipDistance[{word - 5}]",
+                    13 when _stageOutputs.ContainsKey("layer") => "ctx.stageOut.layer",
+                    >= 16 when _stageOutputs.ContainsKey($"v{(word - 16) / 4}") => $"ctx.stageOut.v{(word - 16) / 4}[{word % 4}]",
+                    _ => null,
+                };
+                string bits = value != null ? $"as_type<uint>({value})" :
+                    word == 4 || word >= 19 && word % 4 == 3 ? "0x3f800000u" : "0u";
+                output.AppendLine($"    dm_capture_word(geom, dst, {word}, {bits});");
+            }
+        }
+
+        // Same state layout and compare functions as dmsh_alpha.py.
+        private const string AlphaTestSource = """
+            struct DmAlphaState { uint func; float ref; };
+            static inline bool dm_alpha_pass(float a, constant DmAlphaState& s)
+            {
+                switch (s.func)
+                {
+                    case 1u: return false;
+                    case 2u: return a < s.ref;
+                    case 3u: return a == s.ref;
+                    case 4u: return a <= s.ref;
+                    case 5u: return a > s.ref;
+                    case 6u: return a != s.ref;
+                    case 7u: return a >= s.ref;
+                    default: return true;
+                }
+            }
+            """;
 
         private static void EmitBlendFixup(StringBuilder output)
         {
@@ -441,12 +624,57 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             output.AppendLine("}");
         }
 
-        private void EmitTypedFragmentInterface(StringBuilder output)
+        // Same state layout and normalized conversion as dmsh_logic.py.
+        private const string LogicSource = """
+            struct DmLogicState { uint op; uint pad0, pad1, pad2; uint4 mask[8]; };
+            static inline uint4 dm_logic(uint4 s, uint4 d, constant DmLogicState& l, uint n)
+            {
+                uint4 r;
+                switch (l.op)
+                {
+                    case 0u: r = uint4(0u); break;
+                    case 1u: r = s & d; break;
+                    case 2u: r = s & ~d; break;
+                    case 4u: r = ~s & d; break;
+                    case 5u: r = d; break;
+                    case 6u: r = s ^ d; break;
+                    case 7u: r = s | d; break;
+                    case 8u: r = ~(s | d); break;
+                    case 9u: r = ~(s ^ d); break;
+                    case 10u: r = ~d; break;
+                    case 11u: r = s | ~d; break;
+                    case 12u: r = ~s; break;
+                    case 13u: r = ~s | d; break;
+                    case 14u: r = ~(s & d); break;
+                    case 15u: r = uint4(~0u); break;
+                    default: r = s; break;
+                }
+                return r & l.mask[n];
+            }
+            static inline float4 dm_logic_norm(float4 s, float4 d, constant DmLogicState& l, uint n)
+            {
+                if (all(l.mask[n] == uint4(0u))) return s;
+                float4 scale = float4(l.mask[n]);
+                return float4(dm_logic(uint4(floor(saturate(s) * scale + 0.5f)),
+                                       uint4(floor(saturate(d) * scale + 0.5f)), l, n)) / scale;
+            }
+            """;
+
+        private string EmitTypedFragmentInterface(StringBuilder output, bool dual,
+            List<(string Type, string Name, string Attribute, string Gate)> logicArgs)
         {
             // Match DMSH_UINT_FC and DMSH_SINT_FC in dmsh_abi.h.
             const int uintConstant = 208, sintConstant = 224;
             StringBuilder members = new(), stores = new();
-            bool blendFixup = false;
+            if (dual)
+            {
+                output.AppendLine("constant bool dm_dual_on [[function_constant(234)]];"); // DMSH_TYPED_DUAL_FC
+                output.AppendLine("constant bool dm_dual = is_function_constant_defined(dm_dual_on) && dm_dual_on;");
+            }
+            output.AppendLine(LogicSource);
+            output.AppendLine("constant bool dm_logic_on [[function_constant(233)]];"); // DMSH_TYPED_LOGIC_FC
+            output.AppendLine($"constant bool dm_has_logic = is_function_constant_defined(dm_logic_on) && dm_logic_on{(dual ? " && !dm_dual" : "")};");
+            logicArgs.Add(("constant DmLogicState&", "logic", "buffer(29)", "dm_has_logic")); // DMSH_LOGIC_BUFFER
             foreach (var (name, (type, attribute)) in _stageOutputs)
             {
                 if (!attribute.StartsWith("color(", StringComparison.Ordinal))
@@ -457,9 +685,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
 
                 int n = attribute[6] - '0';
-                output.AppendLine($"constant bool dm_ui{n} [[function_constant({uintConstant + n})]];");
-                output.AppendLine($"constant bool dm_si{n} [[function_constant({sintConstant + n})]];");
-                output.AppendLine($"constant bool dm_fp{n} = !dm_ui{n} && !dm_si{n};");
+                string regular = dual ? " && !dm_dual" : "";
+                output.AppendLine($"constant bool dm_uint{n} [[function_constant({uintConstant + n})]];");
+                output.AppendLine($"constant bool dm_sint{n} [[function_constant({sintConstant + n})]];");
+                output.AppendLine($"constant bool dm_ui{n} = dm_uint{n}{regular};");
+                output.AppendLine($"constant bool dm_si{n} = dm_sint{n}{regular};");
+                output.AppendLine($"constant bool dm_fp{n} = !dm_ui{n} && !dm_si{n}{(n == 0 ? "" : regular)};");
+                output.AppendLine($"constant bool dm_read{n} [[function_constant({200 + n})]];"); // DMSH_LOGIC_FC
                 foreach (var (element, suffix) in new[] { (AggregateType.U32, "ui"), (AggregateType.S32, "si"), (AggregateType.FP32, "fp") })
                 {
                     AggregateType variant = (type & ~AggregateType.ElementTypeMask) | element;
@@ -467,17 +699,35 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     string value = type == variant ? $"value.{name}" : $"as_type<{msl}>(value.{name})";
                     if (type == (AggregateType.FP32 | AggregateType.Vector4) && element == AggregateType.FP32)
                     {
-                        blendFixup = true;
                         value = $"dm_blend_color({value}, blend, {2 * n}u)";
                     }
                     members.AppendLine($"    {msl} {name}_{suffix} [[{attribute}, function_constant(dm_{suffix}{n})]];");
                     stores.AppendLine($"    if (dm_{suffix}{n}) result.{name}_{suffix} = {value};");
+                    if (element != AggregateType.S32)
+                    {
+                        bool integer = element == AggregateType.U32;
+                        string scalar = integer ? "uint" : "float";
+                        string gate = $"dm_fetch_{suffix}{n}", fetch = $"dm_dst_{suffix}{n}";
+                        output.AppendLine($"constant bool {gate} = dm_has_logic && dm_read{n} && dm_{suffix}{n};");
+                        logicArgs.Add(($"{scalar}4", fetch, attribute, gate));
+                        int width = msl.Length == scalar.Length ? 1 : msl[^1] - '0';
+                        string padding = string.Concat(Enumerable.Repeat(integer ? ", 0u" : ", 0.0f", 4 - width));
+                        string swizzle = width == 4 ? "" : "." + "xyzw"[..width];
+                        string member = $"result.{name}_{suffix}";
+                        stores.AppendLine($"    if ({gate}) {member} = {(integer ? "dm_logic" : "dm_logic_norm")}({scalar}4({member}{padding}), {fetch}, logic, {n}u){swizzle};");
+                    }
+                }
+                if (dual && n == 1)
+                {
+                    AggregateType variant = (type & ~AggregateType.ElementTypeMask) | AggregateType.FP32;
+                    string msl = TypeName(variant);
+                    string value = type == variant ? $"value.{name}" : $"as_type<{msl}>(value.{name})";
+                    members.AppendLine($"    {msl} {name}_dual [[color(0), index(1), function_constant(dm_dual)]];");
+                    stores.AppendLine($"    if (dm_dual) result.{name}_dual = {value};");
                 }
             }
             output.AppendLine("struct DmTypedStageOut\n{").Append(members).AppendLine("};");
-            output.AppendLine($"inline DmTypedStageOut dm_type_outputs(DmStageOut value{(blendFixup ? ", constant DmBlendState& blend" : "")})\n{{");
-            output.AppendLine("    DmTypedStageOut result = {};");
-            output.Append(stores).AppendLine("    return result;\n}");
+            return stores.ToString();
         }
 
         private static MetalInterfaceField[] InterfaceFields(SortedDictionary<string, (AggregateType Type, string Attribute)> fields) =>
@@ -500,7 +750,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             List<string> args = new() { "DmContext ctx" };
             foreach (AggregateType type in function.InArguments) args.Add($"{TypeName(type)} a{args.Count - 1}");
             foreach (AggregateType type in function.OutArguments) args.Add($"thread {TypeName(type)}& a{args.Count - 1}");
-            return $"{TypeName(function.ReturnType)} dm_func{index}({string.Join(", ", args)})";
+            // Apple can crash when inlining mesh helpers that read subgroup values.
+            string attribute = _subgroupFunctions.Contains(function) ? "__attribute__((noinline)) " : "";
+            return $"{attribute}{TypeName(function.ReturnType)} dm_func{index}({string.Join(", ", args)})";
         }
 
         private (string, AggregateType) Call(AstOperation op)
@@ -528,6 +780,70 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _ => throw Unsupported("assignment destination"),
         };
 
+        private void FindLoopSites()
+        {
+            bool HasBarrier(IAstNode node, bool followCalls) => node switch
+            {
+                AstBlock block => HasBarrier(block.Condition, followCalls) || block.Any(n => HasBarrier(n, followCalls)),
+                AstAssignment assignment => HasBarrier(assignment.Source, followCalls),
+                AstOperation op => op.Inst is Instruction.Barrier or Instruction.SubgroupBarrier ||
+                    (followCalls && op.Inst == Instruction.Call && _barrierFunctions.Contains(Constant(op.GetSource(0)))) ||
+                    Enumerable.Range(0, op.SourcesCount).Any(i => HasBarrier(op.GetSource(i), followCalls)),
+                _ => false,
+            };
+            for (int i = 0; i < _functions.Count; i++)
+                if (HasBarrier(_functions[i].MainBlock, false)) _barrierFunctions.Add(i);
+            bool changed;
+            do
+            {
+                changed = false;
+                for (int i = 0; i < _functions.Count; i++)
+                    if (!_barrierFunctions.Contains(i) && HasBarrier(_functions[i].MainBlock, true))
+                        changed |= _barrierFunctions.Add(i);
+            } while (changed);
+
+            void Visit(AstBlock block, int index)
+            {
+                foreach (AstBlock nested in block.OfType<AstBlock>())
+                {
+                    if (nested.Type is AstBlockType.While or AstBlockType.DoWhile)
+                    {
+                        bool barrier = HasBarrier(nested, true);
+                        _loopSites.Add(nested, new(_loopSites.Count + 1, index == 0 ? "main0" : $"dm_func{index}", barrier));
+                        if (!barrier) _loopBudgetFunctions.Add(_functions[index]);
+                    }
+                    Visit(nested, index);
+                }
+            }
+
+            for (int i = 0; i < _functions.Count; i++)
+                Visit(_functions[i].MainBlock, i);
+        }
+
+        // Keep the state layout and budgets in sync with DMSH_LOOP_* and dmsh_rewrite.compute_loops.
+        private const string LoopGuardSource = """
+            struct DmLoopState
+            {
+                device atomic_uint* abort;
+                atomic_uint hit;
+            };
+            static inline bool dm_lg_cap(thread uint& n, device DmLoopState& state, uint site)
+            {
+                if (++n < 262144u) return true;
+                if (n == 262144u)
+                {
+                    atomic_fetch_min_explicit(&state.hit, site, memory_order_relaxed);
+                    atomic_store_explicit(state.abort, 1u, memory_order_relaxed);
+                }
+                return false;
+            }
+            static inline bool dm_lg_go(thread uint& n, device DmLoopState& state, uint site)
+            {
+                if (!dm_lg_cap(n, state, site)) return false;
+                return (n & 1023u) != 0u || atomic_load_explicit(state.abort, memory_order_relaxed) == 0u;
+            }
+            """;
+
         private void Block(AstBlock block, int depth)
         {
             foreach (IAstNode node in block)
@@ -539,6 +855,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         Line(depth, $"{name} = {As(assignment.Source, type)};");
                         break;
                     case AstBlock nested:
+                        if (_loopSites.TryGetValue(nested, out MetalLoopSite site))
+                        {
+                            int loopDepth = depth;
+                            string counter = site.Barrier ? $"dm_lg_b{site.Site}" : "dm_lg";
+                            if (site.Barrier)
+                            {
+                                Line(loopDepth++, "{");
+                                Line(loopDepth, $"uint {counter} = 0u;");
+                            }
+                            string condition = $"({As(nested.Condition, AggregateType.Bool)}) && dm_lg_{(site.Barrier ? "cap" : "go")}({counter}, *ctx.loop, {site.Site}u)";
+                            bool doWhile = nested.Type == AstBlockType.DoWhile;
+                            Line(loopDepth, doWhile ? "do" : $"while ({condition})");
+                            Line(loopDepth, "{");
+                            Block(nested, loopDepth + 1);
+                            Line(loopDepth, doWhile ? $"}} while ({condition});" : "}");
+                            if (site.Barrier) Line(depth, "}");
+                            break;
+                        }
                         Line(depth, nested.Type switch
                         {
                             AstBlockType.If => $"if ({As(nested.Condition, AggregateType.Bool)})",
@@ -587,7 +921,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     Line(depth, $"simdgroup_barrier({SharedFenceFlags});");
                     break;
                 case Instruction.SubgroupMemoryBarrier:
-                    Line(depth, "atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);");
+                    string flags = _spillShared ? SharedFenceFlags : "mem_flags::mem_threadgroup";
+                    Line(depth, $"atomic_thread_fence({flags}, memory_order_seq_cst, thread_scope_simdgroup);");
                     break;
                 case Instruction.GroupMemoryBarrier:
                 case Instruction.MemoryBarrier:
@@ -601,6 +936,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     Line(depth, $"{StorageAtomic(op)};");
                     break;
                 case Instruction.ImageStore:
+                    _writesDevice = true;
                     Line(depth, $"{Image((AstTextureOperation)op).Item1};");
                     break;
                 case Instruction.ImageAtomic:
@@ -613,6 +949,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     Line(depth, "continue;");
                     break;
                 case Instruction.Discard when Stage == ShaderStage.Fragment:
+                    _mayDiscard = true;
                     Line(depth, "discard_fragment();");
                     break;
                 case Instruction.Store when op.StorageKind == StorageKind.Output && Stage != ShaderStage.Compute:
@@ -639,9 +976,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     Line(depth, $"{local} = {As(op.GetSource(op.SourcesCount - 1), localType)};");
                     break;
                 case Instruction.Store when op.StorageKind == StorageKind.GlobalMemory:
+                    _writesDevice = true;
                     Line(depth, $"{GlobalWord(op, 3)} = {As(op.GetSource(2), AggregateType.U32)};");
                     break;
                 case Instruction.Store when op.StorageKind == StorageKind.StorageBuffer:
+                    _writesDevice = true;
                     (string buffer, string index, int binding) = Storage(op, 4);
                     string value = As(op.GetSource(3), AggregateType.U32);
                     if (StorageBounds(binding) is { } bounds)
@@ -676,6 +1015,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
             AstOperation op = (AstOperation)node;
             Instruction inst = op.Inst & Instruction.Mask;
+            if (_meshStage && inst is Instruction.Shuffle or Instruction.ShuffleDown or
+                Instruction.ShuffleUp or Instruction.ShuffleXor or Instruction.Ballot or
+                Instruction.VoteAll or Instruction.VoteAny or Instruction.VoteAllEqual)
+            {
+                _subgroupFunctions.Add(_function);
+            }
             bool fp32 = (op.Inst & Instruction.FP32) != 0;
             if ((op.Inst & Instruction.FP64) != 0)
             {
@@ -735,6 +1080,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.Ddy when Stage == ShaderStage.Fragment => $"dfdy({As(op.GetSource(0), AggregateType.FP32)})",
                 Instruction.Negate => fp32 ? $"(-{Arg(0)})" : $"as_type<int>(0u - {As(op.GetSource(0), AggregateType.U32)})",
                 Instruction.FusedMultiplyAdd when fp32 => $"fma({Arg(0)}, {Arg(1)}, {Arg(2)})",
+                Instruction.HalfAdd => $"float(half({Arg(0)}) + half({Arg(1)}))",
+                Instruction.HalfMultiply => $"float(half({Arg(0)}) * half({Arg(1)}))",
                 Instruction.HalfFusedMultiplyAdd => $"float(fma(half({Arg(0)}), half({Arg(1)}), half({Arg(2)})))",
                 Instruction.ConvertS32ToFP32 or Instruction.ConvertU32ToFP32 => $"float({Arg(0)})",
                 Instruction.ConvertFP32ToS32 => $"int({Arg(0)})",
@@ -808,6 +1155,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 (IoVariable)Constant(op.GetSource(0)) == IoVariable.SubgroupLaneId)
             {
                 _laneId = true;
+                if (_meshStage) _subgroupFunctions.Add(_function);
                 return ("ctx.lane", AggregateType.U32);
             }
             if (Stage != ShaderStage.Vertex && op.StorageKind == StorageKind.Input && op.SourcesCount == 2 &&
@@ -815,6 +1163,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 if (Constant(op.GetSource(1)) != 0) throw Unsupported("subgroup mask above lane 31");
                 _laneId = true;
+                if (_meshStage) _subgroupFunctions.Add(_function);
                 return ("((1u << ctx.lane) - 1u)", AggregateType.U32);
             }
             if (op.StorageKind is StorageKind.Input or StorageKind.Output && Stage != ShaderStage.Compute)
@@ -897,6 +1246,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
 
                 buffer = GetUniform(binding);
+                _fixedUniformBytes[buffer.Name] = -1;
+                RecordDriverRead(buffer.Name, null);
                 string vec = As(op.GetSource(2), AggregateType.U32);
                 string elem = As(op.GetSource(3), AggregateType.U32);
                 string words = UseBuffer(buffer);
@@ -917,6 +1268,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             var defs = _parameters.Definitions;
             IoVariable io = (IoVariable)Constant(op.GetSource(0));
             int count = op.SourcesCount - (op.Inst == Instruction.Store ? 1 : 0);
+            if (_vertexLayer && output && io == IoVariable.PointSize && count == 1)
+            {
+                _privatePointSize = true;
+                return ("ctx.pointSize", AggregateType.FP32);
+            }
             if (Stage == ShaderStage.Vertex && !output && count == 1)
             {
                 string builtin = io switch
@@ -1001,12 +1357,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         ("position", "position", AggregateType.FP32 | AggregateType.Vector4),
                     (ShaderStage.Vertex, true, IoVariable.PointSize, 1) =>
                         ("pointSize", "point_size", AggregateType.FP32),
+                    (ShaderStage.Vertex, true, IoVariable.Layer, 1) =>
+                        ("layer", "render_target_array_index", AggregateType.U32),
                     (ShaderStage.Vertex, true, IoVariable.ClipDistance, 2) =>
                         ("clipDistance", "clip_distance", AggregateType.FP32 | AggregateType.Array),
                     (ShaderStage.Fragment, true, IoVariable.FragmentOutputDepth, 1) =>
                         ("depth", "depth(any)", AggregateType.FP32),
+                    (ShaderStage.Fragment, true, IoVariable.FragmentOutputSampleMask, 1) =>
+                        ("sampleMask", "sample_mask", AggregateType.U32),
                     (ShaderStage.Fragment, false, IoVariable.FrontFacing, 1) =>
                         ("frontFacing", "front_facing", AggregateType.Bool),
+                    (ShaderStage.Fragment, false, IoVariable.PrimitiveId, 1) =>
+                        ("primitiveId", "primitive_id", AggregateType.U32),
                     (ShaderStage.Fragment, false, IoVariable.PointCoord, 2) =>
                         ("pointCoord", "point_coord", AggregateType.FP32 | AggregateType.Vector2),
                     (ShaderStage.Fragment, false, IoVariable.BaryCoord, 2) =>
@@ -1080,8 +1442,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return ($"ctx.shared{id}[{As(op.GetSource(1), AggregateType.S32)}]", type);
         }
 
-        private string SharedSpace(int id) => _meshScratch && id == _meshMemoryId ? "device" : "threadgroup";
-        private string SharedFenceFlags => _meshScratch ? "mem_flags::mem_device | mem_flags::mem_threadgroup" : "mem_flags::mem_threadgroup";
+        private static int SharedBytes(MemoryDefinition memory) => checked((memory.ArrayLength * memory.Type.GetSizeInBytes() + 15) & ~15);
+        private string SharedSpace(int id) => _spillShared || _meshScratch && id == _meshMemoryId ? "device" : "threadgroup";
+        private string SharedFenceFlags => _spillShared || _meshScratch ? "mem_flags::mem_device | mem_flags::mem_threadgroup" : "mem_flags::mem_threadgroup";
 
         // Relaxed Metal math may optimize away isnan().
         private static string IsNan(string value, string uintType) =>
@@ -1337,6 +1700,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private (string, AggregateType) ImageAtomic(AstTextureOperation op)
         {
+            _writesDevice = true;
             const TextureFlags metadata = TextureFlags.AtomicMetal | TextureFlags.AtomicDiscardResult;
             string operation = (op.Flags & ~metadata) switch
             {
@@ -1390,6 +1754,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             switch (op.StorageKind)
             {
                 case StorageKind.GlobalMemory when firstValue == 2:
+                    _writesDevice = true;
                     target = $"reinterpret_cast<device uint*>({GlobalAddress(op)})";
                     break;
                 case StorageKind.SharedMemory when firstValue == 2:
@@ -1399,6 +1764,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     space = SharedSpace(Constant(op.GetSource(0)));
                     break;
                 case StorageKind.StorageBuffer when firstValue == 3:
+                    _writesDevice = true;
                     var (words, offset, binding) = Storage(op, 3 + operands);
                     target = $"&{words}[{offset}]";
                     if (StorageBounds(binding) is { } limits)
@@ -1466,8 +1832,36 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 throw Unsupported("uniform buffer offset");
             }
+            if (Stage == ShaderStage.Vertex && buffer.Name == "vp_c0" &&
+                row * 16 + component * 4 == Constants.NvnBaseInstanceByteOffset)
+            {
+                _vertexBuiltins.Add("base_instance");
+                return "ctx.base_instance";
+            }
+            if (!_fixedUniformBytes.TryGetValue(buffer.Name, out int bytes) || bytes >= 0)
+            {
+                _fixedUniformBytes[buffer.Name] = Math.Max(bytes, (row + 1) * 16);
+            }
+            RecordDriverRead(buffer.Name, row * 16);
             return $"{UseBuffer(buffer)}[{row}].{"xyzw"[component]}";
         }
+
+        private void RecordDriverRead(string name, int? offset)
+        {
+            int bank = name.EndsWith("_c0", StringComparison.Ordinal) ? 0 :
+                name.EndsWith("_c2", StringComparison.Ordinal) ? 2 : -1;
+            if (bank < 0) return;
+            if (!_driverOffsets.TryGetValue(bank, out var offsets))
+            {
+                _driverOffsets.Add(bank, offsets = new());
+            }
+            if (offset.HasValue) offsets.Add(offset.Value);
+            else _dynamicDriverReads.Add(bank);
+        }
+
+        private System.Collections.Generic.IReadOnlyDictionary<int, MetalDriverRead> DriverReads() =>
+            _driverOffsets.ToDictionary(pair => pair.Key,
+                pair => new MetalDriverRead(pair.Value.ToArray(), _dynamicDriverReads.Contains(pair.Key)));
 
         private BufferDefinition GetUniform(int binding)
         {

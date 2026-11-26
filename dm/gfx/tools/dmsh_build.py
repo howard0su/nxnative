@@ -256,6 +256,17 @@ def cache_outputs(key, digest, cached=False):
         required = [key + '_b.json'] + ([key + '_b.metal'] if label == 'mac' or key == dmsh_rt_compile.KEY else [])
         if label in TARGETS: required.append(key + '_b.metallib')
         have = STORE.names(f'{root}/{label}/') if cached else set()
+        if METAL_DIRECT and label in TARGETS:
+            base = f'{root}/{label}/{key}_b.json' if cached else os.path.join(directory, key + '_b.json')
+            if cached:
+                raw = STORE.get(base)
+                refl = json.loads(raw) if raw is not None else {}
+            elif os.path.isfile(base):
+                with open(base) as f: refl = json.load(f)
+            else:
+                refl = {}
+            if refl.get('entry_u_side') or refl.get('alpha'):
+                required.append(key + '_bx.metallib')
         names = required + [key + s + ext for s in ('_bg0', '_bg1', '_bg2', '_bg3', '_bg4', '_bgv', '_bl0', '_bl1', '_bl3') for ext in ('.metallib', '.json', '.metal')
                             if (label == 'mac' or ext != '.metal') and (ext != '.metallib' or label in TARGETS)]
         found = [n for n in names if (f'{root}/{label}/{n}' in have if cached else os.path.exists(os.path.join(directory, n)))]
@@ -302,8 +313,9 @@ def publish_cache(key, digest, rule_fp, code_fp):
                 src = os.path.join(out if label == 'mac' else IOSOUT, name)
                 if name.endswith('.json'):
                     value = json.load(open(src))
-                    for field in ('fetch', 'vin', 'pull', 'alpha', 'logic', 'chain_metal_cut'):
-                        value.pop(field, None)   # fin regenerates the side libraries and records how the base was built for each target
+                    if not METAL_DIRECT:
+                        for field in ('fetch', 'vin', 'pull', 'alpha', 'logic', 'chain_metal_cut'):
+                            value.pop(field, None)   # fin regenerates the legacy side libraries
                     STORE.put(f'{root}/{label}/{name}', json.dumps(value, ensure_ascii=False, indent=1).encode())
                 else: STORE.put_file(f'{root}/{label}/{name}', src)
         STORE.put(cache_meta_path(key), json.dumps({'digest': digest, 'rule_fp': rule_fp, 'code_fp': code_fp}).encode())
@@ -1085,10 +1097,18 @@ def finish_direct(key, w, j, c1, msl, lib):
         if unresolved:
             raise ValueError(f'{key}: unresolved direct Metal bindings: {unresolved}')
     except ValueError as e: return 'reflection failed', str(e), None
+    alpha, typed = metal['entry_alpha'], metal['entry_u']
+    side = {entry for entry in (alpha, typed) if entry}
     try:
-        if 'mac' in TARGETS: MTL.compile('mac', msl, lib)
-        if IOSOUT: MTL.compile('ios', msl, os.path.join(IOSOUT, key + '_b.metallib'))
-    except subprocess.CalledProcessError as e: return 'metal failed', str(e), None
+        for target, base in (('mac', lib), ('ios', os.path.join(IOSOUT or '', key + '_b.metallib'))):
+            if target not in TARGETS: continue
+            if side:
+                MTL.compile_split(target, msl, [base, base.removesuffix('_b.metallib') + '_bx.metallib'],
+                                  lambda data: dmsh_side.cut(data, side))
+            else:
+                MTL.compile(target, msl, base)
+    except (subprocess.CalledProcessError, ValueError) as e: return 'metal failed', str(e), None
+    if side: SIDE_STATS['generated'] += 1
     clone(msl, os.path.join(out, key + '_b.metal'))
     raster = {}
     if stage == 'vs':
@@ -1096,22 +1116,33 @@ def finish_direct(key, w, j, c1, msl, lib):
     elif stage == 'ps':
         with open(j['code'], 'rb') as f: omap = ps_omap(f.read())
         colors = {int(f['attribute'][6:-1]): f['type'] for f in metal['outputs'] if f['attribute'].startswith('color(')}
-        raster = {'discard': 1, 'sample_mask': 0, 'primitive_id': 0, 'colors': sorted(colors), 'omap': omap,
+        raster = {'discard': int(metal['may_discard']),
+                  'sample_mask': int(any(f['attribute'] == 'sample_mask' for f in metal['outputs'])),
+                  'primitive_id': int(any(f['attribute'] == 'primitive_id' for f in metal['inputs'])),
+                  'colors': sorted(colors), 'omap': omap,
                   **{k: sum(1 << n for n, t in colors.items() if t.startswith(prefixes))
                      for k, prefixes in (('float_colors', ('float', 'half')), ('uint_colors', ('uint',)), ('sint_colors', ('int',)))}}
     vertex_inputs = [{'location': int(f['attribute'][10:-1]), 'msl_type': f['type']}
                      for f in metal['inputs'] if f['attribute'].startswith('attribute(')]
+    dr = metal['driver_reads']
     refl = {'key': key + '_b', 'route': 'B', 'chain': CHAIN, 'dm_ctl': key, 'source': f'{name}#{index}',
             'pc_paired': pc_of[key], 'stage': stage, 'entry': metal['entry'],
             'msl_entry_kind': {'vs': 'vertex', 'ps': 'fragment', 'cs': 'kernel', 'ms': 'mesh', 'ts': 'object'}[stage],
             **({'mesh_stage': {k: mesh[k] for k in ('kind', 'threads', 'payload', 'task', 'prim') if k in mesh}} if mesh else {}),
             **({'mesh_spill': 1} if mesh and mesh.get('spill') else {}),
+            **({'tg_spill': metal['tg_spill']} if metal['tg_spill'] else {}),
+            **({'loop_sites': metal['loop_sites']} if metal['loop_sites'] else {}),
             **({'entry_z': 'main0_z', **({'entry_object': 'main0_o'} if not mesh.get('task', True) else {})} if stage == 'ms' else {}),
             **({'entry_z': metal['entry_z']} if metal['entry_z'] else {}),
-            **({'entry_u': metal['entry_u']} if metal.get('entry_u') else {}),
+            **({'entry_discard': metal['entry_discard']} if metal['entry_discard'] else {}),
+            **({'entry_geometry_capture': metal['entry_geometry_capture']} if metal['entry_geometry_capture'] else {}),
+            **({'layer_out': True} if any(f['attribute'] == 'render_target_array_index' for f in metal['outputs']) else {}),
+            **({'alpha': {'entries': [alpha]}} if alpha else {}),
+            **({'entry_u': typed, 'entry_u_side': True, 'entry_u_alpha': bool(alpha),
+                'entry_u_dual': metal['entry_u_dual'], 'entry_u_logic': metal['entry_u_logic']} if typed else {}),
             **({'blend_zero': True} if metal['blend_fixup'] else {}),
             'threadgroup_size': j.get('local'), 'c1': c1.hex(), 'notes': res['notes'],
-            'drv_reads': {}, 'drv_unfillable': [], 'bindings': binds, 'vertex_inputs': vertex_inputs,
+            'drv_reads': dr, 'drv_unfillable': dmsh_reflect.unfillable(dr, stage, nvn2=j.get('arch') == 'sm86'), 'bindings': binds, 'vertex_inputs': vertex_inputs,
             'raster': raster, 'vs_pad': [], 'metal': metal}
     write_refl(key, refl)
     return 'ok', '', refl

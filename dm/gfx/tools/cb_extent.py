@@ -90,9 +90,21 @@ def tokens(reflection, metal):
     if reflection is None: return ""
     try:
         metadata = json.loads(text_of(reflection))
-        if "metal" in metadata:
-            return ""  # The legacy analysis does not recognize direct Metal accesses.
         bindings = metadata.get("bindings") or []
+        if "metal" in metadata:
+            fixed = metadata["metal"].get("fixed_uniform_bytes") or {}
+            slots, storage = {}, {}
+            for binding in bindings:
+                if "reg" not in binding: continue
+                reg = binding["reg"]
+                if binding.get("kind") == abi.KIND_CBUF:
+                    size = fixed.get(binding["msl_name"], -1)
+                    previous = slots.get(reg, 0)
+                    slots[reg] = max(previous, size) if previous >= 0 and size >= 0 else -1
+                elif binding.get("kind") == abi.KIND_SBUF:
+                    storage[reg] = storage.get(reg, True) and binding.get("rw") is False
+            return " ".join([f"{r}:{n}" for r, n in sorted(slots.items()) if 0 < n < MAX and n % 16 == 0]
+                            + [f"s{r}" for r, read_only in sorted(storage.items()) if read_only])
         if not any(b.get("kind") in (abi.KIND_CBUF, abi.KIND_SBUF) for b in bindings): return ""
         if metal is None: return ""
         source = text_of(metal)

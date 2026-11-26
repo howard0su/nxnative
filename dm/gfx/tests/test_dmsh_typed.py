@@ -93,6 +93,32 @@ def fixture(out):   # t_typed_outputs.m's libraries: <key>_b.metallib (main0, ve
     (out / (KEY + '_b.metallib')).write_bytes(base); (out / (KEY + '_bx.metallib')).write_bytes(bx)
 
 
+def direct_fixture(out):
+    import json
+    import struct
+    from test_dmsh_metal_codegen import MetalCodeGen
+    from test_dmsh_nvn2_buffers import EXIT, PS_SPH
+
+    out = pathlib.Path(out)
+    header = bytearray(PS_SPH)
+    struct.pack_into('<I', header, 18 * 4, 0xf1ff)
+    words = (0x3e800000, 0xbf000000, 0x3f800000, 0x3e800000,
+             0x3e800000, 0xbf000000, 0x3f800000, 0x40400000, 0xc0400000, 0, 0, 0,
+             0x7fc00001, 0xffffffff, 0x00000001, 0x807fffff)
+    code = [(0x000fc20000000fff, 0x7802 | r << 16 | word << 32)
+            for r, word in enumerate(words)]
+    MetalCodeGen.translate_code(out, 'metal', [*code, EXIT], header=header,
+                                stage='ps', stage_bank=29).check_returncode()
+    facts = json.loads((out / 'metal.res.json').read_text())['metal']
+    if not (facts['entry_u_logic'] and facts['entry_u_dual'] and facts['entry_alpha']):
+        raise ValueError(f'Incomplete Direct Metal fixture reflection: {facts}')
+    lib = compile_lib((out / 'metal.metal').read_text() + VERTEX, out, 'typed_direct', 'macosx')
+    base, bx = dmsh_side.cut(lib.read_bytes(), {'main0_u', 'main0_a'})
+    (out / (KEY + '_b.metallib')).write_bytes(base)
+    (out / (KEY + '_bx.metallib')).write_bytes(bx)
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--fixture': fixture(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == '--fixture-direct': direct_fixture(sys.argv[2])
     else: unittest.main()

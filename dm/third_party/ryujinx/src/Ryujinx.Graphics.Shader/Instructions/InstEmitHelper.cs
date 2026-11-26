@@ -165,7 +165,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             switch (swizzle)
             {
                 case OFmt.F16:
-                    return context.PackHalf2x16(results[0], results[1]);
+                    return context.PackHalf2x16(results[0], results[1], preserveRounding: true);
 
                 case OFmt.F32:
                     return results[0];
@@ -174,14 +174,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     {
                         Operand h1 = GetHalfDest(context, rd, isHigh: true);
 
-                        return context.PackHalf2x16(results[0], h1);
+                        return context.PackHalf2x16(results[0], h1, preserveRounding: true);
                     }
 
                 case OFmt.MrgH1:
                     {
                         Operand h0 = GetHalfDest(context, rd, isHigh: false);
 
-                        return context.PackHalf2x16(h0, results[1]);
+                        return context.PackHalf2x16(h0, results[1], preserveRounding: true);
                     }
             }
 

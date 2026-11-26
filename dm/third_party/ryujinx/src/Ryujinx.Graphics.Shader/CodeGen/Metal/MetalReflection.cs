@@ -4,6 +4,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         string PoolKind = null, bool TextureDepth = false);
     public sealed record MetalInterfaceField(string Name, string Type, string Attribute);
     public sealed record MetalMeshBody(bool Resources, bool ThreadId, bool GroupId, bool LaneId, bool Payload);
+    public sealed record MetalLoopSite(int Site, string Function, bool Barrier);
     public sealed record MetalReflection(
         string Entry,
         string EntryZeroDepth,
@@ -12,5 +13,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         MetalInterfaceField[] Outputs,
         MetalMeshBody MeshBody = null,
         string EntryTyped = null,
-        bool BlendFixup = false);
+        bool BlendFixup = false,
+        bool MayDiscard = false,
+        System.Collections.Generic.IReadOnlyDictionary<string, int> FixedUniformBytes = null,
+        System.Collections.Generic.IReadOnlyDictionary<int, MetalDriverRead> DriverReads = null,
+        int ThreadgroupSpillBytes = 0,
+        MetalLoopSite[] LoopSites = null,
+        string EntryAlpha = null,
+        bool EntryTypedDual = false,
+        bool EntryTypedLogic = false,
+        string EntryDiscard = null,
+        string EntryGeometryCapture = null);
+
+    public sealed record MetalDriverRead(int[] Vec4Offsets, bool Dynamic);
 }

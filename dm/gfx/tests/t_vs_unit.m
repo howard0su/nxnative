@@ -114,9 +114,9 @@ static void pair(pipe_t first, pipe_t second, int *covered, int *passed, int *sa
     if (same) *same = !memcmp(a, b, W * W * 16);  // NOLINT(bugprone-suspicious-memory-comparison): compares the rendered float bits, including signed zero.
     free(a); free(b);
 }
-static id<MTLBuffer> capture(id<MTLLibrary> lib) {   // main0_gs's records of every vertex, CAPW words each, every slot kept
+static id<MTLBuffer> capture(id<MTLLibrary> lib, BOOL has_inputs) {
     NSError *e = nil; MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [lib newFunctionWithName:@"main0_gs"]; d.vertexDescriptor = layout(0); d.rasterizationEnabled = NO; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    d.vertexFunction = [lib newFunctionWithName:@"main0_gs"]; d.vertexDescriptor = has_inputs ? layout(0) : nil; d.rasterizationEnabled = NO; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     id<MTLRenderPipelineState> ps = d.vertexFunction ? [dev newRenderPipelineStateWithDescriptor:d error:&e] : nil;
     if (!ps) { fprintf(stderr, "capture pipeline: %s\n", e ? e.localizedDescription.UTF8String : "no main0_gs"); exit(1); }
     id<MTLBuffer> cap = [dev newBufferWithLength:NV * CAPW * 4 options:MTLResourceStorageModeShared]; memset(cap.contents, 0xa5, cap.length);
@@ -130,8 +130,20 @@ static id<MTLBuffer> capture(id<MTLLibrary> lib) {   // main0_gs's records of ev
     EXPECT("capture: no GPU error", 0, cb.error != nil);
     return cap;
 }
-int main(void) { @autoreleasepool {
+int main(int argc, char **argv) { @autoreleasepool {
     dev = MTLCreateSystemDefaultDevice(); q = [dev newCommandQueue]; g_keep = [NSMutableArray array]; NSError *e = nil;
+    if (argc == 2) {
+        id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&e];
+        if (!lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
+        id<MTLBuffer> result = capture(lib, NO);
+        const uint32_t *words = result.contents;
+        for (int v = 0; v < NV; v++) for (int k = 0; k < CAPW; k++) {
+            uint32_t expected = k == 0 ? 0x3f000000u : k == 3 || k == 4 || (k >= 19 && k % 4 == 3) ? 0x3f800000u : 0u;
+            EXPECT("Direct capture word", expected, words[v * CAPW + k]);
+        }
+        printf("Direct capture: %d checks, %d failed\n", checks, failed);
+        return failed != 0;
+    }
     char tmp[] = "/tmp/t_vs_unit.XXXXXX"; if (!mkdtemp(tmp)) return 1;
     NSString *dir = @(tmp);
     if (![k_vs writeToFile:[dir stringByAppendingPathComponent:@"v.metal"] atomically:NO encoding:NSUTF8StringEncoding error:nil] ||
@@ -187,7 +199,7 @@ int main(void) { @autoreleasepool {
     }
     pair(pipe_of(ab, @"main0", PLAIN), pipe_of(cbl, @"main0", PLAIN), &covered, &passed, &same);   // the control: another depth
     checks++; if (covered - passed < covered / 20 || same) { fprintf(stderr, "control: %d of %d pixels pass with another depth line (same image: %d): the comparison does not tell depths apart\n", passed, covered, same); failed++; }   // a unit in the last place of 0.5 moves the depth of about four pixels in ten
-    id<MTLBuffer> ca = capture(ab), cu = capture(ub);
+    id<MTLBuffer> ca = capture(ab, YES), cu = capture(ub, YES);
     const uint32_t *wa = ca.contents, *wu = cu.contents; size_t written = 0, differ = 0, far = 0;
     for (size_t i = 0; i < ca.length / 4; i++) {
         written += wu[i] != 0xa5a5a5a5u; differ += wa[i] != wu[i];
@@ -196,7 +208,7 @@ int main(void) { @autoreleasepool {
     EXPECT("main0_gs: every word of every record written", ca.length / 4, written);
     EXPECT("main0_gs: captured words more than 16 units in the last place from the plain source's", 0, far);
     printf("main0_gs: %zu of %zu captured words differ from the plain source's\n", differ, (size_t)(ca.length / 4));
-    id<MTLBuffer> sa = capture(sab), su = capture(sub), sx = capture(sxb);   // compiled strict: the same words, and the control's other ones
+    id<MTLBuffer> sa = capture(sab, YES), su = capture(sub, YES), sx = capture(sxb, YES);   // compiled strict: the same words, and the control's other ones
     const uint32_t *ws = sa.contents, *wt = su.contents, *wx = sx.contents; size_t sdiffer = 0, xdiffer = 0;
     for (size_t i = 0; i < sa.length / 4; i++) { sdiffer += ws[i] != wt[i]; xdiffer += ws[i] != wx[i]; }
     EXPECT("main0_gs compiled strict: captured words that differ from the plain source's", 0, sdiffer);

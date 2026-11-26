@@ -194,10 +194,8 @@ class HalfFmaAlias(Alu):
                 with self.subTest(form=form, modifier=modifier):
                     hi = 0x000fe20000000014 | modifier   # the register in the 64-bit slot is R20
                     normal = self.kept(self.R2UR, (hi, lo), srcs=(19, 20, 21))
-                    if modifier == 1 << (78 - 64):
-                        self.assertNotIn('fma(half(', normal)
-                    else:
-                        self.assertIn('fma(half(', normal)
+                    self.assertIn('fma(', normal)
+                    self.assertNotIn('fma(half(', normal)
                     normal_info = self.res
                     mma = self.kept(self.R2UR, (hi, lo | 4), srcs=(19, 20, 21))
                     self.assertEqual(mma, normal)

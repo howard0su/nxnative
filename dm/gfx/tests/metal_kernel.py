@@ -11,14 +11,14 @@ import dmsh_chain   # noqa: E402
 RUNNER = r'''#import <Metal/Metal.h>
 #include <stdio.h>
 #include <stdlib.h>
-// r <metallib> <function> <binding mode> <threads> <threads per group> <words...>
+// r <metallib> <function> <binding mode> <threads> <threads per group> <buffer index> <words...>
 int main(int ac, char **av) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
     id<MTLFunction> f = [l newFunctionWithName:@(av[2])];
     id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:f error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
-    int n = ac - 6, mode = atoi(av[3]); id<MTLBuffer> b = [d newBufferWithLength:4 * (n > 4 ? n : 4) options:MTLResourceStorageModeShared]; memset(b.contents, 0, b.length);
-    for (int i = 0; i < n; i++) ((unsigned *)b.contents)[i] = (unsigned)strtoul(av[6 + i], 0, 16);
+    int n = ac - 7, mode = atoi(av[3]); id<MTLBuffer> b = [d newBufferWithLength:4 * (n > 4 ? n : 4) options:MTLResourceStorageModeShared]; memset(b.contents, 0, b.length);
+    for (int i = 0; i < n; i++) ((unsigned *)b.contents)[i] = (unsigned)strtoul(av[7 + i], 0, 16);
     id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
     [ce setComputePipelineState:ps];
     id<MTLTexture> image = nil;
@@ -144,7 +144,7 @@ int main(int ac, char **av) { @autoreleasepool {
             [ce useResource:msaa usage:MTLResourceUsageRead];
         }
         [ce setBuffer:ab offset:0 atIndex:0]; [ce useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-    } else [ce setBuffer:b offset:0 atIndex:0];
+    } else [ce setBuffer:b offset:0 atIndex:atoi(av[6])];
     [ce dispatchThreads:MTLSizeMake(atoi(av[4]), 1, 1) threadsPerThreadgroup:MTLSizeMake(atoi(av[5]), 1, 1)]; [ce endEncoding]; [c commit]; [c waitUntilCompleted];
     if (c.error) { puts(c.error.description.UTF8String); return 2; }
     if (image) {
@@ -167,7 +167,7 @@ int main(int ac, char **av) { @autoreleasepool {
 '''
 
 
-def run(msl, function, words, threads, per_group=32, argument_buffer=False, texture_fixture=False):
+def run(msl, function, words, threads, per_group=32, argument_buffer=False, texture_fixture=False, buffer_index=0):
     """words (ints) after threads run function of msl; argument_buffer: the function takes them as entry 0 of an argument buffer at index 0, as translated shaders do"""
     with tempfile.TemporaryDirectory() as w:
         w = Path(w); (w / 'k.metal').write_text(msl); (w / 'r.m').write_text(RUNNER)
@@ -175,6 +175,7 @@ def run(msl, function, words, threads, per_group=32, argument_buffer=False, text
         subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(w / 'k.metallib')], check=True, capture_output=True)
         subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
         mode = 3 if texture_fixture else 2 if (argument_buffer and 'cp_c27' in msl) else int(argument_buffer)
-        out = subprocess.run([str(w / 'r'), str(w / 'k.metallib'), function, str(mode), str(threads), str(per_group), *(f'{x:08x}' for x in words)], capture_output=True, text=True)
+        out = subprocess.run([str(w / 'r'), str(w / 'k.metallib'), function, str(mode), str(threads),
+                              str(per_group), str(buffer_index), *(f'{x:08x}' for x in words)], capture_output=True, text=True)
         if out.returncode: raise AssertionError(out.stdout + out.stderr)
         return [int(x, 16) for x in out.stdout.split()]

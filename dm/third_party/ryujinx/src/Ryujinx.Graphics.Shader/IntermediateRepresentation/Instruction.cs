@@ -73,6 +73,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         FindMSBU32,
         Floor,
         FusedMultiplyAdd,
+        HalfAdd,
+        HalfMultiply,
         HalfFusedMultiplyAdd,
         GroupMemoryBarrier,
         ImageLoad,

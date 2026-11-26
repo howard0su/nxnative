@@ -721,11 +721,18 @@ def drv_reads(src):
 
 SAMPLE_ROWS = [(abi.C0_SAMPLE_TABLE, abi.C0_SAMPLE_TABLE + abi.C0_SAMPLE_BYTES), (abi.C0_SAMPLE_INFO, abi.C0_SAMPLE_INFO + abi.C0_ROW)]   # c0: the pixel stage's sample position rows
 
-def unfillable(dr, stage):
+def unfillable(dr, stage, *, nvn2=False):
     bad = []
     for bank, d in dr.items():
         fill = DRV_FILL[int(bank)] + (SAMPLE_ROWS if bank == '0' and stage == 'ps' else []) + ([(SSBO[stage], SSBO[stage] + abi.C0_ROW * abi.C0_SSBO_SLOTS)] if bank == '0' and stage in ('ts', 'ms') else [])
         if bank == '0' and stage == 'cs': fill = fill + [(abi.C0_CS_UBO, abi.C0_CS_UBO + abi.C0_ROW * abi.C0_CS_UBO_SLOTS)]   # compute's uniform address table, which the host fills
+        if bank == '0':
+            if stage == 'cs':
+                dispatch = (abi.C0_DISPATCH, abi.C0_DISPATCH + 12)
+                fill = fill + [dispatch]
+                if nvn2: fill = fill + [(abi.C0_DISPATCH_NVN2, abi.C0_DISPATCH_NVN2 + 12)]
+            else:
+                fill = fill + [(abi.C0_POINT_SIZE, abi.C0_POINT_SIZE + 4), (abi.C0_BASE_INSTANCE, abi.C0_BASE_INSTANCE + 4)]
         # a computed index into c2 reads one of its handle tables, which the replay layer fills whole (nvn_mtl.m DRV2: EA SPORTS FC 27's lights read the separate texture words
         # at 0x168 + 8i to test each light's handle); c0 is filled only in its tables and words above, so a computed index there may read what the replay does not write.
         # The one computed c0 index known is GLSLC's sample position lookup in a pixel shader: a byte of the table at 0x620, at an index made of the sample index (PIXLD.MYINDEX)
