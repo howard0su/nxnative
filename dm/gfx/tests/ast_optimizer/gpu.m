@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 
-static int graphics(id<MTLDevice> device, NSString *directory, BOOL zeroDepth) {
+static int graphics(id<MTLDevice> device, NSString *directory, BOOL zeroDepth, BOOL negativeClipDistance) {
     NSError *error = nil;
     MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
     for (NSString *stage in @[@"vs", @"ps"]) {
@@ -40,13 +40,14 @@ static int graphics(id<MTLDevice> device, NSString *directory, BOOL zeroDepth) {
     const float positions[3][4] = {{-1, -1, -.5f, 1}, {3, -1, -.5f, 1}, {-1, 3, -.5f, 1}};
     [encoder setRenderPipelineState:pipeline];
     [encoder setVertexBytes:positions length:sizeof positions atIndex:0];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:4];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1
+               baseInstance:negativeClipDistance ? 5 : 4];
     [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
     if (command.error) { fprintf(stderr, "%s\n", command.error.description.UTF8String); return 2; }
     uint8_t rgba[4];
     [target getBytes:rgba bytesPerRow:sizeof rgba fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
     printf("direct graphics RGBA: %u %u %u %u\n", rgba[0], rgba[1], rgba[2], rgba[3]);
-    if (zeroDepth) return rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0 || rgba[3] != 0;
+    if (zeroDepth || negativeClipDistance) return rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0 || rgba[3] != 0;
     return rgba[0] != 56 || rgba[1] != 255 || rgba[2] != 128 || rgba[3] != 255;
 }
 
@@ -54,7 +55,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 2 && !(argc == 3 && strcmp(argv[2], "graphics") == 0)) return 2;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) return 77;
-    if (argc == 3) return graphics(device, @(argv[1]), NO) || graphics(device, @(argv[1]), YES);
+    if (argc == 3) return graphics(device, @(argv[1]), NO, NO) || graphics(device, @(argv[1]), NO, YES) ||
+                          graphics(device, @(argv[1]), YES, NO);
     id<MTLCommandQueue> queue = [device newCommandQueue];
     enum { GUARD = 16, WORDS = 64 };
     uint32_t initial[WORDS], expected[WORDS];

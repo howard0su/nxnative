@@ -105,6 +105,13 @@ static class Program
             Operand dividend = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(10));
             Operand divisor = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(11));
             main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(39), main.FPModulo(dividend, divisor));
+            Operand zero = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(40));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(40), main.FindLSB(zero));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(41), main.FindLSB(unsigned));
+            Operand swapped = main.AtomicCompareAndSwap(StorageKind.StorageBuffer, 1, Const(0), Const(42), Const(42), Const(123));
+            Operand notSwapped = main.AtomicCompareAndSwap(StorageKind.StorageBuffer, 1, Const(0), Const(42), Const(42), Const(456));
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(43), swapped);
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(44), notSwapped);
         }
         main.Return();
 
@@ -271,6 +278,8 @@ static class Program
             Operand instancePair = main.ISubtract(main.IAdd(instance, baseInstance), ballot);
             main.Store(StorageKind.Output, IoVariable.UserDefined, null, Const(0), Const(0), main.IConvertS32ToFP32(instancePair));
             main.Store(StorageKind.Output, IoVariable.PointSize, null, ConstF(1f));
+            Operand clip = main.ConditionalSelect(main.ICompareEqual(baseInstance, Const(4)), ConstF(1f), ConstF(-1f));
+            main.Store(StorageKind.Output, IoVariable.ClipDistance, null, Const(7), clip);
         }
         else
         {
@@ -282,7 +291,8 @@ static class Program
             main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(1), unwrittenComponent);
             main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(2), unwrittenVarying);
             Operand lane = main.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
-            Operand activeLane = main.ICompareLessUnsigned(lane, Const(32));
+            Operand mask = main.Load(StorageKind.Input, IoVariable.SubgroupLtMask, null, Const(0));
+            Operand activeLane = main.ICompareEqual(lane, main.BitCount(mask));
             Operand helper = main.Load(StorageKind.Input, IoVariable.ThreadKill);
             Operand bary = main.Load(StorageKind.Input, IoVariable.BaryCoord, null, Const(0));
             main.Store(StorageKind.Output, IoVariable.FragmentOutputColor, null, Const(0), Const(2),

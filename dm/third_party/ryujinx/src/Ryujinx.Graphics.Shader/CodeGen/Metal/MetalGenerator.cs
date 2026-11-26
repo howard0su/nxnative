@@ -32,6 +32,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _swizzleAdd;
         private bool _boundedRead;
         private readonly SortedSet<string> _boundedAtomics = new();
+        private bool _storageCas;
         private readonly SortedSet<string> _imageAdds = new();
         private readonly HashSet<int> _atomicImages = new();
         private readonly SortedDictionary<string, string> _preciseArithmetic = new(StringComparer.Ordinal);
@@ -130,6 +131,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("{");
                 output.AppendLine("    if (as_type<uint>(index) + before >= total) return 0u;");
                 output.AppendLine($"    return atomic_fetch_{atomic}_explicit((device atomic_uint*)&words[index], value, memory_order_relaxed);");
+                output.AppendLine("}");
+            }
+            if (_storageCas)
+            {
+                output.AppendLine("inline uint dm_storage_cas(device uint* word, uint expected, uint value)");
+                output.AppendLine("{");
+                output.AppendLine("    uint old = expected;");
+                output.AppendLine("    while (!atomic_compare_exchange_weak_explicit((device atomic_uint*)word, &old, value, memory_order_relaxed, memory_order_relaxed) && old == expected) {}");
+                output.AppendLine("    return old;");
                 output.AppendLine("}");
             }
 
@@ -301,14 +311,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         }
 
         private static MetalInterfaceField[] InterfaceFields(SortedDictionary<string, (AggregateType Type, string Attribute)> fields) =>
-            fields.Select(f => new MetalInterfaceField(f.Key, TypeName(f.Value.Type), f.Value.Attribute)).ToArray();
+            fields.Select(f => new MetalInterfaceField(f.Key,
+                f.Value.Attribute == "clip_distance" ? "float[8]" : TypeName(f.Value.Type), f.Value.Attribute)).ToArray();
 
         private static void EmitInterface(StringBuilder output, string name, MetalInterfaceField[] fields)
         {
             output.AppendLine($"struct {name}\n{{");
             foreach (var (field, type, attribute) in fields)
             {
-                output.AppendLine($"    {type} {field} [[{attribute}]];");
+                output.AppendLine(attribute == "clip_distance" ? $"    float {field} [[clip_distance]] [8];" : $"    {type} {field} [[{attribute}]];");
             }
             output.AppendLine("};");
         }
@@ -416,7 +427,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.Call:
                     Line(depth, $"{Call(op).Item1};");
                     break;
-                case Instruction.AtomicAdd or Instruction.AtomicOr or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32 when op.StorageKind == StorageKind.StorageBuffer:
+                case Instruction.AtomicAdd or Instruction.AtomicOr or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32 or Instruction.AtomicCompareAndSwap when op.StorageKind == StorageKind.StorageBuffer:
                     Line(depth, $"{StorageAtomic(op)};");
                     break;
                 case Instruction.ImageStore:
@@ -494,7 +505,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (inst == Instruction.ImageAtomic) return ImageAtomic((AstTextureOperation)op);
             if (inst == Instruction.Load) return Load(op);
             if (inst == Instruction.Call) return Call(op);
-            if ((inst is Instruction.AtomicAdd or Instruction.AtomicOr or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32) && op.StorageKind == StorageKind.StorageBuffer)
+            if ((inst is Instruction.AtomicAdd or Instruction.AtomicOr or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32 or Instruction.AtomicCompareAndSwap) && op.StorageKind == StorageKind.StorageBuffer)
             {
                 return (StorageAtomic(op), AggregateType.U32);
             }
@@ -573,6 +584,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.BitfieldExtractS32 or Instruction.BitfieldExtractU32 => $"extract_bits({Arg(0)}, {Unsigned(1)}, {Unsigned(2)})",
                 Instruction.BitfieldInsert => $"as_type<int>(insert_bits({Unsigned(0)}, {Unsigned(1)}, {Unsigned(2)}, {Unsigned(3)}))",
                 Instruction.BitfieldReverse => $"as_type<int>(reverse_bits({Unsigned(0)}))",
+                Instruction.FindLSB => $"select(int(ctz({Arg(0)})), -1, {Arg(0)} == 0)",
                 Instruction.FindMSBU32 => $"(31 - int(clz({Arg(0)})))",
                 Instruction.BitCount => $"int(popcount({Unsigned(0)}))",
                 // Metal vertex functions use the same one-lane model as the legacy backend.
@@ -616,6 +628,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 _laneId = true;
                 return ("ctx.lane", AggregateType.U32);
             }
+            if (Stage != ShaderStage.Vertex && op.StorageKind == StorageKind.Input && op.SourcesCount == 2 &&
+                (IoVariable)Constant(op.GetSource(0)) == IoVariable.SubgroupLtMask)
+            {
+                if (Constant(op.GetSource(1)) != 0) throw Unsupported("subgroup mask above lane 31");
+                _laneId = true;
+                return ("((1u << ctx.lane) - 1u)", AggregateType.U32);
+            }
             if (op.StorageKind is StorageKind.Input or StorageKind.Output && Stage != ShaderStage.Compute)
             {
                 return StageIo(op, op.StorageKind == StorageKind.Output);
@@ -633,10 +652,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         case IoVariable.CtaId:
                             _groupId = true;
                             return ($"ctx.gid[{As(op.GetSource(1), AggregateType.S32)}]", AggregateType.U32);
-                        case IoVariable.SubgroupLtMask:
-                            if (Constant(op.GetSource(1)) != 0) throw Unsupported("subgroup mask above lane 31");
-                            _laneId = true;
-                            return ("((1u << ctx.lane) - 1u)", AggregateType.U32);
                     }
                 }
                 throw Unsupported($"compute input {input}");
@@ -776,6 +791,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         ("position", "position", AggregateType.FP32 | AggregateType.Vector4),
                     (ShaderStage.Vertex, true, IoVariable.PointSize, 1) =>
                         ("pointSize", "point_size", AggregateType.FP32),
+                    (ShaderStage.Vertex, true, IoVariable.ClipDistance, 2) =>
+                        ("clipDistance", "clip_distance", AggregateType.FP32 | AggregateType.Array),
                     (ShaderStage.Fragment, true, IoVariable.FragmentOutputDepth, 1) =>
                         ("depth", "depth(any)", AggregateType.FP32),
                     (ShaderStage.Fragment, false, IoVariable.FrontFacing, 1) =>
@@ -1089,6 +1106,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private string StorageAtomic(AstOperation op)
         {
+            if (op.Inst == Instruction.AtomicCompareAndSwap)
+            {
+                (string words, string offset, int slot) = Storage(op, 5);
+                _storageCas = true;
+                string compare = As(op.GetSource(3), AggregateType.U32);
+                string replacement = As(op.GetSource(4), AggregateType.U32);
+                string call = $"dm_storage_cas(&{words}[{offset}], {compare}, {replacement})";
+                return StorageBounds(slot) is { } limits
+                    ? $"(as_type<uint>({offset}) + {limits.Before} < {limits.Total} ? {call} : 0u)"
+                    : call;
+            }
+
             string atomic = op.Inst switch
             {
                 Instruction.AtomicAdd => "add",

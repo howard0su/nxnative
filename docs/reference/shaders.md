@@ -2655,6 +2655,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** the Metal fixture samples the table and its dummy entry; Welcome Tour fragment `026a75c494cfcfb1` compiles to a Mac metallib with decoded bindings.
 - **Found on:** [Nintendo Switch 2 Welcome Tour](../../dm/games/040057C02159A000/README.md#rendering-and-memory).
 
+### Clip distances, bit scans and storage compare-and-swap in direct Metal
+
+- **Symptom:** strict Metal translation rejects vertex `ClipDistance`, fragment `SubgroupLtMask`, `FindLSB` or storage `AtomicCompareAndSwap`. A rejected pixel shader also prevents the paired vertex shader from determining its required varyings.
+- **Cause:** the operations survived into structured IR but had no direct lowering for these stages or storage accesses.
+- **Fix:** emit a native eight-element clip-distance output, derive the low-lane mask from the fragment SIMD lane index as in compute, and give the bit scan its required `-1` result for zero. Storage compare-and-swap retries only spurious failures, returns the previous word, and skips out-of-bounds accesses where the binding is bounded.
+- **Check:** the Metal raster fixture verifies that a negative clip distance rejects a triangle and that the fragment mask population matches the lane ID. The compute fixture checks both bit-scan cases and successful and unsuccessful swaps.
+- **Found on:** [The Legend of Zelda: Echoes of Wisdom](../../dm/games/01008CF01BAAC000/README.md#rendering-and-shaders).
+
 ### The NDVE movie network by the host
 
 - **Symptom:** a Switch 2 game's movies and the title behind them run below 60 fps on a Mac with a smaller GPU, and the GPU profile (`DM_NVN_GPUPROF`) shows almost all of the frame in a dozen compute dispatches of `nn::ndve`'s movie network: Ocarina of Time's title at about 24 fps and 38 ms of GPU a frame on an M1 Pro with 16 GPU cores, 24.8 ms on an M1 Max ([issue 1375](https://github.com/seedds/nxnative/issues/1375)), 18.9 ms of compute on an M4 with 8 ([HMMA chains keep their matrices in the SIMD-group](#hmma-chains-keep-their-matrices-in-the-simd-group)); 11-14 ms of the 16.7 on an M6, an M4 Pro or an M5 Max.
