@@ -2081,6 +2081,13 @@ Direct Metal emits `main0_u` from the same structured shader body as `main0` and
 - **Found on:** [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md): 2 LDS and 2 STS with a register in its 16,888 shaders, all in the Lighting compute shaders; `d5bc99ffd183fa20` bounds its register by the element count (0x20) before `[R2 * 8]`. [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md): 921 accesses with stride 1, 68 with 2 and 3,312 with 3, among its 131,426 shaders; `2118ab534fac88c6`'s histogram increments `[R3 * 4]`. [Mario Kart World](../../dm/games/0400C3F00006E000/README.md): its froxel shaders (`03923de3c507135e` and 35 variants) keep a float4 a thread at `[R * 16 + 0x500]`; unscaled, pull request #1151 reports the race picture in rainbow bands by depth slice. The stride is not the access size there: `f94552a2a2bff505` stores 8 bytes at `[R9 * 16]` and 4 at `[R9 * 16 + 8]`.
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_ampere_mem.py` (`Shared`: each stride, on 4, 8 and 16-byte stores in the games' encodings).
 
+### NVN2 compute private memory past 4 KiB
+
+- **Symptom:** an ordinary NVN2 compute shader can read or write past its translated per-thread local array. The terrain kernel `63c503a42355558a` stores with `STL` at PC `0x7b40` and loads with `LDL` at `0x7b90`, both at byte offset 4,688, past the 4,096-byte array.
+- **Cause:** the builder passed the compute threadgroup size and shared memory but omitted the private-memory byte count at control offset `+0x68`. The translator used its 4 KiB default.
+- **Fix:** pass the nonzero byte count when building an ordinary NVN2 compute job. Zero or absent metadata retains the old fallback. Mesh, task, NVN1 and ray-tracing jobs keep their existing inputs.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders), whose terrain kernel declares 4,752 bytes.
+
 ### Compute shared memory past 32 KB
 
 - **Symptom:** `[RED] failed to create compute pipeline: Threadgroup memory size (49152) exceeds the maximum threadgroup memory allowed (32768)`, thousands a run; the dispatch is skipped. Once moved to device memory: with more than 512 workgroups in a dispatch, or an indirect one, workgroups found other workgroups' data in their shared memory (no game seen doing so).

@@ -587,6 +587,8 @@ def job_for(key, name, rec, w):
             push = [4 * words for words in rec[ci + 0xa9:ci + 0xb1]]
             extra['nvn2_cs'] = [*rec[ci + 0xb1:ci + 0xb4], struct.unpack_from('<H', rec, ci + 0xba)[0],
                                 push[0], *rec[ci + 0xb4:ci + 0xb6], *push[1:]]
+            local_bytes, = struct.unpack_from('<I', rec, ci + 0x68)
+            if local_bytes: extra['compute_local_bytes'] = local_bytes
         if stage in ('ts', 'ms'):
             # A task or mesh shader: translated as compute, its SPH taken off and its stage memory in shared memory, then wrapped as the Metal stage function (dmsh_meshstage.py).
             # Graphics stages' c[0] and c[2] tables stay: the translator reads their addresses out of the code as for a vertex shader

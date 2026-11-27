@@ -355,6 +355,24 @@ class MetalCodeGen(unittest.TestCase):
             self.assertEqual(metal_kernel.run(source, 'main0', [0, 0x40000000], 1, argument_buffer=True),
                              [0x3fe00000, 0x40000000])
 
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_compute_private_memory_above_default_size(self):
+        import metal_kernel
+
+        stl = (0x000fe20000100800, 0x00125006ff007387)  # STL.32 [RZ + 0x1250], R6.
+        ldl = (0x000ea80000100800, 0x00125000ff077983)  # LDL.32 R7, [RZ + 0x1250].
+        stg = (0x000fe20000000900, 0x0000000708ff7986)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (
+                ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.HalfRed.LDG_R6,
+                *map(ampere.waiting, (stl, ldl, stg)), ampere.EXIT), compute_local_bytes=4752)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            self.assertIn('local0[1188]', source)
+            self.assertEqual(metal_kernel.run(source, 'main0', [0, 0x12345678], 1, argument_buffer=True),
+                             [0x12345678, 0x12345678])
+
     def test_compute_vote_modes(self):
         for mode, builtins in enumerate((('simd_all',), ('simd_any',), ('simd_all', 'simd_any'))):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:

@@ -91,6 +91,19 @@ class RtCompile(unittest.TestCase):
                     self.assertEqual(Path(job['code']).read_bytes(), code[:0x80])
                     self.assertEqual(c1, b'constant data')
 
+    def test_ordinary_nvn2_compute_job_reads_private_memory_size(self):
+        env = lift('job_for', dmsh_ampere=dmsh_ampere, struct=struct, os=os,
+                   FACTS={}, NVN2_STAGE_INDEX={})
+        with tempfile.TemporaryDirectory() as work:
+            control = bytearray(0xc0)
+            struct.pack_into('<II', control, 0, 0x98761234, 0xc9)
+            struct.pack_into('<II', control, 0x64, 1536, 4752)
+            job, _ = env['job_for']('compute', 'cs_lib.bin', bytes(0x38) + control, work)
+            self.assertEqual(job['compute_local_bytes'], 4752)
+            struct.pack_into('<I', control, 0x68, 0)
+            job, _ = env['job_for']('compute', 'cs_lib.bin', bytes(0x38) + control, work)
+            self.assertNotIn('compute_local_bytes', job)
+
     def test_ordinary_job_still_rejects_nvn2_rt_stage_when_present(self):
         env = lift('job_for', dmsh_ampere=dmsh_ampere)
         for size in (0x57, 0xe0):
