@@ -14,6 +14,7 @@ fails when an op outside those lists differs, and when a KNOWN op matches, so th
 Needs DMSH_TEST_XLATE (the translator) like the other translator tests, and an Apple-silicon Mac. AMPERE_ORIN_ONLY=<ops or families> runs some;
 AMPERE_ORIN_REPORT=<file> writes every op's causes and differing NaN patterns as JSON. Derived ordinary-HFMA2 programs retain the recorded oracle.
 AMPERE_ORIN_BACKEND_REPORT=<file> enables BackendDifferential, which compares both backends on the same Apple GPU and against the original oracle.
+AMPERE_ORIN_GPU_TIMING=1 records warmed, serialized GPU timings in that report; select a small slice with AMPERE_ORIN_ONLY.
 Small synthetic contracts are labelled separately from hardware recordings."""
 import ast
 import collections
@@ -24,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -573,7 +575,11 @@ int main(int argc, char **argv) { @autoreleasepool {
   NSData *in = [NSData dataWithContentsOfFile:@(argv[2])]; if (!in) { fprintf(stderr, "no input\n"); return 1; }
   id<MTLBuffer> b = [d newBufferWithBytes:in.bytes length:in.length options:MTLResourceStorageModeShared];
   id<MTLBuffer> zero = [d newBufferWithLength:65536 options:MTLResourceStorageModeShared];
-  id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  id<MTLCommandQueue> q = [d newCommandQueue];
+  int samples = getenv("DM_AMPERE_TIMING") ? 8 : 0;
+  for (int i = 0; i <= samples; i++) {
+  memcpy(b.contents, in.bytes, in.length);
+  id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
   if (!q || !cb || !ce || !b || !zero) { fprintf(stderr, "Metal objects\n"); return 1; }
   [ce setComputePipelineState:ps];
   for (int i = 0; i < 30; i++) [ce setBuffer:zero offset:0 atIndex:i];
@@ -593,11 +599,20 @@ int main(int argc, char **argv) { @autoreleasepool {
   [ce dispatchThreadgroups:MTLSizeMake(atoi(argv[3]), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
   [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
   if (cb.error) { fprintf(stderr, "gpu: %s\n", cb.error.description.UTF8String); return 1; }
-  [[NSData dataWithBytes:b.contents length:in.length] writeToFile:@(argv[2]) atomically:YES]; return 0; } }
+  if (i) {
+    double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000;
+    if (!(ms > 0)) { fprintf(stderr, "missing GPU timestamp\n"); return 1; }
+    printf("%.9f\n", ms);
+  }
+  }
+  if (![[NSData dataWithBytes:b.contents length:in.length] writeToFile:@(argv[2]) atomically:YES]) {
+    fprintf(stderr, "cannot write GPU readback\n"); return 1;
+  }
+  return 0; } }
 '''
 
 
-def run_op(o, work, runner, steps, xc, env, *, direct=False):
+def run_op(o, work, runner, steps, xc, env, *, direct=False, timings=None):
     """('ok', metal rows) or (stage that failed, its message)"""
     import array
     import dmsh_geometry
@@ -641,6 +656,10 @@ def run_op(o, work, runner, steps, xc, env, *, direct=False):
     io = array.array('I', [0xcdcdcdcd]) * (groups * 32 * w)
     for c, row in enumerate(o['rows_in']):
         io[c * w:c * w + len(row)] = array.array('I', row)
+    if timings is not None:
+        # Repeat whole threadgroups so lane inputs and intra-group dependencies stay unchanged.
+        io *= 32
+        groups *= 32
     (d / 'io.bin').write_bytes(io.tobytes())
     args = [str(runner), str(d / 'k.metallib'), str(d / 'io.bin'), str(groups)]
     if 'cbuf' in o:
@@ -652,11 +671,17 @@ def run_op(o, work, runner, steps, xc, env, *, direct=False):
         struct.pack_into('<I', data, offset, value)
         (d / 'cbuf.bin').write_bytes(data)
         args.append(str(d / 'cbuf.bin'))
-    r = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    r = subprocess.run(args, capture_output=True, text=True, timeout=120,
+                       env=dict(os.environ, DM_AMPERE_TIMING='1') if timings is not None else os.environ)
     if r.returncode:
         return 'Metal run', r.stderr.strip()[-300:]
     out = array.array('I')
     out.frombytes((d / 'io.bin').read_bytes())
+    if timings is not None:
+        samples = [float(ms) for ms in r.stdout.splitlines()]
+        if len(samples) != 8:
+            return 'Metal timing', f'expected 8 GPU samples, got {len(samples)}'
+        timings.update(gpu_ms_p50=statistics.median(samples), gpu_ms_samples=samples, threadgroups=groups)
     return 'ok', [list(out[c * w + len(o['ins']):(c + 1) * w]) for c in range(len(o['rows_in']))]
 
 
@@ -827,8 +852,10 @@ class BackendDifferential(unittest.TestCase):
         only = set(filter(None, os.environ.get('AMPERE_ORIN_ONLY', '').split(',')))
         ops = [o for o in doc['ops'] if not only or o['name'] in only or o['family'] in only]
         self.assertTrue(ops, 'AMPERE_ORIN_ONLY matched no programs')
+        measure = os.environ.get('AMPERE_ORIN_GPU_TIMING') == '1'
         steps, xc = chain_rewrites()
         results = {}
+        timings = {(o['name'], b): {} for o in ops for b in ('direct', 'legacy')} if measure else {}
         with tempfile.TemporaryDirectory(prefix='ampere_backend_') as tmp:
             work = Path(tmp)
             (work / 'run.m').write_text(RUNNER)
@@ -837,9 +864,10 @@ class BackendDifferential(unittest.TestCase):
                             '-framework', 'Metal', '-framework', 'Foundation', '-o', str(runner)], check=True)
             for backend in ('direct', 'legacy'):
                 (work / backend).mkdir()
-            with concurrent.futures.ThreadPoolExecutor(4) as pool:
-                runs = {(o['name'], b): pool.submit(run_op, o, work / b, runner, steps, xc, os.environ, direct=b == 'direct')
-                        for o in ops for b in ('direct', 'legacy')}
+            with concurrent.futures.ThreadPoolExecutor(1 if measure else 4) as pool:
+                runs = {(o['name'], b): pool.submit(run_op, o, work / b, runner, steps, xc, os.environ,
+                                                    direct=b == 'direct', timings=timings.get((o['name'], b)))
+                        for i, o in enumerate(ops) for b in (('direct', 'legacy') if i % 2 == 0 else ('legacy', 'direct'))}
                 for o in ops:
                     name = o['name']
                     result = results[name] = {'oracle': o.get('oracle', 'recorded Ampere GPU')}
@@ -850,7 +878,7 @@ class BackendDifferential(unittest.TestCase):
                             result[backend] = {'stage': stage, 'message': got}
                         else:
                             output[backend] = got
-                            result[backend] = self.differences(o, o['rows_gpu'], got)
+                            result[backend] = self.differences(o, o['rows_gpu'], got) | timings.get((name, backend), {})
                     if len(output) == 2:
                         result['direct_vs_legacy'] = self.differences(o, output['legacy'], output['direct'])
         Path(os.environ['AMPERE_ORIN_BACKEND_REPORT']).write_text(json.dumps({'device': doc['device'], 'ops': results}, indent=2))
