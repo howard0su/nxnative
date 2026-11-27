@@ -4,6 +4,7 @@ using Ryujinx.Graphics.Shader.Translation;
 using Ryujinx.Graphics.Shader.Translation.Transforms;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -1552,7 +1553,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 return operand.Type switch
                 {
                     OperandType.LocalVariable or OperandType.Argument => LValue(operand),
-                    OperandType.Constant => ($"as_type<int>(0x{unchecked((uint)operand.Value):x8}u)", AggregateType.S32),
+                    OperandType.Constant => (IntLiteral(operand.Value), AggregateType.S32),
                     OperandType.Undefined => ("0", AggregateType.S32),
                     _ => throw Unsupported(operand.Type),
                 };
@@ -1595,11 +1596,26 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
             string Arg(int i) => As(op.GetSource(i), InstructionInfo.GetSrcVarType(op.Inst, i));
             string Binary(string symbol) => $"({Arg(0)} {symbol} {Arg(1)})";
-            string Compare(string symbol) => fp32
-                ? $"(!{IsNan(Arg(0), "uint")} && !{IsNan(Arg(1), "uint")} && {Binary(symbol)})"
-                : Binary(symbol);
+            string Compare(string symbol)
+            {
+                if (!fp32) return Binary(symbol);
+                var guards = new StringBuilder();
+                for (int i = 0; i < 2; i++)
+                {
+                    if (op.GetSource(i) is AstOperand { Type: OperandType.Constant } c)
+                    {
+                        if (float.IsNaN(BitConverter.Int32BitsToSingle(c.Value)))
+                            return "false";
+                    }
+                    else
+                    {
+                        guards.Append('!').Append(IsNan(Arg(i), "uint")).Append(" && ");
+                    }
+                }
+                return $"({guards}{Binary(symbol)})";
+            }
             string Unsigned(int i) => As(op.GetSource(i), AggregateType.U32);
-            string Wrap(string symbol) => $"as_type<int>({As(op.GetSource(0), AggregateType.U32)} {symbol} {As(op.GetSource(1), AggregateType.U32)})";
+            string Wrap(string symbol) => $"as_type<int>({UnsignedBinary(op, symbol)})";
             bool contract = _parameters.HostCapabilities.ReducedPrecision && !op.ForcePrecise;
             string FloatArithmetic(string name, string symbol)
             {
@@ -2672,12 +2688,51 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private string As(IAstNode node, AggregateType target)
         {
+            if (node is AstOperand { Type: OperandType.Constant } constant)
+            {
+                uint bits = unchecked((uint)constant.Value);
+                switch (target)
+                {
+                    case AggregateType.U32:
+                        return $"0x{bits:x}u";
+                    case AggregateType.Bool:
+                        return bits == 0 ? "false" : "true";
+                    case AggregateType.FP32:
+                        float value = BitConverter.Int32BitsToSingle(constant.Value);
+                        if ((bits & 0x7fffffffu) == 0)
+                            return bits == 0 ? "0.0f" : "-0.0f";
+                        if (!float.IsFinite(value) || float.IsSubnormal(value))
+                            return $"as_type<float>(0x{bits:x8}u)";
+                        string literal = value.ToString("R", CultureInfo.InvariantCulture);
+                        return literal.Contains('.') || literal.Contains('E') ? $"{literal}f" : $"{literal}.0f";
+                }
+            }
+            if (node is AstOperand { Type: OperandType.Undefined } && target == AggregateType.FP32)
+                return "0.0f";
+
+            if (target == AggregateType.U32 && node is AstOperation op)
+            {
+                switch (op.Inst)
+                {
+                    case Instruction.Add: return UnsignedBinary(op, "+");
+                    case Instruction.Subtract: return UnsignedBinary(op, "-");
+                    case Instruction.Multiply: return UnsignedBinary(op, "*");
+                    case Instruction.ShiftLeft: return UnsignedBinary(op, "<<");
+                }
+            }
+
             (string expr, AggregateType type) = Expression(node);
             if (target == type) return expr;
             if (target == AggregateType.Bool) return $"(as_type<uint>({expr}) != 0u)";
             if (type == AggregateType.Bool) expr = $"({expr} ? -1 : 0)";
             return $"as_type<{TypeName(target)}>({expr})";
         }
+
+        private string UnsignedBinary(AstOperation op, string symbol) =>
+            $"({As(op.GetSource(0), AggregateType.U32)} {symbol} {As(op.GetSource(1), AggregateType.U32)})";
+
+        private static string IntLiteral(int value) => value == int.MinValue
+            ? "(-2147483647 - 1)" : value.ToString(CultureInfo.InvariantCulture);
 
         private static int Constant(IAstNode node) => node is AstOperand { Type: OperandType.Constant } c ? c.Value : throw Unsupported("dynamic resource or uniform index");
 

@@ -135,7 +135,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return float.IsSubnormal(v.AsFloat()) ? ConstF(0) : v;
             }
 
-            return context.ConditionalSelect(context.FPCompareLess(context.FPAbsolute(v), ConstF(1.17549435e-38f)), ConstF(0), v);
+            return context.ConditionalSelect(
+                context.ICompareEqual(context.BitwiseAnd(v, Const(0x7f800000)), Const(0)),
+                ConstF(0), v);
         }
 
         // Flush denormals for an FP32 comparison: skip flushing one operand when the other is a normal non-zero constant (|c| >= FLT_MIN or ±Inf),
@@ -320,7 +322,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             return context.ConditionalSelect(
-                context.ICompareLessUnsigned(context.BitwiseAnd(value, Const(0x7fffffff)), Const(0x00800000)),
+                context.ICompareEqual(context.BitwiseAnd(value, Const(0x7f800000)), Const(0)),
                 context.BitwiseAnd(value, Const(int.MinValue)), value);
         }
 

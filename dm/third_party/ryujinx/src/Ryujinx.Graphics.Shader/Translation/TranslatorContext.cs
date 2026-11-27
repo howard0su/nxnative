@@ -359,6 +359,10 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                     Optimizer.RunPass(context, hasGlobalWrite);
                     TransformPasses.RunPass(context);
+                    if (!rayTracing)
+                    {
+                        Optimizer.EliminateCommonExpressions(cfg.Blocks, Definitions.Stage);
+                    }
                 }
 
                 funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);

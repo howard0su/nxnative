@@ -8,21 +8,34 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 {
     static class AstOptimizer
     {
-        public static void Optimize(StructuredProgramContext context, bool flattenElseIf = true)
+        public static void Optimize(StructuredProgramContext context, bool flattenElseIf = true, bool inlineLocalMetalExpressions = false)
         {
             AstBlock mainBlock = context.CurrentFunction.MainBlock;
 
             // When debug mode is enabled, we disable expression propagation
             // (this makes comparison with the disassembly easier).
-            if (!context.DebugMode)
+            if (!context.DebugMode || inlineLocalMetalExpressions)
             {
                 AstBlockVisitor visitor = new(mainBlock);
+                var expressionBlocks = new Dictionary<AstOperation, AstBlock>();
+                if (inlineLocalMetalExpressions)
+                {
+                    foreach (IAstNode node in new AstBlockVisitor(mainBlock).Visit())
+                    {
+                        if (node is AstAssignment { Source: AstOperation expression })
+                        {
+                            expressionBlocks.Add(expression, node.Parent);
+                        }
+                    }
+                }
 
                 foreach (IAstNode node in visitor.Visit())
                 {
                     if (node is AstAssignment assignment && assignment.Destination is AstOperand propVar && !propVar.AddressTaken)
                     {
-                        bool isWorthPropagating = propVar.Uses.Count == 1 || IsWorthPropagating(assignment.Source);
+                        bool isWorthPropagating = inlineLocalMetalExpressions
+                            ? IsSingleLocalUse(assignment, propVar, expressionBlocks)
+                            : propVar.Uses.Count == 1 || IsWorthPropagating(assignment.Source);
 
                         if (propVar.Defs.Count == 1 && isWorthPropagating && CanPropagateExpression(assignment.Source))
                         {
@@ -40,6 +53,37 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             }
 
             RemoveEmptyBlocks(mainBlock, flattenElseIf);
+        }
+
+        private static bool IsSingleLocalUse(AstAssignment assignment, AstOperand value, Dictionary<AstOperation, AstBlock> expressionBlocks)
+        {
+            if (value.Uses.Count != 1)
+            {
+                return false;
+            }
+
+            var use = value.Uses.First();
+            AstBlock useBlock = use is AstOperation expression && expressionBlocks.TryGetValue(expression, out AstBlock owner)
+                ? owner : use.Parent;
+            if (use is AstBlock || useBlock != assignment.Parent)
+            {
+                return false;
+            }
+
+            // Uses is a set of users, not occurrences: an operation may read the same value twice.
+            if (use is AstOperation op)
+            {
+                int count = 0;
+                for (int i = 0; i < op.SourcesCount; i++)
+                {
+                    if (op.GetSource(i) == value && ++count > 1)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
         }
 
         // Propagation changes evaluation time. Restrict it to value-only trees

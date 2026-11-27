@@ -161,6 +161,112 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             while (modified);
         }
 
+        private readonly record struct ExpressionKey(
+            Instruction Inst, StorageKind Storage, int Index, int SourcesCount, bool ForcePrecise, bool PreserveHalfRounding,
+            (Operand Local, int Bits) A, (Operand Local, int Bits) B, (Operand Local, int Bits) C, (Operand Local, int Bits) D);
+
+        public static void EliminateCommonExpressions(BasicBlock[] blocks, ShaderStage stage)
+        {
+            var expressions = new Dictionary<ExpressionKey, Operand>();
+            var children = blocks.Where(b => b.ImmediateDominator != b).ToLookup(b => b.ImmediateDominator);
+            var inserted = new List<ExpressionKey>();
+            var work = new Stack<(BasicBlock Block, int Restore)>();
+            work.Push((blocks[0], -1));
+            while (work.TryPop(out var item))
+            {
+                if (item.Restore >= 0)
+                {
+                    for (int i = inserted.Count - 1; i >= item.Restore; i--)
+                    {
+                        expressions.Remove(inserted[i]);
+                    }
+                    inserted.RemoveRange(item.Restore, inserted.Count - item.Restore);
+                    continue;
+                }
+
+                work.Push((item.Block, inserted.Count));
+                foreach (BasicBlock child in children[item.Block])
+                {
+                    work.Push((child, -1));
+                }
+
+                for (LinkedListNode<INode> node = item.Block.Operations.First; node != null;)
+                {
+                    var next = node.Next;
+                    if (node.Value is Operation op && TryGetExpressionKey(op, stage, out var key))
+                    {
+                        if (expressions.TryGetValue(key, out Operand existing))
+                        {
+                            op.TurnIntoCopy(existing);
+                            PropagateCopy(op);
+                            op.SetSource(0, null);
+                            item.Block.Operations.Remove(node);
+                        }
+                        else
+                        {
+                            expressions.Add(key, op.Dest);
+                            inserted.Add(key);
+                        }
+                    }
+                    node = next;
+                }
+            }
+        }
+
+        private static bool TryGetExpressionKey(Operation op, ShaderStage stage, out ExpressionKey key)
+        {
+            key = default;
+            if (op.DestsCount != 1 || op.Dest?.Type != OperandType.LocalVariable || op.SourcesCount is < 1 or > 4)
+            {
+                return false;
+            }
+
+            if (op.Inst == Instruction.Load)
+            {
+                // Only fragment inputs and the host's read-only support buffer are independent of shader memory writes.
+                bool support = op.StorageKind == StorageKind.ConstantBuffer &&
+                    op.GetSource(0).Type == OperandType.Constant && op.GetSource(0).Value == SupportBuffer.Binding;
+                if (!support && (stage != ShaderStage.Fragment || op.StorageKind != StorageKind.Input))
+                {
+                    return false;
+                }
+            }
+            else if (op.StorageKind != StorageKind.None || (op.Inst & Instruction.Mask) is not
+                (Instruction.Add or Instruction.Subtract or Instruction.Multiply or Instruction.Divide or
+                 Instruction.FusedMultiplyAdd or Instruction.Negate or Instruction.Absolute or
+                 Instruction.BitwiseAnd or Instruction.BitwiseOr or Instruction.BitwiseExclusiveOr or Instruction.BitwiseNot or
+                 Instruction.ShiftLeft or Instruction.ShiftRightS32 or Instruction.ShiftRightU32 or
+                 Instruction.CompareEqual or Instruction.CompareNotEqual or
+                 Instruction.CompareLess or Instruction.CompareLessU32 or Instruction.CompareLessOrEqual or Instruction.CompareLessOrEqualU32 or
+                 Instruction.CompareGreater or Instruction.CompareGreaterU32 or Instruction.CompareGreaterOrEqual or Instruction.CompareGreaterOrEqualU32 or
+                 Instruction.LogicalAnd or Instruction.LogicalOr or Instruction.LogicalNot or Instruction.ConditionalSelect))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < op.SourcesCount; i++)
+            {
+                if (op.GetSource(i).Type is not (OperandType.LocalVariable or OperandType.Constant))
+                {
+                    return false;
+                }
+            }
+
+            (Operand Local, int Bits) Source(int i)
+            {
+                if (i >= op.SourcesCount)
+                {
+                    return default;
+                }
+                Operand source = op.GetSource(i);
+                return source.Type == OperandType.Constant ? (null, source.Value) : (source, 0);
+            }
+
+            key = new(op.Inst, op.StorageKind, op.Index, op.SourcesCount, op.ForcePrecise, op.PreserveHalfRounding,
+                Source(0), Source(1), Source(2), Source(3));
+            return true;
+        }
+
         private static void PropagateCopy(Operation copyOp)
         {
             // Propagate copy source operand to all uses of

@@ -7,7 +7,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS)); import dmsh_chain   # noqa: E402  (the chain's MSL version)
-FLUSH = '1.1754943508222875'   # FLT_MIN, the bound under which an operand is flushed
+FLUSH = '& 2139095040'        # exponent mask: zero for zeros and subnormals
 PT, RZ, NEU = 7, 255, 0xd
 SCHED = 0x001f8000fc0007e0     # the scheduling word before each three instructions
 NOP = 0x50b0000000070f00

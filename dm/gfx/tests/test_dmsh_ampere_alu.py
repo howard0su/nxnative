@@ -366,7 +366,7 @@ class CompareFtz(Alu):
     FSETP = (0x000fca0003f1d000, 0x800000141300720b)   # FSETP.NEU.FTZ.AND P0, PT, R19, -R20, PT (the game's guard, there on R35 and -R10)
     FSET = (0x000fe2000381d000, 0x800000141306720a)    # FSET.NEU.FTZ.AND R6, R19, -R20, PT
     FSEL = (0x000fe40000000000, 0x0000001413067208)    # FSEL R6, R19, R20, P0: keeps the predicate
-    FLUSH = '1.1754943508222875'                       # FLT_MIN, the bound under which an operand is flushed
+    FLUSH = '& 2139095040'                            # exponent mask: zero for zeros and subnormals
 
     def test_fsetp_flushes_both_operands(self):
         self.assertEqual(self.kept(self.FSETP, self.FSEL, srcs=(19, 20)).count(self.FLUSH), 2)

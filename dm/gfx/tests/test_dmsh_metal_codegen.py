@@ -221,6 +221,93 @@ class MetalCodeGen(unittest.TestCase):
             self.assertIn('dm_hmma_acc', source)
             self.assertEqual(metal_kernel.run(source, 'main0', [0], 32, argument_buffer=True), [0x46004600])
 
+    def test_shared_fragment_reciprocal_and_directed_multiply(self):
+        import dmsh_chain
+        from test_dmsh_nvn2_buffers import PS_SPH
+
+        def ald(reg, offset):
+            return 0x000fe20000000000, 0x7321 | reg << 16 | 255 << 24 | offset << 40
+
+        def rcp(dst, src):
+            return 0x000fe20000001000, 0x7308 | dst << 16 | src << 32
+
+        def mul(dst, a, b, directed=False):
+            flags = (3 << 14 | 1 << 16) if directed else 0  # .RZ.FTZ
+            return 0x000fe20000400000 | flags, 0x7220 | dst << 16 | a << 24 | b << 32
+
+        for backend in ('metal', 'spirv'):
+            for kind in ('reciprocal', 'ordinary', 'directed'):
+                with self.subTest(backend=backend, kind=kind), tempfile.TemporaryDirectory() as work:
+                    root = Path(work)
+                    if kind == 'reciprocal':
+                        ops = (ald(4, 0x7c), rcp(0, 4))
+                    else:
+                        w, x = ald(4, 0x7c), ald(5, 0x1f0)
+                        v, y = ald(6, 0x7c), ald(7, 0x1f4)
+                        ops = (w, x, mul(5, 5, 4), rcp(0, 4), mul(0, 0, 5, kind == 'directed'),
+                               v, y, mul(7, 7, 6), rcp(1, 6), mul(1, 1, 7, kind == 'directed'))
+                    result = self.translate_code(root, backend, (*map(ampere.waiting, ops), ampere.EXIT),
+                                                 header=PS_SPH, stage='ps', reduced=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    if backend == 'metal':
+                        source = (root / 'metal.metal').read_text()
+                        source = source.split('inline void dm_stage_body(thread DmContext& ctx)\n{', 1)[1].split('\n}', 1)[0]
+                        self.assertEqual(source.count('1.0f / '), 1, source)
+                        self.assertNotIn('as_type<float>(0)', source)
+                        if kind == 'ordinary':
+                            products = re.findall(r'ctx\.stageOut\.color0\[[01]\] = (.*);', source)
+                            self.assertEqual(len(products), 2, source)
+                            self.assertTrue(all(p.count(' * ') == 2 for p in products), source)
+                    else:
+                        result = subprocess.run([dmsh_chain.SPIRV_CROSS, str(root / 'spirv.spv'), '--msl'],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        source = result.stdout
+                        self.assertEqual(source.count('1.0 / '), 1, source)
+                    masks = re.findall(r'2139095040|0x7f800000', source.lower())
+                    if kind == 'directed':
+                        self.assertNotIn('as_type<uint>(as_type<int>(as_type<uint>', source)
+                        self.assertEqual(len(masks), 13, source)
+                        self.assertEqual(source.count('fma('), 2, source)
+                        self.assertNotRegex(source, r'8388608|0x0*800000u')
+                    else:
+                        self.assertFalse(masks, source)
+
+    def test_fragment_compare_skips_nan_checks_for_literals(self):
+        from test_dmsh_nvn2_buffers import PS_SPH
+
+        depth = (0x000fe20000000000, 0x7321 | 19 << 16 | 255 << 24 | 0x78 << 40)
+        hi, _ = ampere.CompareFtz.FSETP
+        compare = hi, 0x000000ff1300720b  # FSETP.NEU.FTZ with zero as the second operand.
+        kill = (0x000fe20000000000, 0x95b)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (*map(ampere.waiting, (depth, compare, kill)), ampere.EXIT),
+                                         header=PS_SPH, stage='ps')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            body = source.split('inline void dm_stage_body(thread DmContext& ctx)\n{', 1)[1]
+            self.assertIn('discard_fragment();', body)
+            self.assertIn('> 0x7f800000u', body)
+            self.assertIn('& 2139095040', body)
+            self.assertNotIn('as_type<uint>(0.0f)', body)
+            self.assertNotIn('1.175494', body)
+
+    def test_fragment_position_shares_render_scale_load(self):
+        from test_dmsh_nvn2_buffers import PS_SPH
+
+        ipa_x = (0x000ee200000e001c, 0x000000ff00007326)
+        ipa_y = (0x000ee200000e001d, 0x000000ff00017326)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (*map(ampere.waiting, (ipa_x, ipa_y)), ampere.EXIT),
+                                         header=PS_SPH, stage='ps', reduced=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            body = source.split('inline void dm_stage_body(thread DmContext& ctx)\n{', 1)[1].split('\n}', 1)[0]
+            self.assertEqual(body.count('ctx.resources->support_buffer['), 1, body)
+            self.assertEqual(body.count(' / '), 2, body)
+
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_double_reciprocal_lowers_before_direct_metal_emission(self):
         import metal_kernel
@@ -608,7 +695,7 @@ kernel void probe(device uint* out [[buffer(0)]]) {
             metal = json.loads((root / 'metal.res.json').read_text())['metal']
             self.assertIn({'name': 'sampleMask', 'type': 'uint', 'attribute': 'sample_mask'}, metal['outputs'])
             source = root / 'metal.metal'
-            self.assertRegex(source.read_text(), r'ctx\.stageOut\.sampleMask = [^;\n]*0x00000005u')
+            self.assertRegex(source.read_text(), r'ctx\.stageOut\.sampleMask = 0x5u')
             compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(source), '-o', str(root / 'out.air')],
                                       capture_output=True, text=True)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)

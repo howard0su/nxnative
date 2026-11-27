@@ -76,7 +76,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 LoopExitCohort.Apply(context.CurrentFunction.MainBlock, callee => callee >= 0 && callee < subgroupFunctions.Length && subgroupFunctions[callee]);
 
                 // nxnative: SPIR-V has no else-if construct; keep nested Else { If } blocks instead of flattening to ElseIf for GLSL syntax.
-                AstOptimizer.Optimize(context, flattenElseIf: targetLanguage != TargetLanguage.Spirv);
+                AstOptimizer.Optimize(context, flattenElseIf: targetLanguage != TargetLanguage.Spirv,
+                    inlineLocalMetalExpressions: targetLanguage == TargetLanguage.Metal);
 
                 context.LeaveFunction();
             }
