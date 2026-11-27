@@ -2647,6 +2647,13 @@ Direct Metal emits `main0_u` from the same structured shader body as `main0` and
 - **Fix:** pass the vector once to `dm_sample_coords`; the helper retains the bitwise NaN test and replaces only NaN lanes with zero.
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders). The generated source is smaller in most inspected cases; this is not evidence that the GPU executes fewer instructions.
 
+### Ampere FMNMX.NAN propagates NaN
+
+- **Symptom:** an Ampere `FMNMX.NAN` selects the numeric operand when only one operand is NaN, in both Direct Metal and legacy.
+- **Cause:** `AFmnmx` decoded the min/max predicate but ignored bit 81, which differs between the recorded ordinary and `.NAN` instructions.
+- **Fix:** when bit 81 is set, select the canonical NVIDIA NaN if either modified operand is NaN. Ordinary FMNMX gets no additional operations.
+- **Found on:** recorded Jetson Orin `fmin_nan` and `fmax_nan` probes. No gameplay impact established.
+
 ### FMNMX and HMNMX2 signed-zero ordering
 
 - **Symptom:** minimum or maximum returns the wrong sign for a zero result. On the recorded Orin inputs, `max(+0, -0)` returns +0 while the translation can return -0. A subsequent reciprocal or sign test can distinguish the results.

@@ -194,6 +194,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // The predicate (87..90) picks the minimum where it holds
             Operand res = FPMinMax(context, APred(context, x, 87, 90), srcA, srcB);
 
+            if (x.Bit(81))
+            {
+                Operand eitherNan = context.BitwiseOr(context.IsNan(srcA), context.IsNan(srcB));
+                res = context.ConditionalSelect(eitherNan, Const(0x7fffffff), res);
+            }
+
             ASet(context, x, res);
         }
 

@@ -13,6 +13,7 @@ fails when an op outside those lists differs, and when a KNOWN op matches, so th
 
 Needs DMSH_TEST_XLATE (the translator) like the other translator tests, and an Apple-silicon Mac. AMPERE_ORIN_ONLY=<ops or families> runs some;
 AMPERE_ORIN_REPORT=<file> writes every op's causes and differing NaN patterns as JSON. Derived ordinary-HFMA2 programs retain the recorded oracle.
+AMPERE_ORIN_BACKEND_REPORT=<file> enables BackendDifferential, which compares both backends on the same Apple GPU and against the original oracle.
 Small synthetic contracts are labelled separately from hardware recordings."""
 import ast
 import collections
@@ -42,7 +43,6 @@ import dmsh_chain  # noqa: E402
 KNOWN = {
     # results that differ
     'i2f_s32_rz': 'I2FP.F32.S32.RZ rounds to nearest (PR #1800 has the fix)',
-    'fmax_nan': 'FMNMX.NAN: a NaN operand gives the other operand, not NaN (PR #1800 has the fix)', 'fmin_nan': '(as fmax_nan)',
     'hmma_16816_f32': 'HMMA.16816.F32: the f32 accumulator does not add the products as the tensor core does (about 1 ULP)',
     # the translator refuses these
     'fdiv_rn': 'FCHK (0x302) is not implemented; its slow path calls the CUDA driver',
@@ -816,6 +816,54 @@ class DirectAgainstAmpere(unittest.TestCase):
                         else:
                             self.assertLess(actual & 0x7fffffff, 0x7f800000, detail)
                             self.assertLessEqual(compare.ulps(expected, actual, 'f'), 2, detail)
+
+
+@unittest.skipUnless(os.environ.get('AMPERE_ORIN_BACKEND_REPORT') and os.environ.get('DMSH_TEST_XLATE'),
+                     'set AMPERE_ORIN_BACKEND_REPORT and DMSH_TEST_XLATE')
+@unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs a Mac with Xcode')
+class BackendDifferential(unittest.TestCase):
+    def test_compare_backends(self):
+        doc = load_fixture()
+        only = set(filter(None, os.environ.get('AMPERE_ORIN_ONLY', '').split(',')))
+        ops = [o for o in doc['ops'] if not only or o['name'] in only or o['family'] in only]
+        self.assertTrue(ops, 'AMPERE_ORIN_ONLY matched no programs')
+        steps, xc = chain_rewrites()
+        results = {}
+        with tempfile.TemporaryDirectory(prefix='ampere_backend_') as tmp:
+            work = Path(tmp)
+            (work / 'run.m').write_text(RUNNER)
+            runner = work / 'run'
+            subprocess.run(['clang', '-fobjc-arc', '-O1', str(work / 'run.m'),
+                            '-framework', 'Metal', '-framework', 'Foundation', '-o', str(runner)], check=True)
+            for backend in ('direct', 'legacy'):
+                (work / backend).mkdir()
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                runs = {(o['name'], b): pool.submit(run_op, o, work / b, runner, steps, xc, os.environ, direct=b == 'direct')
+                        for o in ops for b in ('direct', 'legacy')}
+                for o in ops:
+                    name = o['name']
+                    result = results[name] = {'oracle': o.get('oracle', 'recorded Ampere GPU')}
+                    output = {}
+                    for backend in ('direct', 'legacy'):
+                        stage, got = runs[name, backend].result()
+                        if stage != 'ok':
+                            result[backend] = {'stage': stage, 'message': got}
+                        else:
+                            output[backend] = got
+                            result[backend] = self.differences(o, o['rows_gpu'], got)
+                    if len(output) == 2:
+                        result['direct_vs_legacy'] = self.differences(o, output['legacy'], output['direct'])
+        Path(os.environ['AMPERE_ORIN_BACKEND_REPORT']).write_text(json.dumps({'device': doc['device'], 'ops': results}, indent=2))
+        self.assertTrue(any('direct_vs_legacy' in r for r in results.values()), 'no paired GPU results; see report')
+        self.assertFalse([name for name, r in results.items() if ('stage' in r['direct']) != ('stage' in r['legacy'])],
+                         'only one backend produced GPU output; see report')
+
+    def differences(self, op, expected, actual):
+        for a, b in zip(expected, actual, strict=True):
+            self.assertEqual(len(a), len(op['outs']))
+            self.assertEqual(len(a), len(b))
+        causes, lanes, worst, examples = compare.classify(op, op['rows_in'], expected, actual)
+        return {'lanes': lanes, 'causes': dict(causes), 'worst_ulp': worst, 'examples': examples}
 
 
 class NaNClassification(unittest.TestCase):
