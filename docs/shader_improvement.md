@@ -39,6 +39,8 @@ The readable-tile gap affected Ocarina's first-save route, not just archive coun
 
 ## Implementation todos
 
+Direct Metal emits portable MSL that preserves the guest instruction semantics. Leave GPU-specific instruction selection, scheduling, and register allocation to Apple's Metal compiler; do not infer the deployment GPU from the build host. The Mac compatibility target is M1 through M6. Compile the same shaders offline for available deployment targets, and report real-GPU correctness and performance separately by device. An offline compile is not a hardware result, and M1 timings do not establish performance on later chips.
+
 ### First priority: native half on Metal, FP32 compatibility on SPIR-V
 
 1. **Keep the precision policy backend-owned.** SPIR-V keeps FP16-to-FP32 compatibility lowering; Direct Metal emits native half for eligible Ampere `HADD2`, `HMUL2`, and `HFMA2`/`HFMA2.MMA`. Preserve mixed-width `.F32` semantics, packing and rounding boundaries, and modifiers. Maxwell native-half coverage is still open. Keep the GPU FMA check (`0x46dd` native vs. `0x46de` via FP32) so the precision difference is intentional and observable.
