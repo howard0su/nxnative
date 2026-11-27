@@ -373,6 +373,51 @@ class MetalCodeGen(unittest.TestCase):
             self.assertEqual(metal_kernel.run(source, 'main0', [0, 0x12345678], 1, argument_buffer=True),
                              [0x12345678, 0x12345678])
 
+    def test_bounded_four_word_load_shares_bounds_without_a_branch(self):
+        from test_dmsh_raw_last import sts
+        from test_dmsh_storage_bounds import LDG_R8_R5_UR4
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            hi, lo = LDG_R8_R5_UR4
+            load = ((hi & ~(7 << 9)) | 6 << 9, lo)
+            result = self.translate_code(root, 'metal', (
+                ampere.ULDC_SB0, ampere.s2r_tid(5), ampere.waiting(load),
+                *(ampere.waiting(sts(8 + i, 4 * i)) for i in range(4)), ampere.EXIT),
+                shared=0x1000)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            start = source.index('inline uint4 dm_storage_read4(')
+            end = source.index('\n}', start) + 2
+            helper = source[start:end]
+            self.assertNotRegex(helper, r'\bif\b|\?')
+            self.assertRegex(source, r'uint4 dm_words_\w+ = dm_storage_read4\(')
+
+            if sys.platform == 'darwin' and shutil.which('xcrun'):
+                import metal_kernel
+
+                kernel = '#include <metal_stdlib>\nusing namespace metal;\n' + helper + '''
+kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_grid]])
+{
+    device uint* item = data + 11 * tid;
+    uint4 loaded = dm_storage_read4(item + 4, item[0], item[1], item[2]);
+    for (uint lane = 0u; lane < 4u; ++lane)
+        item[7 + lane] = loaded[lane];
+}
+'''
+                cases = [
+                    (0, 0, 4, [11, 22, 33, 44]),
+                    (1, 0, 3, [11, 22, 33, 0]),
+                    (8, 1, 4, [33, 0, 0, 0]),
+                    (0xfffffff9, 0, 3, [0, 0, 11, 22]),
+                    (0, 0, 0, [0, 0, 0, 0]),
+                ]
+                data = [word for offset, before, total, _ in cases
+                        for word in (offset, before, total, 0, 11, 22, 33, 44, 0, 0, 0)]
+                output = metal_kernel.run(kernel, 'k', data, len(cases))
+                for i, (_, _, _, expected) in enumerate(cases):
+                    self.assertEqual(output[11 * i + 7:11 * (i + 1)], expected)
+
     def test_compute_vote_modes(self):
         for mode, builtins in enumerate((('simd_all',), ('simd_any',), ('simd_all', 'simd_any'))):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:

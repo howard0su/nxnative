@@ -1934,6 +1934,14 @@ Direct Metal emits `main0_u` from the same structured shader body as `main0` and
 - **Found on:** [Splatoon Raiders](../../dm/games/0400380020056000/README.md#rendering): 4,558 of its 27,155 shaders change. On an M1 in the opening dialogue scene, the lit pass's median GPU time went from 70.2 to 15.6 ms and the frame's from 91.5 to 30.1 ms (`DM_NVN_GPUPROF=every:60`, 15 and 35 profiled frames in the scene); the 40 shaders that did not build before are the only ones that fail.
 - **Check:** `python3 dm/gfx/tests/test_dmsh_wide.py`.
 
+### Repeated bounds on four adjacent Direct Metal storage reads
+
+- **Symptom:** Direct Metal emits four separate bounded reads for consecutive words in a hot fragment shader, each computing its own shifted byte offset and bounds.
+- **Cause:** `GlobalToStorage` represents the words as individual loads. Direct Metal emitted the scalar guard independently even when the four loads used one byte base and one binding.
+- **Fix:** `MetalGenerator.TryBoundedRead4` groups four adjacent assignments with byte offsets 0, 4, 8 and 12 from one stable local. `dm_storage_read4` shares the word base and bounds arithmetic, corrects the carry from 32-bit byte-address wraparound, and selects a safe index and zero for each invalid lane. It adds no control-flow branch and makes no wider memory access.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game), including fragments `1e4d2630d24846d0` and `2a712d1a62f11442`.
+- **Check:** `test_dmsh_metal_codegen.py` decodes an Ampere 128-bit load, checks the emitted helper, and exercises full and partial bounds, an empty binding and byte-address wraparound on Metal.
+
 ### Device loads from read-only storage buffers
 
 - **Symptom:** fragment shaders spend GPU time on device loads from storage buffers whose addresses are uniform across the draw.

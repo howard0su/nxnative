@@ -56,6 +56,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _laneId;
         private bool _swizzleAdd;
         private bool _boundedRead;
+        private bool _boundedRead4;
         private readonly SortedSet<string> _boundedAtomics = new();
         private readonly SortedSet<string> _casSpaces = new();
         private readonly SortedSet<int> _rawVectorWidths = new();
@@ -343,6 +344,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("    bool valid = as_type<uint>(index) + before < total;");
                 output.AppendLine("    uint word = words[select(0, index, valid)];");
                 output.AppendLine("    return select(0u, word, valid);");
+                output.AppendLine("}");
+            }
+            if (_boundedRead4)
+            {
+                output.AppendLine("inline uint4 dm_storage_read4(device const uint* words, uint byteOffset, uint before, uint total)");
+                output.AppendLine("{");
+                output.AppendLine("    uint first = byteOffset >> 2;");
+                output.AppendLine("    uint4 lanes = uint4(0u, 1u, 2u, 3u);");
+                output.AppendLine("    uint4 wide = first + lanes;");
+                output.AppendLine("    uint4 index = wide & 0x3fffffffu;");
+                // Byte offsets wrap before the shift; subtract the carry in word units.
+                output.AppendLine("    bool4 valid = ((first + before) + lanes - (wide & 0x40000000u)) < total;");
+                output.AppendLine("    uint4 safe = select(uint4(0), index, valid);");
+                output.AppendLine("    uint4 loaded = uint4(words[safe.x], words[safe.y], words[safe.z], words[safe.w]);");
+                output.AppendLine("    return select(uint4(0), loaded, valid);");
                 output.AppendLine("}");
             }
             foreach (string atomic in _boundedAtomics)
@@ -1363,13 +1379,33 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private void Block(AstBlock block, int depth)
         {
+            string read4 = null;
+            int lane = 4;
             foreach (IAstNode node in block)
             {
                 switch (node)
                 {
                     case AstAssignment assignment:
                         var (name, type) = LValue(assignment.Destination);
-                        Line(depth, $"{name} = {As(assignment.Source, type)};");
+                        if (lane == 4 && TryBoundedRead4(assignment) is { } call)
+                        {
+                            read4 = $"dm_words_{name}";
+                            Line(depth, "{");
+                            Line(depth + 1, $"uint4 {read4} = {call};");
+                            lane = 0;
+                        }
+                        if (lane < 4)
+                        {
+                            string word = $"{read4}[{lane++}]";
+                            Line(depth + 1, type == AggregateType.U32
+                                ? $"{name} = {word};" : $"{name} = as_type<{TypeName(type)}>({word});");
+                            if (lane == 4)
+                                Line(depth, "}");
+                        }
+                        else
+                        {
+                            Line(depth, $"{name} = {As(assignment.Source, type)};");
+                        }
                         if (Stage == ShaderStage.Fragment && depth == 1 && _function == _functions[0] &&
                             assignment.Destination is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } tileLocal &&
                             tileLocal.Defs.Count == 1)
@@ -1424,6 +1460,46 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         throw Unsupported(node.GetType().Name);
                 }
             }
+        }
+
+        private string TryBoundedRead4(AstAssignment first)
+        {
+            static AstOperation Load(AstAssignment assignment) =>
+                assignment.Destination is AstOperand
+                    { Type: OperandType.LocalVariable, AddressTaken: false,
+                      VarType: AggregateType.U32 or AggregateType.S32 or AggregateType.FP32 } &&
+                assignment.Source is AstOperation { Inst: Instruction.Load, StorageKind: StorageKind.StorageBuffer, SourcesCount: 3 } load &&
+                load.GetSource(1) is AstOperand { Type: OperandType.Constant, Value: 0 } ? load : null;
+
+            static IAstNode ByteOffset(AstOperation load) =>
+                load?.GetSource(2) is AstOperation { Inst: Instruction.ShiftRightU32 } shift &&
+                shift.GetSource(1) is AstOperand { Type: OperandType.Constant, Value: 2 } ? shift.GetSource(0) : null;
+
+            AstOperation head = Load(first);
+            if (ByteOffset(head) is not AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } offset ||
+                head.GetSource(0) is not AstOperand { Type: OperandType.Constant } binding ||
+                !_parameters.Properties.BoundedStorageBuffers.ContainsKey(binding.Value))
+                return null;
+
+            var node = first.LLNode;
+            for (int i = 1; i < 4; i++)
+            {
+                if (((AstAssignment)node.Value).Destination == offset || node.Next?.Value is not AstAssignment next)
+                    return null;
+                node = node.Next;
+
+                AstOperation load = Load(next);
+                if (ByteOffset(load) is not AstOperation { Inst: Instruction.Add } add ||
+                    add.GetSource(0) != offset ||
+                    add.GetSource(1) is not AstOperand { Type: OperandType.Constant } delta || delta.Value != i * 4 ||
+                    load.GetSource(0) is not AstOperand { Type: OperandType.Constant } other || other.Value != binding.Value)
+                    return null;
+            }
+
+            var (buffer, _, _) = Storage(head, 3);
+            var (before, total) = StorageBounds(binding.Value).Value;
+            _boundedRead4 = true;
+            return $"dm_storage_read4({buffer}, {As(offset, AggregateType.U32)}, {before}, {total})";
         }
 
         private bool IsViewportUniform(IAstNode value)
