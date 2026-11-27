@@ -131,7 +131,7 @@ def tool_fingerprint():
     if METAL_DIRECT:
         return ('direct-metal\0' + open(dmsh_chain.LOCK).read() + '\0options\0' + dmsh_chain.options() +
                 '\0xlate\0' + dmsh_chain.xlate_source_sha() + '\0mac\0' + MAC_RECORD +
-                '\0ios\0' + (ios_metal.RECORD if IOSOUT else '') + '\0metal\0' + METAL_FP)
+                '\0ios\0' + (ios_metal.RECORD + f'\0pull={IOS_PULL}' if IOSOUT else '') + '\0metal\0' + METAL_FP)
     sc = subprocess.run([SPIRV_CROSS, '--version'], capture_output=True, text=True, timeout=30)
     return ('lock\0' + open(dmsh_chain.LOCK).read() + '\0options\0' + dmsh_chain.options() +
             '\0xlate\0' + dmsh_chain.xlate_source_sha() + '\0spirv-cross\0' + sc.stdout + sc.stderr +
@@ -147,6 +147,8 @@ def shader_key(key, name, rec):
     payload = (b'record\0' + rec + b'\0map\0' + map_row + b'\0pc\0' + pc +
                b'\0tools\0' + TOOL_FP + b'\0code\0' + CODE_FP.encode() +
                b'\0rule\0' + shader_rule_source(name) + b'\0profile\0' + PROFILE_ROWS + b'\0pairs\0' + ','.join(sorted(PAIRS.get(key, ()))).encode())
+    if METAL_DIRECT and key in BF_WANT:
+        payload += b'\0bf_want'
     return hashlib.sha256(payload).hexdigest()
 def pair_keyed(digest, pixel_digests):   # a vertex shader's key with its pixel shaders' keys (vs_pad)
     return hashlib.sha256((digest + '\0' + ','.join(pixel_digests)).encode()).hexdigest()
@@ -266,6 +268,12 @@ def cache_outputs(key, digest, cached=False):
                 refl = {}
             if refl.get('entry_u_side') or refl.get('alpha'):
                 required.append(key + '_bx.metallib')
+            if refl.get('fetch'):
+                required.append(key + '_bf.metallib')
+            if refl.get('pull') and (label == 'mac' or IOS_PULL):
+                required.append(key + '_bp.metallib')
+            if refl.get('vin'):
+                required.append(key + '_bv.metallib')
         names = required + [key + s + ext for s in ('_bg0', '_bg1', '_bg2', '_bg3', '_bg4', '_bgv', '_bl0', '_bl1', '_bl3') for ext in ('.metallib', '.json', '.metal')
                             if (label == 'mac' or ext != '.metal') and (ext != '.metallib' or label in TARGETS)]
         found = [n for n in names if (f'{root}/{label}/{n}' in have if cached else os.path.exists(os.path.join(directory, n)))]
@@ -1099,16 +1107,45 @@ def finish_direct(key, w, j, c1, msl, lib):
     except ValueError as e: return 'reflection failed', str(e), None
     alpha, typed = metal['entry_alpha'], metal['entry_u']
     side = {entry for entry in (alpha, typed) if entry}
+    fetch = dmsh_reflect.direct_tile_fetch(metal, binds)
+    pull = {'entry': 'main0_p', 'entry_z': 'main0_z_p', 'slot': dmsh_pull.SLOT,
+            'inputs': [int(f['attribute'][10:-1]) for f in metal['inputs']]} if metal['vertex_pull'] else None
+    shadows = metal['vertex_shadows']
+    vin = {'entry': 'main0_v', 'entry_z': 'main0_z_v', 'shadow': shadows} if shadows else None
+    variants = [('_bx', side)] if side else []
+    if metal['tile_fetch']:
+        variants.append(('_bf', {'main0_f'}))
+    for suffix, info in (('_bp', pull), ('_bv', vin)):
+        if info:
+            variants.append((suffix, {info['entry'], info['entry_z']}))
+    cut_targets = set()
     try:
         for target, base in (('mac', lib), ('ios', os.path.join(IOSOUT or '', key + '_b.metallib'))):
             if target not in TARGETS: continue
-            if side:
-                MTL.compile_split(target, msl, [base, base.removesuffix('_b.metallib') + '_bx.metallib'],
-                                  lambda data: dmsh_side.cut(data, side))
+            if variants:
+                stem = base.removesuffix('_b.metallib')
+                cut_targets.add(target)
+                products = [base]
+                temporary = []
+                for suffix, _ in variants:
+                    publish = (suffix != '_bf' or fetch) and (suffix != '_bp' or target == 'mac' or IOS_PULL)
+                    product = stem + suffix + '.metallib' if publish else os.path.join(w, key + suffix + '.metallib')
+                    products.append(product)
+                    if not publish: temporary.append(product)
+                MTL.compile_split(target, msl, products, lambda data: dmsh_side.cut(data, *(entries for _, entries in variants)))
+                for product in temporary: os.unlink(product)
             else:
                 MTL.compile(target, msl, base)
     except (subprocess.CalledProcessError, ValueError) as e: return 'metal failed', str(e), None
     if side: SIDE_STATS['generated'] += 1
+    if fetch: BF_STATS['generated'] += 1
+    if pull:
+        PULL_STATS['generated'] += 1
+        PULL_STATS['unit'] += 1
+    if vin:
+        VIN_STATS['generated'] += 1
+        VIN_STATS['inputs'] += len(shadows)
+        VIN_STATS['float only'] += sum('sint' not in s and 'uint' not in s for s in shadows)
     clone(msl, os.path.join(out, key + '_b.metal'))
     raster = {}
     if stage == 'vs':
@@ -1143,10 +1180,13 @@ def finish_direct(key, w, j, c1, msl, lib):
             **({'entry_u': typed, 'entry_u_side': True, 'entry_u_alpha': bool(alpha),
                 'entry_u_dual': metal['entry_u_dual'], 'entry_u_logic': metal['entry_u_logic']} if typed else {}),
             **({'blend_zero': True} if metal['blend_fixup'] else {}),
+            **({'fetch': fetch} if fetch else {}),
+            **({'pull': pull} if pull else {}),
+            **({'vin': vin} if vin else {}),
             'threadgroup_size': j.get('local'), 'c1': c1.hex(), 'notes': res['notes'],
             'drv_reads': dr, 'drv_unfillable': dmsh_reflect.unfillable(dr, stage, nvn2=j.get('arch') == 'sm86'), 'bindings': binds, 'vertex_inputs': vertex_inputs,
             'raster': raster, 'vs_pad': [], 'metal': metal}
-    write_refl(key, refl)
+    write_refl(key, refl, cut_targets)
     return 'ok', '', refl
 
 keys = build_keys(want, loc, PAIRS)
@@ -1267,6 +1307,8 @@ def build_job(key, wb):
     j, c1 = job_for(key, loc[key][0], rec_of(key)[1], wb)
     if METAL_DIRECT:
         j['backend'] = 'metal'
+        if j['stage'] == 'ps' and key in BF_WANT:
+            j['metal_output_remap'] = True
         if j['stage'] == 'vs':
             mask = 0
             for ps in PAIRS.get(key, ()):

@@ -15,6 +15,18 @@ import test_dmsh_ampere_alu as ampere
 
 
 class DirectReflection(unittest.TestCase):
+    def test_sampler_border_uses_the_bit_emitted_by_codegen(self):
+        import dmsh_reflect
+
+        args = [
+            dict(arg_id=0, binding=4, msl_name='fp_t_tcb_8Smplr', msl_type='sampler', atomic=False),
+            dict(arg_id=1, binding=4, msl_name='fp_t_tcb_8Smplr_w', msl_type='sampler', atomic=False, border_bit=2),
+            dict(arg_id=2, binding=-1, msl_name='dm_border', msl_type='constant DmBorder*', atomic=False),
+        ]
+        bindings = dmsh_reflect.reflect('border', 'ps', '', {'metal': {'arguments': args}, 'sbufs': []})
+        self.assertEqual([(b['kind'], b.get('border_bit')) for b in bindings],
+                         [('samp_tex', None), ('samp_tex', 2), ('border', None)])
+
     def test_uniform_handle_table_maps_to_replay_without_msl(self):
         import dmsh_reflect
 
@@ -457,6 +469,61 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                 early = re.findall(r'(?m)^\[\[early_fragment_tests\]\]\nfragment \w+ (main0\w*)\(', src)
                 self.assertEqual(early, entries if case == 'pool' else [])
 
+    def test_bound_float_sample_emits_a_reflected_border_twin(self):
+        import dmsh_reflect
+        from test_dmsh_nvn2_buffers import PS_SPH, TEX_LZ_R6
+
+        hi, lo = TEX_LZ_R6
+        args = (lo & ~((1 << 16) - 1 | 255 << 16 | 0x7ffff << 40)) | 8 << 40 | 2 << 54
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', ((hi, args | 0x7b60), ampere.EXIT),
+                                         header=PS_SPH, stage='ps', stage_bank=29)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            source = (root / 'metal.metal').read_text()
+            self.assertIn('dm_sample_border(ctx.resources->fp_t_tcb_8,', source)
+            res = json.loads((root / 'metal.res.json').read_text())
+            bindings = dmsh_reflect.reflect('metal', 'ps', '', res)
+            self.assertEqual([(b['kind'], b.get('border_bit')) for b in bindings],
+                             [('tex', None), ('samp_tex', None), ('samp_tex', 0), ('border', None)])
+            if runner := os.environ.get('DM_TEST_BORDER'):
+                start = source.index('constant bool dm_border_off')
+                end = source.index('\n}', start) + 2
+                from test_dmsh_border import KERNEL
+
+                shader = KERNEL.replace('struct spvDescriptorSetBuffer0', source[start:end] + '\nstruct spvDescriptorSetBuffer0')
+                shader = shader.replace('sampler cp_t_tcb_8Smplr [[id(1)]];', '''
+    sampler cp_t_tcb_8Smplr [[id(1)]];
+    sampler twin [[id(2)]];
+    constant DmBorder* border [[id(3)]];''')
+                shader = shader.replace('spvDescriptorSet0.cp_t_tcb_8.sample(spvDescriptorSet0.cp_t_tcb_8Smplr, uv[i], level(0.0))',
+                                        'dm_sample_border(spvDescriptorSet0.cp_t_tcb_8, spvDescriptorSet0.cp_t_tcb_8Smplr, '
+                                        'spvDescriptorSet0.twin, spvDescriptorSet0.border, 0u, uv[i], level(0.0))')
+                probe = root / 'border.metal'
+                probe.write_text(shader)
+                draw = subprocess.run([runner, str(probe)], capture_output=True, text=True)
+                self.assertEqual(draw.returncode, 0, draw.stdout + draw.stderr)
+
+    def test_fragment_depth_snaps_only_against_an_available_texture_read(self):
+        from test_dmsh_nvn2_buffers import PS_SPH, TEX_LZ_R6
+
+        depth = (0x000fe20000000000, 0x7321 | 19 << 16 | 255 << 24 | 0x78 << 40)
+        hi, lo = TEX_LZ_R6
+        texture = (hi, (lo & ~(255 << 16)) | 20 << 16)
+        handle = (0x000fc20000000fff, 0x0000000000067802)
+        kill = (0x000fe20000000000, 0x95b)
+        for ops, snap in (((handle, texture, depth), True), ((depth, handle, texture), False)):
+            with self.subTest(snap=snap), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                instructions = (*ops, ampere.CompareFtz.FSETP, kill, ampere.EXIT)
+                result = self.translate_code(root, 'metal', tuple(map(ampere.waiting, instructions)),
+                                             header=PS_SPH, stage='ps', stage_bank=29)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = (root / 'metal.metal').read_text()
+                self.assertIn('discard_fragment();', text)
+                self.assertEqual(text.count('dm_depth_snap('), 2 if snap else 0)
+                self.assertEqual('fwidth(ctx.stageIn.position.z)' in text, snap)
+
     def test_fragment_reflects_fixed_uniform_extent(self):
         import test_dmsh_nvn2_buffers as graphics
 
@@ -490,6 +557,39 @@ kernel void probe(device uint* out [[buffer(0)]]) {
             compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(source), '-o', str(root / 'out.air')],
                                       capture_output=True, text=True)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_fragment_ldtram_reads_all_three_vertices_at_the_linked_location(self):
+        import dmsh_chain
+        import dmsh_rewrite
+        import ios_metal
+        from test_dmsh_nvn2_buffers import PS_SPH
+
+        # LDTRAM.AB R0, a[0xa0]; LDTRAM.C R2, a[0xa0].
+        ops = ((0x000fe20000000028, 0x73ad), (0x000fe20000000128, 0x273ad), ampere.EXIT)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for backend in ('spirv', 'metal'):
+                result = self.translate_code(root, backend, ops, header=PS_SPH, stage='ps')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = root / f'{backend}.metal'
+                if backend == 'spirv':
+                    cross = subprocess.run([dmsh_chain.SPIRV_CROSS, str(root / 'spirv.spv'), *dmsh_chain.CROSS_MSL,
+                                            '--output', str(source)], capture_output=True, text=True)
+                    self.assertEqual(cross.returncode, 0, cross.stderr)
+                    source.write_text(dmsh_rewrite.per_vertex(source.read_text()))
+                else:
+                    metal = json.loads((root / 'metal.res.json').read_text())['metal']
+                    self.assertIn({'name': 'v2', 'type': 'vertex_value<float4>', 'attribute': 'user(locn2)'}, metal['inputs'])
+                    self.assertFalse((root / 'metal.spv').exists())
+                text = source.read_text()
+                self.assertEqual(len(re.findall(r'vertex_value<float4> \w+ \[\[user\(locn2\)\]\]', text)), 1)
+                for vertex in ('first', 'second', 'third'):
+                    self.assertIn(f'.get(vertex_index::{vertex})', text)
+                for compiler in (dmsh_chain.MAC_METAL, ios_metal.METAL + [ios_metal.METAL4_FLAG]):
+                    compiled = subprocess.run([*compiler, str(source), '-o', str(root / 'out.air')],
+                                              capture_output=True, text=True)
+                    self.assertEqual(compiled.returncode, 0, compiled.stderr)
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_fragment_sample_mask_follows_sparse_color_registers(self):
@@ -537,6 +637,36 @@ kernel void probe(device uint* out [[buffer(0)]]) {
             compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(source), '-o', str(root / 'out.air')],
                                       capture_output=True, text=True)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_vertex_pulling_and_shadow_share_the_typed_body(self):
+        import dmsh_side
+        import pso_offline
+        from test_dmsh_fetch import compile_lib
+
+        header = struct.pack('<32I', 0x000c444a, *([0] * 31))
+        pull, shadow = {'main0_p', 'main0_z_p'}, {'main0_v', 'main0_z_v'}
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for loc in (0, 16):
+                with self.subTest(location=loc):
+                    ald = (0x000fe20000000000, 0x7321 | 255 << 24 | (0x80 + loc * 16) << 40)
+                    ast = (0x000fe20000000000, 0x7322 | 255 << 24 | 0x70 << 40)
+                    run = self.translate_code(root, 'metal', tuple(map(ampere.waiting, (ald, ast, ampere.EXIT))),
+                                              header=header, stage='vs', attr={str(loc): 'uint'})
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    facts = json.loads((root / 'metal.res.json').read_text())['metal']
+                    self.assertTrue(facts['vertex_pull'])
+                    self.assertEqual(facts['vertex_shadows'], [{'location': 0, 'float': 16, 'sint': 17}] if loc == 0 else [])
+                    src = (root / 'metal.metal').read_text()
+                    self.assertIn(f'dm_fetch(dm_lay, {loc}u, vertex_id, instance_id, base_instance)', src)
+                    for sdk in ('macosx', 'iphoneos'):
+                        lib = compile_lib(src, root, sdk, sdk)
+                        groups = [pull, shadow] if loc == 0 else [pull]
+                        pieces = dmsh_side.cut(lib.read_bytes(), *groups)
+                        for piece, entries in zip(pieces, [{'main0', 'main0_z', 'main0_gs'}, *groups]):
+                            lib.write_bytes(piece)
+                            self.assertEqual(set(pso_offline.functions(lib)), entries)
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_vertex_layer_excludes_point_size_from_raster_interface(self):

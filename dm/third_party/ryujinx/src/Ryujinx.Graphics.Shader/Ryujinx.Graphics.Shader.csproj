@@ -13,6 +13,7 @@
     <EmbeddedResource Include="CodeGen\Glsl\HelperFunctions\MultiplyHighS32.glsl" />
     <EmbeddedResource Include="CodeGen\Glsl\HelperFunctions\MultiplyHighU32.glsl" />
     <EmbeddedResource Include="CodeGen\Glsl\HelperFunctions\SwizzleAdd.glsl" />
+    <EmbeddedResource Include="../../../../gfx/tools/dmsh_pull.metal" LogicalName="dmsh_pull.metal" />
   </ItemGroup>
 
 </Project>

@@ -443,7 +443,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                     GpuAccessor.QueryMetalRequiredVaryings(), integerInputs,
                     GpuAccessor.QueryAmpereStageMemory() != null ? resourceManager.SharedMemoryId : null,
                     resourceManager.StageInputMemoryId, GpuAccessor.QueryMetalMeshScratch(), GpuAccessor.QueryMetalMeshStage(),
-                    GpuAccessor.QueryMetalTransformFeedback());
+                    GpuAccessor.QueryMetalTransformFeedback(), GpuAccessor.QueryMetalOutputRemap());
                 return new ShaderProgram(info, code, reflection);
             }
 

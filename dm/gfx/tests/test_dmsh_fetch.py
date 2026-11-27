@@ -6,7 +6,7 @@ position, scale or uniform; the readable-tile version main0_f compiles for the M
 only the body rewritten and main0 without function constants. With --fixture <dir>, writes t_feedback.m's tile-read shaders: fb_vs.metal, fb_fs.metal, the readable-tile library
 fedcba9876543210_bf.metallib (main0_f, cut from the shader's compile as the build cuts it) and facts.json (the vertex shader's screen varyings and the fragment shader's calls), the
 pixel-position shader fb_pos.metal with fedcba9876543211_bf.metallib and pos.json, and the output-mapping-only fedcba9876543212_bf.metallib with om.json"""
-import json, pathlib, subprocess, sys, tempfile, unittest
+import json, os, pathlib, subprocess, sys, tempfile, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'tools'))
 import dmsh_abi, dmsh_fetch, dmsh_rewrite, dmsh_side, pso_offline
 
@@ -426,15 +426,15 @@ class OutputMappingOnly(unittest.TestCase):
                     except subprocess.CalledProcessError as e: self.fail(e.stderr)
 
 
-def tile_library(src, root, name, side=frozenset(), sdk='macosx'):
+def tile_library(src, root, name, side=frozenset(), sdk='macosx', base_constants=()):
     """The libraries ps_libraries cuts from a folded source: (base, side..., main0_f) as files root/<name>_<i>.metallib; raises AssertionError unless main0_f, alone in the last, declares
     function constants and the base's entry points none (the logic operation entry points have their own)"""
     lib = compile_lib(src, root, name, sdk); libs = []
     for i, piece in enumerate(dmsh_side.cut(lib.read_bytes(), *([side] if side else []), {'main0_f'})):
         libs.append(root / f'{name}_{i}.metallib'); libs[-1].write_bytes(piece)
-    base, tile = pso_offline.functions(libs[0]), pso_offline.functions(libs[-1])
+    base, tile = pso_offline.constants(libs[0]), pso_offline.functions(libs[-1])
     assert list(tile) == ['main0_f'] and tile['main0_f'], f'{name}: the readable-tile library {tile}'
-    assert 'main0' in base and not any(base.values()), f'{name}: the base library {base}'
+    assert 'main0' in base and all(set(c) <= set(base_constants) for c in base.values()), f'{name}: the base library {base}'
     return libs
 
 
@@ -492,6 +492,108 @@ def fixture(out):
         tile_library(v, out, name)[-1].rename(out / f'{key}_bf.metallib')
         (out / facts).write_text(json.dumps({**({'screen': dmsh_fetch.screen_varyings(VS)} if src is FS else {}), 'calls': meta['calls'], 'outputs': meta['outputs']}))
 
+
+def direct_position(root, y=0x74, mixed=False):
+    from test_dmsh_ampere_alu import EXIT, waiting
+    from test_dmsh_metal_codegen import MetalCodeGen
+    from test_dmsh_nvn2_buffers import PS_SPH
+    import dmsh_reflect
+
+    def ald(reg, offset):
+        return 0x000fe20000000000, 0x7321 | reg << 16 | 255 << 24 | offset << 40
+
+    def mul(reg, offset):
+        return 0x000fe20000400000, 0x7a20 | reg << 16 | reg << 24 | offset << 38 | 3 << 54
+
+    # ALD of FragCoord.xy, FMUL by c[3][0x60/0x64], then TEX.AUTO exporting RGBA.
+    hi = 0x000fe20000000000 | 0xff | 15 << 8 | 7 << 17
+    lo = 0x7b60 | 2 << 24 | 8 << 40 | 2 << 54 | 1 << 61
+    ops = (ald(2, 0x70), ald(3, y), mul(2, 0x60), mul(3, 0x64), (hi, lo))
+    if mixed:
+        ops += ((hi | 1 << 23, lo | 4 << 16),)  # TEX.LZ of the same slot (exported as color 1)
+    header = bytearray(PS_SPH)
+    if mixed:
+        header[18 * 4] = 0xff
+    run = MetalCodeGen.translate_code(root, 'metal', tuple(map(waiting, (*ops, EXIT))),
+                                      header=header, stage='ps', stage_bank=29)
+    if run.returncode:
+        raise RuntimeError(run.stdout + run.stderr)
+    res = json.loads((root / 'metal.res.json').read_text())
+    return (root / 'metal.metal').read_text(), dmsh_reflect.direct_tile_fetch(
+        res['metal'], dmsh_reflect.reflect('metal', 'ps', '', res))
+
+
+def direct_remap(root, requested):
+    from test_dmsh_ampere_alu import EXIT
+    from test_dmsh_metal_codegen import MetalCodeGen
+    from test_dmsh_nvn2_buffers import PS_SPH
+    import dmsh_reflect
+
+    code = [(0x000fc20000000fff, 0x7802 | r << 16 | word << 32)
+            for r, word in enumerate((0x3f800000, 0, 0x3f800000, 0x3f800000))]
+    run = MetalCodeGen.translate_code(root, 'metal', (*code, EXIT), header=PS_SPH,
+                                      stage='ps', metal_output_remap=requested)
+    if run.returncode:
+        raise RuntimeError(run.stdout + run.stderr)
+    res = json.loads((root / 'metal.res.json').read_text())
+    return (root / 'metal.metal').read_text(), dmsh_reflect.direct_tile_fetch(
+        res['metal'], dmsh_reflect.reflect('metal', 'ps', '', res))
+
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'needs offline translator')
+class DirectPixelPosition(unittest.TestCase):
+    def test_requested_output_remap_without_tile_samples(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            for requested in (False, True):
+                with self.subTest(requested=requested):
+                    source, fetch = direct_remap(root, requested)
+                    if not requested:
+                        self.assertIsNone(fetch)
+                        self.assertNotIn('main0_f(', source)
+                        continue
+                    self.assertEqual(fetch, {'calls': [], 'mixed_regs': [],
+                                             'outputs': [{'color': 0, 'type': 'float4'}]})
+                    self.assertIn('main0_f(', source)
+                    self.assertNotIn('DmTileState', source)
+                    self.assertNotIn('function_constant(dm_fb', source)
+                    for sdk in ('macosx', 'iphoneos'):
+                        tile_library(source, root, 'direct_remap_' + sdk, {'main0_a', 'main0_u'}, sdk,
+                                     base_constants=('dm_blend_off',))
+
+    def test_decoded_coordinates_and_mixed_slot(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            for y, mixed in ((0x74, False), (0x70, False), (0x74, True)):
+                with self.subTest(y=y, mixed=mixed):
+                    source, fetch = direct_position(root, y, mixed)
+                    if y != 0x74:
+                        self.assertIsNone(fetch)
+                        self.assertNotIn('main0_f(', source)
+                        continue
+                    self.assertEqual(fetch['calls'],
+                                     [{'fc': 0, 'tex_reg': 0, 'frag_pos': [[0, 6, 0], [0, 6, 1]]}])
+                    self.assertEqual(fetch['mixed_regs'], [0] if mixed else [])
+
+
+def fixture_direct(out):
+    out = pathlib.Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    source, fetch = direct_position(out)
+    (out / 'fb_vs.metal').write_text(VS)
+    (out / 'pos.json').write_text(json.dumps(fetch))
+    base, _, tile = tile_library(source, out, 'vp_direct', {'main0_a', 'main0_u'},
+                                 base_constants=('dm_border_off', 'dm_blend_off'))
+    base.rename(out / f'{POS_KEY}_b.metallib')
+    tile.rename(out / f'{POS_KEY}_bf.metallib')
+    source, fetch = direct_remap(out, True)
+    (out / 'om.json').write_text(json.dumps(fetch))
+    _, _, tile = tile_library(source, out, 'om_direct', {'main0_a', 'main0_u'},
+                              base_constants=('dm_blend_off',))
+    tile.rename(out / 'fedcba9876543212_bf.metallib')
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--fixture': fixture(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == '--fixture-direct': fixture_direct(sys.argv[2])
     else: unittest.main()

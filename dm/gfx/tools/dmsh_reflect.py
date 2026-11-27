@@ -511,10 +511,27 @@ def pool_arrays(src):
         src = re.sub(r'^(?<!\]\] )fragment\s', '[[early_fragment_tests]] fragment ', src, flags=re.M)
     return src
 
+def direct_tile_fetch(metal, bindings):
+    tile = metal.get('tile_fetch')
+    if not tile:
+        return None
+    regs = {b['msl_name']: b['reg'] for b in bindings if b['kind'] == abi.KIND_TEX and b['reg'] is not None}
+    calls = [{'fc': i, 'tex_reg': regs.get(sample['texture']), 'frag_pos': sample['frag_pos']}
+             for i, sample in enumerate(tile['samples'])]
+    # Keep a sample's constant number even if its binding is not eligible. The host
+    # requires a dense call table, so omit the variant rather than renumber it.
+    if any(c['tex_reg'] is None for c in calls):
+        return None
+    return {'calls': calls, 'mixed_regs': sorted({regs[n] for n in tile['mixed_textures'] if n in regs}),
+            'outputs': [{'color': int(f['attribute'][6:-1]), 'type': f['type']} for f in metal['outputs']]}
+
+
 def reflect(key, stage, msl, res):
     """Map Metal argument slots to the NVN replay ABI; parse declarations only for legacy MSL."""
     binds = []
     direct = 'metal' in res
+    border_bits = {a['arg_id']: a['border_bit'] for a in res['metal']['arguments']
+                   if a.get('border_bit') is not None} if direct else {}
     if direct:
         members = [(a['msl_type'], a['msl_name'], a['arg_id'], a['binding'], a['atomic'], a.get('table_element'), a.get('pool_kind'), a.get('texture_depth')) for a in res['metal']['arguments']]
     else:
@@ -529,7 +546,7 @@ def reflect(key, stage, msl, res):
         prefix = 'spvPoolRows' if pool_row_fetch(nm) else 'spvPool'
         pool = re.search(r'struct %s_%s\s*\{\s*uint n;\s*(?:uint bias;\s*)?ulong seen;\s*array<(.+), \d+> e;' % (prefix, re.escape(nm)), msl) if ty == f'constant spvPool_{nm}*' else None
         if ty == 'sampler' and nm.endswith('Smplr' + abi.BORDER_TWIN):   # a sampler's twin (border_emu): the same sampler, its bit in the block in the order of the twins
-            nm = nm[:-len(abi.BORDER_TWIN)]; e['border_bit'] = sum(1 for b in binds if 'border_bit' in b)
+            nm = nm[:-len(abi.BORDER_TWIN)]; e['border_bit'] = border_bits[aid] if direct else sum(1 for b in binds if 'border_bit' in b)
         if nm == abi.BORDER_MEMBER: e.update(kind=abi.KIND_BORDER)
         elif nm in dmsh_geometry.HELPERS: e.update(kind=abi.KIND_GEOMETRY, reg=dmsh_geometry.HELPERS[nm])
         elif pool_kind:

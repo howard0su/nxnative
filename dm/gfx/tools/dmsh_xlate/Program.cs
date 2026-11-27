@@ -39,6 +39,7 @@ static partial class SwshXlate
         public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; }
         public bool QueryRawGlobalMemory() => _job["rt"] != null;
         public uint QueryMetalRequiredVaryings() => _job["metal_required_varyings"] is JsonNode mask ? (uint)mask : 0;
+        public bool QueryMetalOutputRemap() => (bool?)_job["metal_output_remap"] ?? false;
         public bool QueryMetalMeshScratch() => (bool?)_job["metal_mesh_scratch"] == true;
         public bool QueryMetalMeshStage() => (string)_job["mesh_stage"]?["kind"] == "ms";
         public (int Location, int Components)[][] QueryMetalTransformFeedback()
@@ -349,8 +350,26 @@ static partial class SwshXlate
                             ["arg_id"] = a.Id, ["binding"] = a.Binding, ["msl_name"] = a.Name, ["msl_type"] = a.Type,
                             ["atomic"] = a.Atomic, ["table_element"] = a.TableElement, ["pool_kind"] = a.PoolKind,
                             ["texture_depth"] = a.TextureDepth,
+                            ["border_bit"] = a.BorderBit,
                         }).ToArray()),
                         ["inputs"] = Interface(metal.Inputs), ["outputs"] = Interface(metal.Outputs),
+                        ["vertex_pull"] = metal.VertexPull,
+                        ["vertex_shadows"] = new JsonArray((metal.VertexShadows ?? []).Select(s =>
+                        {
+                            var shadow = new JsonObject { ["location"] = s.Location, ["float"] = s.Float };
+                            if (s.Other is int other) shadow[s.SignedOther ? "sint" : "uint"] = other;
+                            return (JsonNode)shadow;
+                        }).ToArray()),
+                        ["tile_fetch"] = metal.TileFetch is { } tile ? new JsonObject
+                        {
+                            ["samples"] = new JsonArray(tile.Samples.Select(s => (JsonNode)new JsonObject
+                            {
+                                ["texture"] = s.Texture,
+                                ["frag_pos"] = new JsonArray(new JsonArray(s.X.Select(i => (JsonNode)JsonValue.Create(i)).ToArray()),
+                                    new JsonArray(s.Y.Select(i => (JsonNode)JsonValue.Create(i)).ToArray())),
+                            }).ToArray()),
+                            ["mixed_textures"] = new JsonArray(tile.MixedTextures.Select(s => (JsonNode)JsonValue.Create(s)).ToArray()),
+                        } : null,
                         ["mesh_body"] = metal.MeshBody is { } body ? new JsonObject
                         {
                             ["resources"] = body.Resources, ["thread_id"] = body.ThreadId,

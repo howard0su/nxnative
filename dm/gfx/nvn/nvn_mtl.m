@@ -20104,7 +20104,7 @@ static void rt_sub(const p_set_rt *r, int k, uint64_t *ser, int *lv, int *sl) { 
 // Wild: about 270 a frame), and the string keys this was found by before took more time than the rest of those draws' translation (Mac, encode thread on: 15,900 instructions a draw, 11,900
 // without them; PR #1161). A shader has a few specializations, so a scan of its own list is the lookup
 static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const uint8_t *lmap) {
-    if (fs->direct_metal) return nil;   // Direct Metal uses snapshots; a recorded legacy tile pipeline has no equivalent library to prewarm.
+    if (fs->direct_metal && !fs->rf.nfo) return nil;   // A recorded legacy tile pipeline may have no Direct equivalent.
     int nfc = fs->rf.nfc < 32 ? fs->rf.nfc : 32;
     bf_key k; memset(&k, 0, sizeof k); for (int i = 0; i < nfc; i++) k.fx[i] = (int8_t)fx[i];
     k.fbmask = fbmask; memcpy(k.lmap, lmap, 8);

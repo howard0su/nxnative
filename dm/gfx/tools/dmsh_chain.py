@@ -164,6 +164,8 @@ def xlate_source_files(gfx_dir=None):
     gfx = Path(gfx_dir) if gfx_dir is not None else Path(GFX)
     dm_dir = gfx.parent
     files = [gfx / 'tools/dmsh_xlate/Program.cs', gfx / 'tools/dmsh_xlate/dmsh_xlate.csproj']
+    if (pull := gfx / 'tools/dmsh_pull.metal').is_file():
+        files.append(pull)
     ryu = dm_dir / 'third_party/ryujinx'
     if ryu.is_dir():
         for root, dirs, names in os.walk(ryu):

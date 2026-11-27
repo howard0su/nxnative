@@ -479,7 +479,10 @@ static void fpos_case(const char *dir) {
     g_msl_dir = d;
     NSData *fj = [NSData dataWithContentsOfFile:[d stringByAppendingPathComponent:@"pos.json"]];
     NSDictionary *facts = fj ? [NSJSONSerialization JSONObjectWithData:fj options:0 error:nil] : nil;
-    id<MTLLibrary> vl = lib_file([d stringByAppendingPathComponent:@"fb_vs.metal"]), fl = lib_file([d stringByAppendingPathComponent:@"fb_pos.metal"]);
+    NSString *base = [d stringByAppendingPathComponent:@"fedcba9876543211_b.metallib"];
+    BOOL direct = [[NSFileManager defaultManager] fileExistsAtPath:base];
+    id<MTLLibrary> vl = lib_file([d stringByAppendingPathComponent:@"fb_vs.metal"]);
+    id<MTLLibrary> fl = direct ? lib_from_file(base, nil) : lib_file([d stringByAppendingPathComponent:@"fb_pos.metal"]);
     CHECK(facts && vl && fl, "the pixel-position fixture compiles");
     if (!facts || !vl || !fl) return;
     NSError *bfe = nil;
@@ -488,6 +491,7 @@ static void fpos_case(const char *dir) {
     NvProg *pr = [NvProg new]; NvShader *vs = [NvShader new], *fs = [NvShader new]; pr->sh[0] = vs; pr->sh[1] = fs;
     vs->stage = 0; strcpy(vs->key, "0123456789abcdee_b"); vs->fn = [vl newFunctionWithName:@"main0"]; vs->rf.pos_attr = -1;
     fs->stage = 1; strcpy(fs->key, "fedcba9876543211_b"); fs->fn = [fl newFunctionWithName:@"main0"];
+    fs->direct_metal = direct;
     fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
     for (NSDictionary *c in facts[@"calls"]) { int i = fs->rf.nfc++; NSArray *f = c[@"frag_pos"]; fs->rf.fc_reg[i] = (uint8_t)[c[@"tex_reg"] intValue]; fs->rf.fc_locn[i] = 0xff;
         if (f.count == 2) { fs->rf.fc_fpos |= 1u << i; for (int q = 0; q < 2; q++) fs->rf.fc_scale[i][q] = (uint32_t)([f[q][0] intValue] << 16 | [f[q][1] intValue] << 2 | [f[q][2] intValue]); } }
@@ -512,7 +516,14 @@ static void fpos_case(const char *dir) {
     ((float *)ub.contents)[24] = ((float *)ub.contents)[25] = 0.25f;
     id<MTLArgumentEncoder> ae = [fs->fn newArgumentEncoderWithBufferIndex:0];
     id<MTLBuffer> args = [g_dev newBufferWithLength:MAX(ae.encodedLength, 256ul) options:MTLResourceStorageModeShared]; res_add(args);
-    [ae setArgumentBuffer:args offset:0]; [ae setBuffer:ub offset:0 atIndex:2]; [ae setBuffer:ub offset:0 atIndex:3]; [ae setBuffer:ub offset:0 atIndex:4];
+    [ae setArgumentBuffer:args offset:0];
+    id<MTLBuffer> blend = nil;
+    if (direct) {
+        [ae setBuffer:ub offset:0 atIndex:0];
+        blend = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared]; res_add(blend);
+    } else {
+        [ae setBuffer:ub offset:0 atIndex:2]; [ae setBuffer:ub offset:0 atIndex:3]; [ae setBuffer:ub offset:0 atIndex:4];
+    }
     id<MTLBuffer> result = [g_dev newBufferWithLength:1024 options:MTLResourceStorageModeShared]; res_add(result);
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
     R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &source; S.tex[1][0] = tid; S.chmask.mask = 0xffffffffu;
@@ -537,14 +548,17 @@ static void fpos_case(const char *dir) {
     id<MTLRenderPipelineState> ps = pso_get(pr, nil);
     g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz);
     CHECK(ps != nil, "the tile-reading pipeline is there");
-    if (ps) { enc_r_pso(g_enc, ps); enc_r_viewport(g_enc, (MTLViewport){0, 0, 4, 4, 0, 1}); enc_r_scissor(g_enc, (MTLScissorRect){0, 0, 4, 4}); enc_r_args(g_enc, MTLRenderStageFragment, args.gpuAddress, 0); enc_r_draw(g_enc, MTLPrimitiveTypeTriangle, 0, 3); }
+    if (ps) { enc_r_pso(g_enc, ps); enc_r_viewport(g_enc, (MTLViewport){0, 0, 4, 4, 0, 1}); enc_r_scissor(g_enc, (MTLScissorRect){0, 0, 4, 4}); enc_r_args(g_enc, MTLRenderStageFragment, args.gpuAddress, 0);
+        if (direct) enc_r_args(g_enc, MTLRenderStageFragment, blend.gpuAddress, DMSH_BLEND_BUFFER);
+        enc_r_draw(g_enc, MTLPrimitiveTypeTriangle, 0, 3); }
     rp_end();
     enc_b_copy_texture_buffer(blit(), attachment, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(4, 4, 1), result, 0, 256, 1024);
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "GPU submission completed");
     CHECK(!mtl_last_commit_error(), "GPU submission has no error");
     int left = 1, right = 1;
     for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { const uint8_t *p = (const uint8_t *)result.contents + y * 256 + x * 2;
-        if (x < 2) left &= p[0] == 255 && p[1] == 0; else right &= p[0] == 0 && p[1] == 0; }
+        if (x < 2) left &= p[0] == !direct * 255 && p[1] == direct * 255;
+        else right &= p[0] == direct * 255 && p[1] == 0; }
     CHECK(left, "where the earlier draw wrote green, the tile read gives green, and blue 0 and alpha 1");
     CHECK(right, "elsewhere the cleared red, with blue 0 and alpha 1");
     printf("feedback pixel-position tile read: %s\n", before == failed ? "PASS" : "FAIL");
@@ -1113,7 +1127,7 @@ static void om_case(const char *dir) {
     CHECK(facts && calls.count == 0 && outputs.count == 1, "the om-only fixture has no samples and one colour output");
     NSError *e = nil;
     id<MTLLibrary> bfl = lib_from_file([d stringByAppendingPathComponent:@"fedcba9876543212_bf.metallib"], &e);
-    CHECK(bfl && [bfl.functionNames containsObject:@"main0_f"], "the folded om-only library exposes main0_f");
+    CHECK(bfl && [bfl.functionNames containsObject:@"main0_f"], "the om-only library exposes main0_f");
     if (!bfl) { printf("feedback output-mapping-only: %s\n", before == failed ? "PASS" : "FAIL"); return; }
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
     bool no = false;
@@ -1149,6 +1163,8 @@ static void om_case(const char *dir) {
     rpd.colorAttachments[1].clearColor = MTLClearColorMake(0, 1, 0, 1);
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
     [enc setRenderPipelineState:ps];
+    uint32_t blend[2] = {0, 0};
+    [enc setFragmentBytes:blend length:sizeof blend atIndex:DMSH_BLEND_BUFFER];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     [cb commit]; [cb waitUntilCompleted];
@@ -1502,6 +1518,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         options:nil error:&error];
     CHECK(lib != nil, "synthetic shader compiles");
     if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
+    if (argc == 3 && !strcmp(argv[1], "--direct")) { fpos_case(argv[2]); om_case(argv[2]); return failed != 0; }
     NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
     fs->stage = 1; strcpy(fs->key, "0123456789abcdef"); fs->fn = [lib newFunctionWithName:@"f"];
     fs->ae = [fs->fn newArgumentEncoderWithBufferIndex:0]; fs->arg_len = fs->ae.encodedLength;

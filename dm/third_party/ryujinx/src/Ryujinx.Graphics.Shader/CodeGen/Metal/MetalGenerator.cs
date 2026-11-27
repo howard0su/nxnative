@@ -4,6 +4,7 @@ using Ryujinx.Graphics.Shader.Translation;
 using Ryujinx.Graphics.Shader.Translation.Transforms;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 
@@ -28,6 +29,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedDictionary<int, MemoryDefinition> _shared = new();
         private readonly SortedDictionary<int, MemoryDefinition> _private = new();
         private readonly SortedDictionary<string, (AggregateType Type, string Attribute)> _stageInputs = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _perVertexInputs = new(StringComparer.Ordinal);
+        private readonly Dictionary<AstOperation, List<AstOperand>> _depthSnap = new();
+        private readonly Dictionary<string, int> _borderSamplers = new(StringComparer.Ordinal);
+        private readonly Dictionary<AstTextureOperation, int> _tileSamples = new();
+        private readonly List<MetalTileSample> _tileReads = new();
+        private readonly HashSet<string> _otherTextureReads = new(StringComparer.Ordinal);
+        private readonly Dictionary<AstOperand, IAstNode> _tileDefinitions = new();
         private readonly SortedDictionary<string, (AggregateType Type, string Attribute)> _stageOutputs = new(StringComparer.Ordinal);
         private readonly SortedSet<string> _vertexBuiltins = new(StringComparer.Ordinal);
         private StringBuilder _body;
@@ -87,7 +95,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, out MetalReflection reflection,
             uint requiredVaryings, uint integerInputs = 0, int? meshMemoryId = null, int meshPayloadId = -1, bool meshScratch = false, bool meshStage = false,
-            (int Location, int Components)[][] transformFeedback = null)
+            (int Location, int Components)[][] transformFeedback = null, bool outputRemap = false)
         {
             if (parameters.Definitions.Stage is not (ShaderStage.Compute or ShaderStage.Vertex or ShaderStage.Fragment) ||
                 parameters.Definitions.TransformFeedbackEnabled || (transformFeedback != null && parameters.Definitions.Stage != ShaderStage.Vertex))
@@ -100,7 +108,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             bool writesViewportMask = parameters.Definitions.Stage == ShaderStage.Vertex &&
                 info.IoDefinitions.Contains(new IoDefinition(StorageKind.Output, IoVariable.ViewportMask));
             return new MetalGenerator(parameters, info.Functions, integerInputs, meshMemoryId, meshPayloadId,
-                meshScratch, meshStage, vertexLayer, writesViewportMask).Generate(out reflection, requiredVaryings, transformFeedback);
+                meshScratch, meshStage, vertexLayer, writesViewportMask).Generate(out reflection, requiredVaryings, transformFeedback, outputRemap);
         }
 
         private bool NativeHmma(StructuredFunction function) =>
@@ -136,6 +144,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 string name = $"v{_locals.Count}";
                 _locals.Add(local, name);
                 Line(1, $"{TypeName(local.VarType)} {name};");
+            }
+            if (Stage == ShaderStage.Fragment && function == _functions[0])
+            {
+                _tileDefinitions.Clear();
+                FindDepthSnap(function.MainBlock);
+                if (_depthSnap.Count != 0)
+                    Line(1, "float dm_depth_width = fwidth(ctx.stageIn.position.z);");
             }
             Block(function.MainBlock, 1);
             return _body.ToString();
@@ -220,7 +235,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         }
 
         private string Generate(out MetalReflection reflection, uint requiredVaryings,
-            (int Location, int Components)[][] transformFeedback)
+            (int Location, int Components)[][] transformFeedback, bool outputRemap)
         {
             if (Stage == ShaderStage.Compute && !_meshMemoryId.HasValue)
                 FindLoopSites();
@@ -246,6 +261,31 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
             }
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
+            if (_borderSamplers.Count != 0)
+            {
+                output.AppendLine("""
+                    constant bool dm_border_off [[function_constant(216)]];
+                    struct DmBorder { uint mask; float4 k[32]; };
+                    template<typename T, typename... A>
+                    inline float4 dm_sample_border(T tex, sampler base, sampler twin, constant DmBorder* border, uint bit, A... args)
+                    {
+                        float4 result = tex.sample(base, args...);
+                        if ((!is_function_constant_defined(dm_border_off) || !dm_border_off) && (border->mask & (1u << bit)))
+                            result += (tex.sample(twin, args...) - result) * border->k[bit];
+                        return result;
+                    }
+                    """);
+            }
+            if (_depthSnap.Count != 0)
+            {
+                output.AppendLine("""
+                    inline float dm_depth_snap(float z, float d, float width)
+                    {
+                        float lo = as_type<float>(as_type<int>(z) - 1) - width * 0x1p-20f;
+                        return (z > 0.0f && d < z && d >= lo) ? d : z;
+                    }
+                    """);
+            }
             if (_loopSites.Count != 0)
                 output.AppendLine(LoopGuardSource);
             if (_sharedHalfStore)
@@ -435,6 +475,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     resources.Add(new(resources.Count, binding, name, type, part == 0 && _atomicImages.Contains(binding),
                         _handleTableElements.GetValueOrDefault(name), _poolKinds.GetValueOrDefault(name), part == 2));
                 }
+                if (_borderSamplers.Count != 0)
+                {
+                    foreach (var sampler in resources.Where(r => _borderSamplers.ContainsKey(r.Name)).ToArray())
+                        resources.Add(sampler with { Id = resources.Count, Name = sampler.Name + "_w", BorderBit = _borderSamplers[sampler.Name] });
+                    resources.Add(new(resources.Count, -1, "dm_border", "constant DmBorder*", false));
+                }
                 foreach (MetalArgument resource in resources)
                 {
                     output.AppendLine($"    {resource.Type} {resource.Name} [[id({resource.Id})]];");
@@ -453,12 +499,39 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (_laneId) args.Add("uint lane [[thread_index_in_simdgroup]]");
             if (_loopSites.Count != 0) args.Add("device DmLoopState& dm_loop [[buffer(28)]]"); // DMSH_LOOP_SLOT
             foreach (string name in _vertexBuiltins) args.Add($"uint {name} [[{name}]]");
-            MetalInterfaceField[] inputs = InterfaceFields(_stageInputs);
+            MetalInterfaceField[] inputs = InterfaceFields(_stageInputs, _perVertexInputs);
             MetalInterfaceField[] outputs = InterfaceFields(_stageOutputs);
+            int Location(MetalInterfaceField field) => int.Parse(field.Attribute.AsSpan(10, field.Attribute.Length - 11));
+            bool vertexPull = Stage == ShaderStage.Vertex && !_vertexLayer && inputs.Length != 0 &&
+                inputs.All(f => f.Attribute.StartsWith("attribute(", StringComparison.Ordinal) &&
+                    f.Type is "float4" or "uint4" or "int4");
+            MetalInterfaceField[] shadowInputs = Stage == ShaderStage.Vertex && inputs.All(f =>
+                f.Attribute.StartsWith("attribute(", StringComparison.Ordinal) && Location(f) < 16)
+                ? inputs.Where(f => f.Type is "int4" or "uint4").Take(15).ToArray() : [];
+            var vertexShadows = shadowInputs.Select((f, i) => new MetalVertexShadow(Location(f), 16 + i,
+                16 + shadowInputs.Length + i <= 30 ? 16 + shadowInputs.Length + i : null, f.Type == "uint4")).ToArray();
             if (inputs.Length != 0)
             {
                 EmitInterface(output, "DmStageIn", inputs);
                 args.Add("DmStageIn stageIn [[stage_in]]");
+            }
+            if (vertexPull)
+            {
+                using var reader = new StreamReader(typeof(MetalGenerator).Assembly.GetManifestResourceStream("dmsh_pull.metal"));
+                output.AppendLine(reader.ReadToEnd());
+            }
+            if (vertexShadows.Length != 0)
+            {
+                var fields = inputs.ToList();
+                for (int i = 0; i < vertexShadows.Length; i++)
+                {
+                    var shadow = vertexShadows[i];
+                    string name = shadowInputs[i].Name;
+                    fields.Add(new(name + "_vf", "float4", $"attribute({shadow.Float})"));
+                    if (shadow.Other is int other)
+                        fields.Add(new(name + "_vo", shadow.SignedOther ? "int4" : "uint4", $"attribute({other})"));
+                }
+                EmitInterface(output, "DmShadowIn", fields.ToArray());
             }
             if (_indexedFragmentInput)
             {
@@ -474,6 +547,27 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("}");
             }
             if (outputs.Length != 0) EmitInterface(output, "DmStageOut", outputs);
+            bool tileSamples = _tileReads.Count != 0;
+            bool tileFetch = Stage == ShaderStage.Fragment && (tileSamples || outputRemap) && outputs.Length is >= 1 and <= 4 &&
+                outputs.All(f => f.Attribute.StartsWith("color(", StringComparison.Ordinal) && f.Type == "float4");
+            if (tileSamples)
+                output.AppendLine($"struct DmTileState {{ int fx[{_tileReads.Count}]; float4 colors[8]; }};");
+            if (tileFetch)
+            {
+                for (int i = 0; i < _tileReads.Count; i++)
+                    output.AppendLine($"constant int dm_fx{i} [[function_constant({i})]];");
+                if (tileSamples)
+                    for (int k = 0; k < 8; k++)
+                        output.AppendLine($"constant bool dm_fb{k} [[function_constant({32 + k})]];");
+                for (int j = 0; j < outputs.Length; j++)
+                    for (int k = 0; k < 8; k++)
+                        output.AppendLine($"constant bool dm_om{j}_{k} [[function_constant({64 + 8 * j + k})]];");
+                output.AppendLine("struct DmTileStageOut\n{");
+                for (int k = 0; k < 8; k++)
+                    for (int j = 0; j < outputs.Length; j++)
+                        output.AppendLine($"    float4 c{j}_{k} [[color({k}), function_constant(dm_om{j}_{k})]];");
+                output.AppendLine("};");
+            }
             bool typedOutput = Stage == ShaderStage.Fragment &&
                 _stageOutputs.Values.Any(f => f.Attribute.StartsWith("color(", StringComparison.Ordinal));
             MetalInterfaceField[] blendOutputs = Stage == ShaderStage.Fragment
@@ -505,6 +599,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
             output.AppendLine("struct DmContext\n{");
             List<string> state = new();
+            if (_tileReads.Count != 0)
+            {
+                output.AppendLine("    thread const DmTileState* tile;");
+                state.Add("nullptr");
+            }
             if (_loopSites.Count != 0)
             {
                 output.AppendLine("    device DmLoopState* loop;");
@@ -614,7 +713,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             string returnType = _stageOutputs.Count == 0 ? "void" : "DmStageOut";
             if (_stageOutputs.Count != 0 || feedbackVertex)
             {
-                output.AppendLine("inline void dm_stage_body(thread DmContext& ctx)");
+                output.AppendLine($"{(_tileReads.Count != 0 ? "__attribute__((always_inline)) " : "")}inline void dm_stage_body(thread DmContext& ctx)");
                 output.AppendLine("{").Append(bodies[0]).AppendLine("}");
             }
             void EmitPrivateState()
@@ -627,7 +726,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 output.AppendLine($"    DmContext ctx = {{{string.Join(", ", state)}}};");
             }
-            void EmitEntry(string name, bool remapDepth, bool typed = false, bool alpha = false, bool discard = false, bool capture = false, bool feedback = false)
+            void EmitEntry(string name, bool remapDepth, bool typed = false, bool alpha = false, bool discard = false, bool capture = false,
+                bool feedback = false, bool tile = false, bool pull = false, bool shadow = false)
             {
                 // Host-only pool marks must not turn an otherwise early depth test into a late one.
                 if (Stage == ShaderStage.Fragment && (def.EarlyZForce ||
@@ -637,6 +737,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     output.AppendLine("[[early_fragment_tests]]");
                 }
                 string parameters = string.Join(", ", args);
+                if (pull)
+                {
+                    var pullArgs = args.Where(a => a != "DmStageIn stageIn [[stage_in]]").ToList();
+                    foreach (string builtin in new[] { "vertex_id", "instance_id", "base_instance" })
+                        if (!_vertexBuiltins.Contains(builtin))
+                            pullArgs.Add($"uint {builtin} [[{builtin}]]");
+                    pullArgs.Add("constant dm_vlayout& dm_lay [[buffer(16)]]");
+                    parameters = string.Join(", ", pullArgs);
+                }
+                if (shadow)
+                    parameters = string.Join(", ", args.Select(a => a == "DmStageIn stageIn [[stage_in]]"
+                        ? "DmShadowIn shadowIn [[stage_in]]" : a));
+                if (tile && tileSamples)
+                    parameters = string.Join(", ", args.Concat(Enumerable.Range(0, 8)
+                        .Select(k => $"float4 fb{k} [[color({k}), function_constant(dm_fb{k})]]")));
                 if (capture || feedback)
                 {
                     List<string> captureArgs = new(args);
@@ -669,8 +784,30 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         ? "constant DmAlphaState& alpha [[buffer(30), function_constant(dm_has_alpha)]]"
                         : "constant DmAlphaState& alpha [[buffer(30)]]"; // DMSH_ALPHA_BUFFER
                 }
-                output.AppendLine($"{qualifier} {(discard || capture || feedback ? "void" : typed ? "DmTypedStageOut" : returnType)} {name}({parameters})");
+                output.AppendLine($"{qualifier} {(discard || capture || feedback ? "void" : tile ? "DmTileStageOut" : typed ? "DmTypedStageOut" : returnType)} {name}({parameters})");
                 output.AppendLine("{");
+                if (pull)
+                {
+                    output.AppendLine("    DmStageIn stageIn;");
+                    foreach (var f in inputs)
+                        output.AppendLine($"    stageIn.{f.Name} = as_type<{f.Type}>(dm_fetch(dm_lay, {Location(f)}u, vertex_id, instance_id, base_instance));");
+                }
+                if (shadow)
+                {
+                    output.AppendLine("    DmStageIn stageIn;");
+                    foreach (var f in inputs)
+                    {
+                        int i = Array.IndexOf(shadowInputs, f);
+                        string v = $"shadowIn.{f.Name}";
+                        if (i >= 0)
+                        {
+                            v += $" | as_type<{f.Type}>(shadowIn.{f.Name}_vf)";
+                            if (vertexShadows[i].Other.HasValue)
+                                v += $" | as_type<{f.Type}>(shadowIn.{f.Name}_vo)";
+                        }
+                        output.AppendLine($"    stageIn.{f.Name} = {v};");
+                    }
+                }
                 if (capture)
                 {
                     output.AppendLine("    uint v = vertex_id - geom.info.x, i = instance_id - geom.info.z;");
@@ -697,6 +834,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     }
                 }
                 EmitPrivateState();
+                if (tile && tileSamples)
+                {
+                    output.AppendLine($"    DmTileState tile = {{{{{string.Join(", ", Enumerable.Range(0, _tileReads.Count).Select(i => $"dm_fx{i}"))}}}, {{}}}};");
+                    for (int k = 0; k < 8; k++)
+                        output.AppendLine($"    if (dm_fb{k}) tile.colors[{k}] = fb{k};");
+                    output.AppendLine("    ctx.tile = &tile;");
+                }
                 if (_stageOutputs.Count == 0)
                 {
                     if (feedback) output.AppendLine("    dm_stage_body(ctx);");
@@ -746,6 +890,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         output.AppendLine("    DmTypedStageOut result = {};");
                         output.Append(typedStores).AppendLine("    return result;");
                     }
+                    else if (tile)
+                    {
+                        output.AppendLine("    DmTileStageOut result = {};");
+                        for (int j = 0; j < outputs.Length; j++)
+                            for (int k = 0; k < 8; k++)
+                                output.AppendLine($"    if (dm_om{j}_{k}) result.c{j}_{k} = ctx.stageOut.{outputs[j].Name};");
+                        output.AppendLine("    return result;");
+                    }
                     else
                     {
                         output.AppendLine("    return ctx.stageOut;");
@@ -761,7 +913,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 EntryAlpha: alphaOutput != null ? "main0_a" : null, EntryTypedDual: dualOutput, EntryTypedLogic: typedOutput,
                 EntryDiscard: Stage == ShaderStage.Vertex && _writesDevice ? "main0_discard" : null,
                 EntryGeometryCapture: captureVertex ? "main0_gs" : null,
-                EntryTransformFeedback: feedbackVertex ? "main0_tf" : null, ViewportMask: _vertexViewportMask);
+                EntryTransformFeedback: feedbackVertex ? "main0_tf" : null, ViewportMask: _vertexViewportMask,
+                TileFetch: tileFetch ? new(_tileReads.ToArray(), _otherTextureReads.Order(StringComparer.Ordinal).ToArray()) : null,
+                VertexPull: vertexPull, VertexShadows: vertexShadows);
             EmitEntry(reflection.Entry, remapDepth: reflection.EntryZeroDepth != null);
             if (reflection.EntryZeroDepth != null) EmitEntry(reflection.EntryZeroDepth, remapDepth: false);
             if (reflection.EntryTyped != null) EmitEntry(reflection.EntryTyped, remapDepth: false, typed: true);
@@ -769,6 +923,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (reflection.EntryDiscard != null) EmitEntry(reflection.EntryDiscard, remapDepth: false, discard: true);
             if (reflection.EntryGeometryCapture != null) EmitEntry(reflection.EntryGeometryCapture, remapDepth: false, capture: true);
             if (reflection.EntryTransformFeedback != null) EmitEntry(reflection.EntryTransformFeedback, remapDepth: false, feedback: true);
+            if (tileFetch) EmitEntry("main0_f", remapDepth: false, tile: true);
+            if (vertexPull)
+            {
+                EmitEntry("main0_p", remapDepth: true, pull: true);
+                EmitEntry("main0_z_p", remapDepth: false, pull: true);
+            }
+            if (vertexShadows.Length != 0)
+            {
+                EmitEntry("main0_v", remapDepth: true, shadow: true);
+                EmitEntry("main0_z_v", remapDepth: false, shadow: true);
+            }
             return output.ToString();
         }
 
@@ -957,9 +1122,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return stores.ToString();
         }
 
-        private static MetalInterfaceField[] InterfaceFields(SortedDictionary<string, (AggregateType Type, string Attribute)> fields) =>
+        private static MetalInterfaceField[] InterfaceFields(
+            SortedDictionary<string, (AggregateType Type, string Attribute)> fields, HashSet<string> perVertex = null) =>
             fields.Select(f => new MetalInterfaceField(f.Key,
-                f.Value.Attribute == "clip_distance" ? "float[8]" : TypeName(f.Value.Type), f.Value.Attribute)).ToArray();
+                f.Value.Attribute == "clip_distance" ? "float[8]" :
+                perVertex?.Contains(f.Key) == true ? "vertex_value<float4>" : TypeName(f.Value.Type), f.Value.Attribute)).ToArray();
 
         private static void EmitInterface(StringBuilder output, string name, MetalInterfaceField[] fields)
         {
@@ -1090,6 +1257,97 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             """;
 
+        private void FindDepthSnap(AstBlock main)
+        {
+            var definitions = new Dictionary<AstOperand, (AstBlock Scope, AstOperation[] Depth, AstOperand[] Samples)>();
+            var samples = new Dictionary<AstOperand, (AstBlock Scope, int Order)>();
+            var depths = new Dictionary<AstOperation, (AstBlock Scope, int Order)>();
+            int order = 0;
+
+            static bool InScope(AstBlock scope, AstBlock target)
+            {
+                for (var block = target; block != null; block = block.Parent)
+                    if (block == scope) return true;
+                return false;
+            }
+
+            (AstOperation[] Depth, AstOperand[] Samples) Trace(IAstNode node, AstBlock scope)
+            {
+                if (node is AstOperand local && definitions.TryGetValue(local, out var facts) && InScope(facts.Scope, scope))
+                    return (facts.Depth, facts.Samples);
+                if (node is not AstOperation op) return ([], []);
+                if (op.Inst == Instruction.Load && op.StorageKind == StorageKind.Input && op.SourcesCount == 2 &&
+                    op.GetSource(0) is AstOperand { Type: OperandType.Constant, Value: (int)IoVariable.FragmentCoord } &&
+                    op.GetSource(1) is AstOperand { Type: OperandType.Constant, Value: 2 })
+                {
+                    depths.TryAdd(op, (scope, order));
+                    return ([op], []);
+                }
+                // A function or another resource access isn't arithmetic on either side of the comparison.
+                if (op.Inst is Instruction.Call or Instruction.Load || op is AstTextureOperation)
+                    return ([], []);
+                var inputs = Enumerable.Range(0, op.SourcesCount).Select(i => Trace(op.GetSource(i), scope)).ToArray();
+                if ((op.Inst & Instruction.FP32) != 0 && (op.Inst & Instruction.Mask) is
+                    Instruction.CompareEqual or Instruction.CompareNotEqual or Instruction.CompareLess or
+                    Instruction.CompareLessOrEqual or Instruction.CompareGreater or Instruction.CompareGreaterOrEqual)
+                {
+                    Pair(inputs[0], inputs[1]);
+                    Pair(inputs[1], inputs[0]);
+                }
+                return (inputs.SelectMany(f => f.Depth).Distinct().ToArray(),
+                    inputs.SelectMany(f => f.Samples).Distinct().ToArray());
+            }
+
+            void Pair((AstOperation[] Depth, AstOperand[] Samples) z, (AstOperation[] Depth, AstOperand[] Samples) d)
+            {
+                if (z.Samples.Length != 0 || d.Depth.Length != 0) return;
+                foreach (var depth in z.Depth)
+                {
+                    var target = depths[depth];
+                    foreach (var sample in d.Samples)
+                    {
+                        var source = samples[sample];
+                        if (source.Order >= target.Order || !InScope(source.Scope, target.Scope)) continue;
+                        if (!_depthSnap.TryGetValue(depth, out var list)) _depthSnap.Add(depth, list = []);
+                        if (!list.Contains(sample)) list.Add(sample);
+                    }
+                }
+            }
+
+            void Visit(AstBlock block)
+            {
+                foreach (IAstNode node in block)
+                {
+                    order++;
+                    if (node is AstAssignment assignment)
+                    {
+                        var facts = Trace(assignment.Source, block);
+                        if (assignment.Destination is not AstOperand
+                            { Type: OperandType.LocalVariable, AddressTaken: false } local || local.Defs.Count != 1) continue;
+                        if (assignment.Source is AstTextureOperation texture &&
+                            texture.Inst is Instruction.TextureSample or Instruction.ImageLoad &&
+                            (texture.Type & SamplerType.Shadow) == 0 && (texture.Flags & TextureFlags.Gather) == 0 &&
+                            texture.Index is 1 or 2 or 4 or 8 && local.VarType == AggregateType.FP32)
+                        {
+                            samples.Add(local, (block, order));
+                            facts = ([], [local]);
+                        }
+                        if (facts.Depth.Length != 0 || facts.Samples.Length != 0)
+                            definitions.Add(local, (block, facts.Depth, facts.Samples));
+                    }
+                    else if (node is AstBlock nested)
+                    {
+                        if (nested.Condition != null) Trace(nested.Condition, block);
+                        Visit(nested);
+                    }
+                }
+            }
+
+            Visit(main);
+            foreach (var list in _depthSnap.Values)
+                list.Sort((a, b) => samples[a].Order.CompareTo(samples[b].Order));
+        }
+
         private void Block(AstBlock block, int depth)
         {
             foreach (IAstNode node in block)
@@ -1099,6 +1357,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     case AstAssignment assignment:
                         var (name, type) = LValue(assignment.Destination);
                         Line(depth, $"{name} = {As(assignment.Source, type)};");
+                        if (Stage == ShaderStage.Fragment && depth == 1 && _function == _functions[0] &&
+                            assignment.Destination is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } tileLocal &&
+                            tileLocal.Defs.Count == 1)
+                        {
+                            _tileDefinitions.Add(tileLocal, assignment.Source);
+                        }
                         if (_writesViewportMask && depth == 1 && _function == _functions[0] &&
                             assignment.Destination is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } local &&
                             local.Defs.Count == 1 && IsViewportUniform(assignment.Source))
@@ -1310,7 +1574,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (inst == Instruction.Copy) return Expression(op.GetSource(0));
             if (inst is Instruction.ImageLoad or Instruction.TextureSample or Instruction.TextureQuerySize or Instruction.Lod) return Image((AstTextureOperation)op);
             if (inst == Instruction.ImageAtomic) return ImageAtomic((AstTextureOperation)op);
-            if (inst == Instruction.Load) return Load(op);
+            if (inst == Instruction.Load)
+            {
+                var (value, type) = Load(op);
+                if (_depthSnap.TryGetValue(op, out var samples))
+                    foreach (var sample in samples)
+                        value = $"dm_depth_snap({value}, {As(sample, AggregateType.FP32)}, dm_depth_width)";
+                return (value, type);
+            }
             if (inst == Instruction.Call) return Call(op);
             if (inst is Instruction.AtomicAdd or Instruction.AtomicOr or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32 or Instruction.AtomicCompareAndSwap)
             {
@@ -1583,12 +1854,28 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 return ("simd_is_helper_thread()", AggregateType.Bool);
             }
+            if (Stage == ShaderStage.Fragment && !output && io == IoVariable.UserDefinedPerVertex && count == 3)
+            {
+                int encoded = Constant(op.GetSource(1));
+                if ((uint)encoded >= Constants.MaxAttributes * 3u) throw Unsupported("per-vertex attribute location");
+                int location = encoded / 3;
+                string field = $"v{location}";
+                if (_stageInputs.ContainsKey(field) && !_perVertexInputs.Contains(field))
+                {
+                    throw Unsupported($"attribute {location} read both per vertex and as an ordinary input");
+                }
+                _perVertexInputs.Add(field);
+                _stageInputs[field] = (AggregateType.Vector4 | AggregateType.FP32, $"user(locn{location})");
+                string vertex = (encoded % 3) switch { 0 => "first", 1 => "second", _ => "third" };
+                return ($"ctx.stageIn.{field}.get(vertex_index::{vertex})[{As(op.GetSource(2), AggregateType.S32)}]", AggregateType.FP32);
+            }
             if (Stage == ShaderStage.Fragment && !output && io == IoVariable.UserDefined && defs.IaIndexing && count == 3)
             {
                 string Input(int location) => $"ctx.stageIn.v{location}";
                 string component = As(op.GetSource(2), AggregateType.S32);
                 void Declare(int location)
                 {
+                    CheckInterpolatedInput(location);
                     _stageInputs[$"v{location}"] = (AggregateType.Vector4 | AggregateType.FP32,
                         $"user(locn{location}){FragmentInterpolation(defs, location)}");
                 }
@@ -1618,6 +1905,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 if (Stage == ShaderStage.Fragment && !output)
                 {
+                    CheckInterpolatedInput(location);
                     attribute += FragmentInterpolation(defs, location);
                 }
             }
@@ -1664,6 +1952,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             AggregateType element = type & AggregateType.ElementTypeMask;
             if (type != element) value += $"[{As(op.GetSource(count - 1), AggregateType.S32)}]";
             return (value, element);
+        }
+
+        private void CheckInterpolatedInput(int location)
+        {
+            if (_perVertexInputs.Contains($"v{location}"))
+            {
+                throw Unsupported($"attribute {location} read both per vertex and as an ordinary input");
+            }
         }
 
         private (string, AggregateType) LoadSupport(AstOperation op, BufferDefinition buffer, int field)
@@ -1731,6 +2027,67 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private static string IsNan(string value, string uintType) =>
             $"((as_type<{uintType}>({value}) & 0x7fffffffu) > 0x7f800000u)";
 
+        private IAstNode TileSource(IAstNode value)
+        {
+            while (true)
+            {
+                if (value is AstOperand local && _tileDefinitions.TryGetValue(local, out var source))
+                    value = source;
+                else if (value is AstOperation { Inst: Instruction.Copy } copy)
+                    value = copy.GetSource(0);
+                else
+                    return value;
+            }
+        }
+
+        private bool TileUniform(IAstNode node, out int binding, out int field, out int row, out int lane)
+        {
+            binding = field = row = lane = 0;
+            if (TileSource(node) is not AstOperation { Inst: Instruction.Load, StorageKind: StorageKind.ConstantBuffer } load ||
+                load.SourcesCount is < 3 or > 4 ||
+                load.GetSource(0) is not AstOperand { Type: OperandType.Constant } b ||
+                load.GetSource(1) is not AstOperand { Type: OperandType.Constant } f ||
+                load.GetSource(2) is not AstOperand { Type: OperandType.Constant } r)
+                return false;
+            if (load.SourcesCount == 4)
+            {
+                if (load.GetSource(3) is not AstOperand { Type: OperandType.Constant, Value: >= 0 and < 4 } l)
+                    return false;
+                lane = l.Value;
+            }
+            else if (b.Value != SupportBuffer.Binding)
+                return false;
+            (binding, field, row) = (b.Value, f.Value, r.Value);
+            return true;
+        }
+
+        private int[] TileCoordinate(IAstNode coordinate, int axis)
+        {
+            if (TileSource(coordinate) is not AstOperation multiply ||
+                (multiply.Inst & (Instruction.Mask | Instruction.FP32 | Instruction.FP64)) != (Instruction.Multiply | Instruction.FP32))
+                return null;
+            for (int i = 0; i < 2; i++)
+            {
+                if (!TileUniform(multiply.GetSource(1 - i), out int binding, out int field, out int row, out int lane) ||
+                    field != 0 || (uint)row >= 4096 ||
+                    !_parameters.Properties.ConstantBuffers.TryGetValue(binding, out var uniform) ||
+                    !uniform.Name.StartsWith("fp_c", StringComparison.Ordinal) ||
+                    !int.TryParse(uniform.Name.AsSpan(4), out int bank) || bank is < 3 or > 16)
+                    continue;
+                var pixel = TileSource(multiply.GetSource(i));
+                if (pixel is AstOperation divide &&
+                    (divide.Inst & (Instruction.Mask | Instruction.FP32 | Instruction.FP64)) == (Instruction.Divide | Instruction.FP32) &&
+                    TileUniform(divide.GetSource(1), out int scale, out int member, out int index, out _) &&
+                    scale == SupportBuffer.Binding && member == (int)SupportBufferField.RenderScale && index == 0)
+                    pixel = TileSource(divide.GetSource(0));
+                if (pixel is AstOperation { Inst: Instruction.Load, StorageKind: StorageKind.Input, SourcesCount: 2 } load &&
+                    load.GetSource(0) is AstOperand { Type: OperandType.Constant, Value: (int)IoVariable.FragmentCoord } &&
+                    load.GetSource(1) is AstOperand { Type: OperandType.Constant } component && component.Value == axis)
+                    return [bank - 3, row, lane];
+            }
+            return null;
+        }
+
         private (string, AggregateType) Image(AstTextureOperation op)
         {
             bool query = op.Inst == Instruction.TextureQuerySize;
@@ -1752,6 +2109,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             TextureDefinition? separateSampler = op.IsSeparate ? props.Textures[op.GetSamplerSetAndBinding()] : null;
             bool textureIndexed = def.ArrayLength != 1;
             bool samplerIndexed = separateSampler is { ArrayLength: not 1 };
+            int tileSlot = -1;
+            if (Stage == ShaderStage.Fragment && sampled)
+            {
+                if (_tileSamples.TryGetValue(op, out int known))
+                    tileSlot = known;
+                else if (_function == _functions[0] && op.Inst == Instruction.TextureSample &&
+                    op.Type == SamplerType.Texture2D && op.Flags == TextureFlags.None &&
+                    !textureIndexed && !def.Separate && !op.IsSeparate && op.SourcesCount == 2 &&
+                    _tileReads.Count < 32 && TileCoordinate(op.GetSource(0), 0) is { } x &&
+                    TileCoordinate(op.GetSource(1), 1) is { } y)
+                {
+                    tileSlot = _tileReads.Count;
+                    _tileSamples.Add(op, tileSlot);
+                    _tileReads.Add(new(def.Name, x, y));
+                }
+                else
+                    _otherTextureReads.Add(def.Name);
+            }
             bool rowWrapped = !textureIndexed && def.Type == SamplerType.Texture2D && props.BufferRowWidths.ContainsKey(key);
             if ((textureIndexed && !def.UniformHandleTable && !def.BindlessPool) ||
                 (samplerIndexed && separateSampler is { BindlessPool: false }) ||
@@ -2037,10 +2412,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     }
                     string offsetArg = offset ? $", {delta}" : "";
                     expr = $"{image}.sample({args}{lod}{offsetArg})";
+                    if (element == AggregateType.FP32 && !textureIndexed && !samplerIndexed &&
+                        samplerName.EndsWith("Smplr", StringComparison.Ordinal))
+                    {
+                        if (!_borderSamplers.ContainsKey(samplerName) && _borderSamplers.Count < 32)
+                            _borderSamplers.Add(samplerName, _borderSamplers.Count);
+                        if (_borderSamplers.TryGetValue(samplerName, out int bit))
+                            expr = $"dm_sample_border({image}, {samplerResource}, {samplerResource}_w, ctx.resources->dm_border, {bit}u, {safeCoords}{layer}{lod}{offsetArg})";
+                    }
                 }
             }
 
             if (op.Index is <= 0 or > 15) throw Unsupported($"image result mask {op.Index}");
+            if (tileSlot >= 0)
+                expr = $"(ctx.tile != nullptr && ctx.tile->fx[{tileSlot}] >= 0 ? ctx.tile->colors[ctx.tile->fx[{tileSlot}]] : {expr})";
             string swizzle = new("xyzw".Where((_, i) => (op.Index & (1 << i)) != 0).ToArray());
             return ($"{expr}.{swizzle}", op.GetVectorType(element));
         }
