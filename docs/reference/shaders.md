@@ -2633,6 +2633,20 @@ Direct Metal emits `main0_u` from the same structured shader body as `main0` and
 - **Fix:** late SSA common-subexpression elimination shares identical pure operations, fragment input reads, and read-only host support-buffer loads where the earlier expression dominates the later one. Direct Metal inlines single-use, same-block arithmetic in the structured IR and retains shared values. A plain reciprocal and ordinary multiplies need no correction; directed multiplies still each correct their own product. Their signed FTZ checks test for a zero exponent and keep the sign bit when flushing.
 - **Found on:** the synthetic perspective and reciprocal fixtures in `test_dmsh_metal_codegen.py`; no game GPU timing measured.
 
+### Reversed unsigned bit scans
+
+- **Symptom:** a trailing-zero scan emits bit reversal, a leading-bit scan, and an index adjustment.
+- **Cause:** `BREV` followed by `FLO.U32.SH` uses the leading bit of the reversed word to find the original word's lowest set bit. `FLO` returns `-1` for zero.
+- **Fix:** match the unsigned IR idiom, including its zero sentinel, and fold it to `FindLSB`. Direct Metal emits `ctz` and retains the `-1` result for zero.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders), nine occurrences across two inspected shaders. The decoded fixture checks zero and nonzero results on the Apple GPU; gameplay speed has not been measured.
+
+### Repeated texture coordinate expressions
+
+- **Symptom:** Direct Metal writes the same floating-point coordinate expression both as a sample coordinate and inside its NaN check.
+- **Cause:** the NaN-safe `select` expands the same expression into both arguments, even if the coordinate was an inlined expression tree.
+- **Fix:** pass the vector once to `dm_sample_coords`; the helper retains the bitwise NaN test and replaces only NaN lanes with zero.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders). The generated source is smaller in most inspected cases; this is not evidence that the GPU executes fewer instructions.
+
 ### FMNMX and HMNMX2 signed-zero ordering
 
 - **Symptom:** minimum or maximum returns the wrong sign for a zero result. On the recorded Orin inputs, `max(+0, -0)` returns +0 while the translation can return -0. A subsequent reciprocal or sign test can distinguish the results.

@@ -33,6 +33,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly HashSet<string> _perVertexInputs = new(StringComparer.Ordinal);
         private readonly Dictionary<AstOperation, List<AstOperand>> _depthSnap = new();
         private readonly Dictionary<string, int> _borderSamplers = new(StringComparer.Ordinal);
+        private bool _sanitizeSampleCoords;
         private readonly Dictionary<AstTextureOperation, int> _tileSamples = new();
         private readonly List<MetalTileSample> _tileReads = new();
         private readonly HashSet<string> _otherTextureReads = new(StringComparer.Ordinal);
@@ -262,6 +263,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
             }
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
+            if (_sanitizeSampleCoords)
+            {
+                output.AppendLine("""
+                    template <ushort N>
+                    inline __attribute__((always_inline)) vec<float, N> dm_sample_coords(vec<float, N> coord)
+                    {
+                        using Bits = vec<uint, N>;
+                        return select(coord, vec<float, N>(0.0f), (as_type<Bits>(coord) & 0x7fffffffu) > 0x7f800000u);
+                    }
+                    """);
+            }
             if (_borderSamplers.Count != 0)
             {
                 output.AppendLine("""
@@ -2385,7 +2397,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     string method = op.Index == 0 ? "calculate_clamped_lod" : "calculate_unclamped_lod";
                     return ($"{image}.{method}({samplerResource}, {coord})", AggregateType.FP32);
                 }
-                string safeCoords = $"select({coord}, float{dims}(0.0f), {IsNan(coord, $"uint{dims}")})";
+                _sanitizeSampleCoords = true;
+                string safeCoords = $"dm_sample_coords({coord})";
                 string args = $"{samplerResource}, {safeCoords}{layer}";
                 if (gather)
                 {

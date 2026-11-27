@@ -209,6 +209,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         {
             Operand cond = operation.GetSource(0);
 
+            // Unsigned FLO.SH on reversed bits is a trailing-zero count with -1 for zero.
+            Operand msb = operation.GetSource(2);
+            if (msb.AsgOp is Operation { Inst: Instruction.FindMSBU32 } find &&
+                find.GetSource(0).AsgOp is Operation { Inst: Instruction.BitfieldReverse } reverse &&
+                cond.AsgOp is Operation { Inst: Instruction.CompareNotEqual } test &&
+                operation.GetSource(1).AsgOp is Operation { Inst: Instruction.BitwiseExclusiveOr } xor &&
+                MatchesBinary(test, msb, -1) && MatchesBinary(xor, msb, 31))
+            {
+                operation.TurnInto(Instruction.FindLSB, reverse.GetSource(0));
+                return;
+            }
+
             if (cond.Type != OperandType.Constant)
             {
                 return;
@@ -222,6 +234,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             operation.TurnIntoCopy(source);
         }
+
+        private static bool MatchesBinary(Operation operation, Operand value, int constant) =>
+            (operation.GetSource(0) == value && IsConstEqual(operation.GetSource(1), constant)) ||
+            (operation.GetSource(1) == value && IsConstEqual(operation.GetSource(0), constant));
 
         private static bool IsConstEqual(Operand operand, int comparand)
         {

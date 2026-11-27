@@ -308,6 +308,36 @@ class MetalCodeGen(unittest.TestCase):
             self.assertEqual(body.count('ctx.resources->support_buffer['), 1, body)
             self.assertEqual(body.count(' / '), 2, body)
 
+    def translate_reverse_unsigned_flo(self, root):
+        hi, lo = ampere.HalfRed.LDG_R6
+        read = hi, (lo & ~(255 << 16)) | 19 << 16
+        brev = (0x001e240000000000, 0x0000001300067301)  # BREV R6, R19
+        flo = (0x000fc200000e0400, 0x0000000600067300)  # FLO.U32.SH R6, R6
+        store = (0x000fe20000000900, 0x0000000608ff7986)
+        result = self.translate_code(root, 'metal', (
+            ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5,
+            *map(ampere.waiting, (read, brev, flo, store)), ampere.EXIT))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return (root / 'metal.metal').read_text()
+
+    def test_reverse_and_unsigned_flo_shift_emit_trailing_zero_count(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = self.translate_reverse_unsigned_flo(Path(work))
+            self.assertIn('ctz(', source)
+            self.assertIn(')), -1, ', source)
+            self.assertNotIn('reverse_bits(', source)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_reverse_and_unsigned_flo_shift_gpu_results(self):
+        import metal_kernel
+
+        with tempfile.TemporaryDirectory() as work:
+            source = self.translate_reverse_unsigned_flo(Path(work))
+            for value, expected in ((0, 0xffffffff), (1, 0), (12, 2), (0x80000000, 31)):
+                with self.subTest(value=value):
+                    self.assertEqual(metal_kernel.run(source, 'main0', [0, value], 1, argument_buffer=True),
+                                     [expected, value])
+
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_double_reciprocal_lowers_before_direct_metal_emission(self):
         import metal_kernel
@@ -569,6 +599,9 @@ kernel void probe(device uint* out [[buffer(0)]]) {
             self.assertEqual(result.returncode, 0, result.stderr)
             source = (root / 'metal.metal').read_text()
             self.assertIn('dm_sample_border(ctx.resources->fp_t_tcb_8,', source)
+            body = source.split('inline void dm_stage_body(thread DmContext& ctx)\n{', 1)[1].split('\n}', 1)[0]
+            self.assertEqual(body.count('dm_sample_coords(float2('), 1, body)
+            self.assertNotIn('as_type<uint2>(float2(', body)
             res = json.loads((root / 'metal.res.json').read_text())
             bindings = dmsh_reflect.reflect('metal', 'ps', '', res)
             self.assertEqual([(b['kind'], b.get('border_bit')) for b in bindings],
