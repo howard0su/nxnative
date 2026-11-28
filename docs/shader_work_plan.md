@@ -31,7 +31,7 @@ compilation outside gameplay timing runs.
   host loads the candidate library on the recorded Ocarina of Time route.
   See the full unordered-comparison build in the
   [Ocarina of Time game note](../dm/games/0400486024DEC000/README.md).
-- [ ] Rebase the shader work on `origin/main`. Reconcile the FP16 rounding ABI
+- [x] Rebase the shader work on `origin/main`. Reconcile the FP16 rounding ABI
   first, then verify the affected lowering and GPU readback fixtures against
   that ABI.
 - [ ] Make `dm_pool_mark` the first isolated Ocarina of Time GPU A/B. Use
@@ -40,13 +40,15 @@ compilation outside gameplay timing runs.
   input route, render scale, prewarm, cache, and mesh settings. Check the
   captured output and per-frame draw, dispatch, and pass counts before
   comparing warmed GPU times. Exclude pipeline setup and periodic discovery
-  probes from the timing window.
-- [ ] Verify the prewarm, cache, and mesh host changes during the rebase.
-- [ ] Once the merged source is settled, rebuild `dmsh_xlate`, update
+  probes from the timing window. The first reversed-phase pair finished with
+  different screenshots and workloads. See the pool mark phases in the
+  [Ocarina of Time game note](../dm/games/0400486024DEC000/README.md).
+- [x] Verify the prewarm, cache, and mesh host changes during the rebase.
+- [x] Once the merged source is settled, rebuild `dmsh_xlate`, update
   `dmsh_chain.lock`, and regenerate `dmsh_chain.h` from that source. Rebuild the
   stamped shader libraries and host. Confirm that each validation run loads
-  the archive for its host's chain and profile inputs, and repeat the isolated
-  A/B with those artifacts.
+  the archive for its host's chain and profile inputs. The Mac runs loaded
+  chain `28a7cec35f49` with profile inputs `090ee23b4f45`.
 
 ## 0. Pin the inputs
 
