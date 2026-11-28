@@ -756,9 +756,12 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
             return hi, (lo & ~((0xffffff << 40) | (0xff << 16))) | offset << 40 | reg << 16
 
         swz_hi, swz_lo = self.SWIZZLE_ADD
+        byte_index = (0x000fe200078e02ff, 0x0000000405057824)  # IMAD R5, R5, 4, RZ
+        store = (0x000fe20008000904, 0x0000100605ff7986)  # STG.E [R5 + UR4.64 + 16], R6
         return (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, load(19, 4), load(21, 8),
+                ampere.s2r_tid(5), ampere.waiting(byte_index),
                 ampere.waiting((swz_hi, swz_lo & ~(0xff << 32) | selector << 32)),
-                ampere.waiting((0x000fe20000000900, 0x0000000608ff7986)), ampere.EXIT)
+                ampere.waiting(store), ampere.EXIT)
 
     def swizzle_probe(self, root, selector, form):
         """The emitted helper, or a plain add or subtract: what dropping the helper would leave for those positions."""
@@ -795,21 +798,26 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
         return ctypes.c_float(total).value   # the guest's one float32 add, overflow included
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'needs Metal')
-    def test_the_swizzle_add_helper_matches_the_guest_at_every_lane_position(self):
-        # Uniform selectors, which cost one add once the index folds, and the mixed ones Ocarina of Time's seen
-        # shaders use, at each of the four positions of the quad.
+    def test_decoded_swizzle_add_matches_the_guest_at_every_lane_position(self):
+        # Execute the translated instruction and write each quad lane's result to a separate word.
         import math
         import metal_kernel
         import struct
-        values = ((2.0, 10.0), (-2.0, 10.0), (2.0, 2.0), (0.0, -0.0), (-0.0, 0.0), (float('inf'), 1.0),
-                  (float('nan'), 1.0), (float('inf'), float('inf')), (float('inf'), -float('inf')),
+        values = ((2.0, 10.0), (-2.0, 10.0), (2.0, 2.0), (0.0, -0.0), (-0.0, 0.0), (-0.0, -0.0),
+                  (float('inf'), 1.0), (-float('inf'), 1.0), (float('nan'), 1.0), (1.0, float('nan')),
+                  (float('inf'), float('inf')), (float('inf'), -float('inf')),
                   (-3.4028234663852886e+38, 1e+38), (3.4028234663852886e+38, 3.4028234663852886e+38))
+        inputs = [[0, *struct.unpack('<2I', struct.pack('<2f', *pair)), 0x12345678, *([0xdeadbeef] * 4)]
+                  for pair in values]
         for selector in (0x00, 0x55, 0xaa, 0xff, 0x66, 0x5a, 0xeb, 0x0f):
             with self.subTest(selector=selector), tempfile.TemporaryDirectory() as work:
-                probe = self.swizzle_probe(Path(work), selector, 'helper')
-                for x, y in values:
-                    words = [struct.unpack('<I', struct.pack('<f', v))[0] for v in (x, y)] + [0] * 6
-                    out = metal_kernel.run(probe, 'probe', words, 4)
+                root = Path(work)
+                result = self.translate_code(root, 'metal', self.swizzle_add_job(selector))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / 'metal.metal').read_text()
+                results = metal_kernel.run_cases(source, 'main0', inputs, 4, argument_buffer=True)
+                for (x, y), before, out in zip(values, inputs, results, strict=True):
+                    self.assertEqual(out[:4], before[:4])
                     for lane in range(4):
                         want = self.guest_swizzle(x, y, selector, lane)
                         got = struct.unpack('<f', struct.pack('<I', out[4 + lane]))[0]
