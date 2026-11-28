@@ -3,9 +3,9 @@ addresses with the extended (.E) high word.
 
   DMSH_TEST_XLATE=/absolute/path/to/dmsh_xlate python3 -m unittest -v dm/tools/tests/test_global_memory.py
 
-Requires spirv-val on PATH (spirv-cross is the in-repo build). DMSH_TEST_METAL=1 also compiles each shader with the builds' own Metal compiles (DMSH_TEST_METAL_SDKS:
-macosx, iphoneos or both; default macosx), and DMSH_TEST_GPU=1 with it runs each one on the Mac's GPU (dm/gfx/tests/t_global_memory.m) and checks all 1,024 words of
-its buffer against the reference model below.
+Requires spirv-val on PATH (spirv-cross is the in-repo build). DMSH_TEST_METAL=1 compiles both backends' output with the builds' own Metal compiles (DMSH_TEST_METAL_SDKS:
+macosx, iphoneos or both; default macosx). With DMSH_TEST_GPU=1, both generated shaders run on the Mac's GPU (dm/gfx/tests/t_global_memory.m) and all 1,024 words of each
+buffer are checked against the reference model below.
 
 Every shader reaches one 4 KB buffer at a 40-bit guest address, which c0 holds as a descriptor (the address at c0 0x140 / 0x144, the size at 0x148). Two routes:
 - 'c0': the address is the descriptor's, plus an advance from the thread ID (a 64-bit IADD.CC / IADD.X, as compiled code adds an index). The translator turns the
@@ -149,31 +149,39 @@ SHADER_ARGS = ('via', 'disp', 'advance', 'extended', 'pred_inv', 'runtime_pred',
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'translator not configured (DMSH_TEST_XLATE)')
 class GlobalMemory(unittest.TestCase):
-    def translate(self, work, key, code):
+    def translate(self, work, key, code, backend='spirv'):
         (work / (key + '.bin')).write_bytes(code)
-        (work / 'jobs.json').write_text(json.dumps([dict(key=key, stage='cs', code=str(work / (key + '.bin')), local=[1, 1, 1], debug=True)]))
+        (work / 'jobs.json').write_text(json.dumps([dict(key=key, backend=backend, stage='cs', code=str(work / (key + '.bin')), local=[1, 1, 1], debug=True)]))
         return subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), str(work)], capture_output=True, text=True)
 
     def test_cases(self):
+        backends = ('spirv', 'metal') if os.environ.get('DMSH_TEST_METAL') == '1' else ('spirv',)
         with tempfile.TemporaryDirectory(prefix='dm-global-memory-') as tmp:
-            work = Path(tmp)
-            for name, op, args, (hi, lo), pred_input in CASES:
-                with self.subTest(name):
-                    result = self.translate(work, name, shader(op, **{k: v for k, v in args.items() if k in SHADER_ARGS}))
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    res = json.loads((work / (name + '.res.json')).read_text())
-                    self.assertFalse([n for n in res['notes'] if 'not implemented' in n], res['notes'])
-                    pool = {(b['cb_slot'], b['cb_offset']) for b in res['sbufs']} & {(255, 0), (255, 1)}   # the pool table and its write log
-                    self.assertEqual(bool(pool), args.get('via') == 'pointer', res['sbufs'])
-                    spv = work / (name + '.spv')
-                    subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(spv)], check=True)
-                    if op == 'cas' and args.get('runs', True):
-                        self.assertIn(OP_ATOMIC_COMPARE_EXCHANGE, spirv_opcodes(spv), 'ATOM.CAS must compare and exchange')
-                    msl = work / (name + '.metal')
-                    subprocess.run([str(SPIRV_CROSS), *XC, str(spv), '--output', str(msl)], check=True)
-                    c0 = {0x140: lo, 0x144: hi, 0x148: 4096, 0x150: pred_input}
-                    want = expected(op, guest=hi << 32 | lo, **args)
-                    self.metal(work, name, msl, res['sbufs'], c0, want, [f'w{i}={want[i]:#x}' for i in (2, 3)] + [f'guest={hi << 32 | lo:#x}'] if pool else [])
+            for backend in backends:
+                work = Path(tmp) / backend
+                work.mkdir()
+                for name, op, args, (hi, lo), pred_input in CASES:
+                    with self.subTest(name=name, backend=backend):
+                        code = shader(op, **{k: v for k, v in args.items() if k in SHADER_ARGS})
+                        result = self.translate(work, name, code, backend)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        res = json.loads((work / (name + '.res.json')).read_text())
+                        self.assertFalse([n for n in res['notes'] if 'not implemented' in n], res['notes'])
+                        pool = {(b['cb_slot'], b['cb_offset']) for b in res['sbufs']} & {(255, 0), (255, 1)}
+                        self.assertEqual(bool(pool), args.get('via') == 'pointer', res['sbufs'])
+                        spv, msl = (work / f'{name}{suffix}' for suffix in ('.spv', '.metal'))
+                        if backend == 'spirv':
+                            subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(spv)], check=True)
+                            if op == 'cas' and args.get('runs', True):
+                                self.assertIn(OP_ATOMIC_COMPARE_EXCHANGE, spirv_opcodes(spv), 'ATOM.CAS must compare and exchange')
+                            subprocess.run([str(SPIRV_CROSS), *XC, str(spv), '--output', str(msl)], check=True)
+                        else:
+                            self.assertTrue(msl.is_file())
+                            self.assertFalse(spv.exists())
+                        c0 = {0x140: lo, 0x144: hi, 0x148: 4096, 0x150: pred_input}
+                        want = expected(op, guest=hi << 32 | lo, **args)
+                        extra = [f'w{i}={want[i]:#x}' for i in (2, 3)] + [f'guest={hi << 32 | lo:#x}'] if pool else []
+                        self.metal(work, name, msl, res['sbufs'], c0, want, extra)
 
     def metal(self, work, name, msl, sbufs, c0, want, extra):
         if os.environ.get('DMSH_TEST_METAL') != '1':
