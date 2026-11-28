@@ -182,10 +182,68 @@ def partner_suffix(label):
     return '_' + stem.partition('_')[2] if '_' in stem else stem
 
 
+def read_pairs(profile):
+    render = pso.read_pairs_files(profile.table(name) for name in ('shader_pairs.tsv', 'pso_pairs.tsv'))
+    mesh_file = profile.table('mesh_pairs.tsv')
+    if not mesh_file.is_file():
+        return render
+    triples = [tuple(row.split('\t')[:4]) for row in mesh_file.read_text().splitlines() if row.startswith('M\t')]
+    return [*render, *(row for row in dict.fromkeys(triples) if len(row) == 4)]
+
+
+def mesh_contexts(lib, chain, pairs, zero):
+    # Reconstruct only the bases that can be compiled with the generic descriptor.
+    reflections, functions = {}, {}
+
+    def reflection(key):
+        if key not in reflections:
+            try: reflections[key] = json.loads((lib / f'{key}_b.json').read_bytes())
+            except (OSError, ValueError): reflections[key] = {}
+        row = reflections[key]
+        return row if isinstance(row, dict) and row.get('chain') == chain else {}
+
+    def host_entry(stem, entry):
+        if stem not in functions:
+            try: functions[stem] = pso.constants(lib / f'{stem}.metallib')
+            except (OSError, ValueError): functions[stem] = {}
+        entries = functions[stem]
+        return entry in entries and all(c in pso.HOST_CONSTANTS for c in entries[entry])
+
+    for pair in pairs:
+        if len(pair) == 4:
+            _, task, mesh, fragment = pair
+        else:
+            task, (mesh, fragment) = '-', pair
+        if fragment == '-':
+            continue  # The host provides an in-memory fragment function for depth-only draws.
+        mj = reflection(mesh)
+        meta = mj.get('mesh_stage')
+        if not isinstance(meta, dict) or meta.get('kind') != 'ms' or meta.get('prim') or bool(meta.get('task', True)) != (task != '-'):
+            continue
+        me = mj.get('entry_z') if zero and mj.get('entry_z') else mj.get('entry') or 'main0'
+        if task == '-':
+            ol, oe, ot, payload = mesh + '_b', mj.get('entry_object'), 1, 16
+        else:
+            tj = reflection(task)
+            tm = tj.get('mesh_stage')
+            if not isinstance(tm, dict) or tm.get('kind') != 'ts':
+                continue
+            ol, oe, ot = task + '_b', tj.get('entry') or 'main0', int(tm.get('threads') or 0)
+            raw = int(tm.get('payload') or 0)
+            payload = 16 if raw > pso.abi.MESH_PAYLOAD_MAX else (raw + 15) & ~15
+        fj = reflection(fragment)
+        mt = int(meta.get('threads') or 0)
+        if not ot or not mt or not oe or not fj or (fj.get('raster') or {}).get('primitive_id'):
+            continue
+        ml, fl, fe = mesh + '_b', fragment + '_b', fj.get('entry') or 'main0'
+        if all(host_entry(stem, entry) for stem, entry in ((ol, oe), (ml, me), (fl, fe))):
+            yield ol, oe, ml, me, fl, fe, payload, ot, mt
+
+
 def contexts(lib, pairs, zero, keys):
     chain = shader_lib.name_of(lib).removeprefix('b-')
-    render, _, _ = pso.plan(lib, chain, pairs, zero)
-    mesh, _, _ = pso.plan_mesh(lib, chain, pairs, zero)
+    render, _, _ = pso.plan(lib, chain, (row for row in pairs if len(row) == 2), zero)
+    mesh = mesh_contexts(lib, chain, pairs, zero)
     compute, _ = pso.plan_compute(lib, chain, (f'{key}_b' for key, stage in sorted(keys.items()) if stage == 'compute'))
     result = {}
 
@@ -225,7 +283,7 @@ def native(lib, context, stages, options, decoder, work):
         else:
             bases, computes, meshes = ((pipe,), (), ()) if kind == 'render' else (
                 ((), (pipe,), ()) if kind == 'compute' else ((), (), (pipe,)))
-            config = pso.script(lib, bases, computes, meshes)
+            config = pso.script(lib, bases, computes, meshes=meshes)
         labels = stage_libraries(config)
         library_hashes = {}
         for entry in config['libraries']:
@@ -601,8 +659,7 @@ def main(argv=None):
             if not sep or not path or key not in mapping or key in options.pipelines:
                 raise ValueError(f'invalid or duplicate pipeline override: {item}')
             options.pipelines[key] = str(Path(path).resolve())
-        pairs = pso.read_pairs(pso.pair_text(profile.table(n) for n in
-                                           ('shader_pairs.tsv', 'pso_pairs.tsv', 'mesh_pairs.tsv')))
+        pairs = read_pairs(profile)
         old, new = inventory(options.baseline), inventory(options.candidate)
         for path in (options.baseline, options.candidate):
             stamp = shader_lib.read_stamp(path)

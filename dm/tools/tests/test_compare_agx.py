@@ -28,6 +28,40 @@ def macho(name, payload):
 
 
 class CompareAgx(unittest.TestCase):
+    def test_mesh_context_keeps_specialization_with_generated_triples(self):
+        task, mesh, pixel = ('1' * 16, '2' * 16, '3' * 16)
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            lib = folder / 'b-test'
+            lib.mkdir()
+            (folder / 'shader_pairs.tsv').write_text('# cover\n' + f'{mesh}\t{pixel}\n')
+            (folder / 'pso_pairs.tsv').write_text('')
+            (folder / 'mesh_pairs.tsv').write_text(f'M\t{task}\t{mesh}\t{pixel}\n')
+            profile = SimpleNamespace(table=lambda name: folder / name)
+            rows = {task: {'mesh_stage': {'kind': 'ts', 'threads': 32, 'payload': 17}},
+                    mesh: {'mesh_stage': {'kind': 'ms', 'threads': 64, 'task': True}},
+                    pixel: {}}
+            for key, row in rows.items():
+                (lib / f'{key}_b.json').write_text(json.dumps(dict(row, chain='test')))
+
+            def constants(path):
+                return {'main0': ('dm_pool_mark_off',) if path.name.startswith(pixel) else ()}
+
+            pairs = agx.read_pairs(profile)
+            with patch.object(agx.pso, 'constants', constants):
+                contexts = agx.contexts(lib, pairs, False, rows)
+                kind, pipe = next(iter(contexts[mesh, 'mesh']))
+                self.assertEqual(kind, 'mesh')
+                config = agx.pso.script(lib, (), meshes=(pipe,))
+            self.assertEqual(agx.stage_libraries(config), {'object': task + '_b', 'mesh': mesh + '_b',
+                                                         'fragment': pixel + '_b'})
+            desc, = config['pipeline_descriptors']['mesh_render_pipeline_descriptors']
+            self.assertEqual(desc['payload_memory_length'], 32)
+            self.assertEqual(desc['max_total_threads_per_mesh_threadgroup'], 64)
+            spec, = config['function_descriptors']['specialized_function_descriptors']
+            self.assertEqual(spec['constant_values'][0]['id']['data'], agx.pso.abi.POOL_MARK_FC)
+            self.assertIs(spec['constant_values'][0]['value']['data'], False)
+
     def test_native_count_checks_nested_code_and_rejects_unknown_instructions(self):
         desc = SimpleNamespace(matches=lambda word: word == 1, decode_size=lambda _: 2, decode_mnem=lambda _: 'load')
         decoder = SimpleNamespace(instruction_descriptors=[desc], opcode_to_number=lambda b: int.from_bytes(b[:2], 'little'))

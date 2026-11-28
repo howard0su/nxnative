@@ -266,9 +266,10 @@ def cut_entries(lib_dir, bases, computes=()):
     return found
 
 
-def script(lib_dir, bases, computes=(), constants_map=None):
+def script(lib_dir, bases, computes=(), constants_map=None, *, meshes=()):
     """A Metal 4 pipelines script (metal4-pipelines-script(5), the .mtl4-json format metal-tt reads) with one render pipeline descriptor per base, and one compute pipeline descriptor per
     compute pipeline (library, entry) that names the function alone, as the host's lookup does (cps_bundle in nvn_mtl.m: no threadgroup size, no indirect command buffers).
+    Mesh comparisons can supply object, mesh, and fragment entries with the payload size and thread limits.
     A function that declares constants is named through its specialization by constants_map (default HOST_CONSTANTS; a pair with other constants is not among the bases: plan), from a
     library of its own when it is not its library's first function (needs_cut)"""
     cmap = HOST_CONSTANTS if constants_map is None else constants_map
@@ -292,6 +293,12 @@ def script(lib_dir, bases, computes=(), constants_map=None):
         pipes.append({'vertex_function_descriptor': fd(vl, ve), 'fragment_function_descriptor': fd(fl, fe),
                       'color_attachments': [dict.fromkeys(COLOUR, 'Unspecialized') for _ in range(8)]})
     descriptors = {'render_pipeline_descriptors': pipes}
+    if meshes:
+        descriptors['mesh_render_pipeline_descriptors'] = [
+            {'object_function_descriptor': fd(ol, oe), 'mesh_function_descriptor': fd(ml, me), 'fragment_function_descriptor': fd(fl, fe),
+             'max_total_threads_per_object_threadgroup': ot, 'max_total_threads_per_mesh_threadgroup': mt, 'payload_memory_length': pay,
+             'color_attachments': [dict.fromkeys(COLOUR, 'Unspecialized') for _ in range(8)]}
+            for ol, oe, ml, me, fl, fe, pay, ot, mt in meshes]
     if computes: descriptors['compute_pipeline_descriptors'] = [{'compute_function_descriptor': fd(lib, entry)} for lib, entry in computes]   # none: the script of bases alone, as before
     functions_ = {'library_function_descriptors': list(fns.values())}
     if specs: functions_['specialized_function_descriptors'] = list(specs.values())   # none: the script as before, so other games' archive keys hold
