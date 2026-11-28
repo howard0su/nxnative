@@ -94,6 +94,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             Add(Instruction.ImageAtomic,              AggregateType.S32);
             Add(Instruction.IsNan,                    AggregateType.Bool,   AggregateType.Scalar);
             Add(Instruction.Load,                     AggregateType.FP32);
+            Add(Instruction.LoadPrivateVector,        AggregateType.U32,    AggregateType.S32,     AggregateType.S32);
+            Add(Instruction.StorePrivateVector,       AggregateType.Void,   AggregateType.S32,     AggregateType.S32,     AggregateType.U32,    AggregateType.U32,    AggregateType.U32,    AggregateType.U32);
             Add(Instruction.Lod,                      AggregateType.FP32);
             Add(Instruction.LogarithmB2,              AggregateType.Scalar, AggregateType.Scalar);
             Add(Instruction.LogicalAnd,               AggregateType.Bool,   AggregateType.Bool,    AggregateType.Bool);

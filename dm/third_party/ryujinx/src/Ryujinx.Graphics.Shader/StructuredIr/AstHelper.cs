@@ -1,10 +1,40 @@
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
+using System.Linq;
 
 namespace Ryujinx.Graphics.Shader.StructuredIr
 {
     static class AstHelper
     {
+        public static bool IsIntegerToFloat(IAstNode node)
+        {
+            if (node is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } local &&
+                local.Defs.Count == 1 && local.Defs.First() is AstAssignment assignment)
+            {
+                node = assignment.Source;
+            }
+
+            return node is AstOperation { Inst: Instruction.ConvertS32ToFP32 or Instruction.ConvertU32ToFP32 };
+        }
+
+        public static bool UniformElementInRow(IAstNode elem)
+        {
+            if (elem is AstOperand { Type: OperandType.Constant } constant)
+            {
+                return (uint)constant.Value < 4;
+            }
+
+            if (elem is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } local &&
+                local.Defs.Count == 1 && local.Defs.First() is AstAssignment assignment)
+            {
+                elem = assignment.Source;
+            }
+
+            return elem is AstOperation { Inst: Instruction.BitwiseAnd, SourcesCount: 2 } mask &&
+                (mask.GetSource(0) is AstOperand { Type: OperandType.Constant, Value: >= 0 and <= 3 } ||
+                 mask.GetSource(1) is AstOperand { Type: OperandType.Constant, Value: >= 0 and <= 3 });
+        }
+
         public static void AddUse(IAstNode node, IAstNode parent)
         {
             if (node is AstOperand operand && operand.Type == OperandType.LocalVariable)

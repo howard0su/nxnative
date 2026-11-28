@@ -34,7 +34,18 @@ int main(int ac, char **av) { @autoreleasepool {
     if (mode) {
         id<MTLArgumentEncoder> ae = [f newArgumentEncoderWithBufferIndex:0];
         id<MTLBuffer> ab = [d newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared]; [ae setArgumentBuffer:ab offset:0];
-        if (mode == 2) {
+        if (mode == 4) {
+            const uint32_t words[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+            const uint32_t bounds[4] = {0, (uint32_t)n, 0, 0};
+            const uint32_t size[4] = {((const uint32_t *)b.contents)[1], 0, 0, 0};
+            id<MTLBuffer> uniform = [d newBufferWithBytes:words length:sizeof words options:MTLResourceStorageModeShared];
+            id<MTLBuffer> storageBounds = [d newBufferWithBytes:bounds length:sizeof bounds options:MTLResourceStorageModeShared];
+            id<MTLBuffer> sizes = [d newBufferWithBytes:size length:sizeof size options:MTLResourceStorageModeShared];
+            [ae setBuffer:uniform offset:0 atIndex:0]; [ce useResource:uniform usage:MTLResourceUsageRead];
+            [ae setBuffer:storageBounds offset:0 atIndex:1]; [ce useResource:storageBounds usage:MTLResourceUsageRead];
+            [ae setBuffer:sizes offset:0 atIndex:2]; [ce useResource:sizes usage:MTLResourceUsageRead];
+            [ae setBuffer:b offset:0 atIndex:3];
+        } else if (mode == 2) {
             id<MTLBuffer> sb = [d newBufferWithLength:256 options:MTLResourceStorageModeShared]; memset(sb.contents, 0, 256);
             ((unsigned *)sb.contents)[1] = (unsigned)(n > 4 ? n : 4);
             [ae setBuffer:sb offset:0 atIndex:0]; [ae setBuffer:b offset:0 atIndex:1];
@@ -174,7 +185,7 @@ int main(int ac, char **av) { @autoreleasepool {
 '''
 
 
-def run(msl, function, words, threads, per_group=32, argument_buffer=False, texture_fixture=False, buffer_index=0, *, runtime=False):
+def run(msl, function, words, threads, per_group=32, argument_buffer=False, texture_fixture=False, buffer_index=0, *, runtime=False, uniform_fixture=False):
     """words (ints) after threads run function of msl; argument_buffer: the function takes them as entry 0 of an argument buffer at index 0, as translated shaders do"""
     with tempfile.TemporaryDirectory() as w:
         w = Path(w); (w / 'k.metal').write_text(msl); (w / 'r.m').write_text(RUNNER)
@@ -184,7 +195,7 @@ def run(msl, function, words, threads, per_group=32, argument_buffer=False, text
             product = w / 'k.metallib'
             subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(product)], check=True, capture_output=True)
         subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
-        mode = 3 if texture_fixture else 2 if (argument_buffer and 'cp_c27' in msl) else int(argument_buffer)
+        mode = 4 if uniform_fixture else 3 if texture_fixture else 2 if (argument_buffer and 'cp_c27' in msl) else int(argument_buffer)
         out = subprocess.run([str(w / 'r'), str(product), function, str(mode), str(threads),
                               str(per_group), str(buffer_index), *(f'{x:08x}' for x in words)], capture_output=True, text=True)
         if out.returncode: raise AssertionError(out.stdout + out.stderr)

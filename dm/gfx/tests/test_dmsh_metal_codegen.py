@@ -293,6 +293,31 @@ class MetalCodeGen(unittest.TestCase):
             self.assertNotIn('as_type<uint>(0.0f)', body)
             self.assertNotIn('1.175494', body)
 
+    def test_float_compare_skips_nan_check_for_integer_conversion(self):
+        convert = (0x000fe20000201000, 0x0000000500137306)  # I2F.U32 R19, R5.
+        hi, _ = ampere.CompareFtz.FSET
+        compare = (hi & ~(1 << 16), 0x000000ff1306720a)  # FSET.NEU.AND R6, R19, RZ, PT.
+        store = (0x000fe20000000900, 0x0000000608ff7986)
+        hi, lo = ampere.HalfRed.LDG_R6
+        read = hi, (lo & ~((0xffffff << 40) | (0xff << 16))) | 19 << 16 | 4 << 40
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for value, expect_nan_check in ((convert, False), (read, True)):
+                with self.subTest(expect_nan_check=expect_nan_check):
+                    result = self.translate_code(root, 'metal', (
+                        ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.s2r_tid(5),
+                        ampere.waiting(value), ampere.waiting(compare), ampere.waiting(store), ampere.EXIT))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    source = (root / 'metal.metal').read_text()
+                    self.assertEqual('> 0x7f800000u' in source, expect_nan_check, source)
+                    if sys.platform == 'darwin' and shutil.which('xcrun'):
+                        import metal_kernel
+
+                        nan = 0x7fc00001
+                        expected = 0x3f800000 if expect_nan_check else 0
+                        self.assertEqual(metal_kernel.run(source, 'main0', [1, nan], 1, argument_buffer=True),
+                                         [expected, nan])
+
     def test_fragment_position_shares_render_scale_load(self):
         from test_dmsh_nvn2_buffers import PS_SPH
 
@@ -372,6 +397,110 @@ class MetalCodeGen(unittest.TestCase):
             self.assertIn('local0[1188]', source)
             self.assertEqual(metal_kernel.run(source, 'main0', [0, 0x12345678], 1, argument_buffer=True),
                              [0x12345678, 0x12345678])
+
+    def test_private_wide_load_preserves_guest_width_and_lane_order(self):
+        hi, lo = ampere.HalfRed.LDG_R6
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for width, dynamic in ((2, False), (4, False), (4, True)):
+                with self.subTest(width=width, dynamic=dynamic):
+                    loads = [(hi, (lo & ~((0xffffff << 40) | (0xff << 16))) | (4 * i << 40) | ((20 + i) << 16))
+                             for i in range(width)]
+                    # The end of the load coincides with the end of the private allocation.
+                    stores = [(0x000fe20000100800, 0x00000000ff007387 | ((4 + 4 * i) << 40) | ((20 + i) << 32))
+                              for i in range(width)]
+                    ra = 5 if dynamic else 255
+                    load = (0x000ea80000100000 | ((5 if width == 2 else 6) << 9), 0x00000400000c7983 | ra << 24)
+                    outputs = [(0x000fe20000000900, 0x0000000008ff7986 | ((12 + i) << 32) | (4 * i << 40))
+                               for i in range(width)]
+                    result = self.translate_code(root, 'metal', (
+                        ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.s2r_tid(5),
+                        *map(ampere.waiting, (*loads, *stores, load, *outputs)), ampere.EXIT),
+                        compute_local_bytes=4 + 4 * width)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    source = (root / 'metal.metal').read_text()
+                    offset = r'(?!1\])[^\n]+' if dynamic else '1'
+                    copy = re.search(rf'__builtin_memcpy\(&(\w+), &ctx\.local0\[{offset}\], sizeof\(\1\)\);', source)
+                    self.assertIsNotNone(copy, source)
+                    self.assertRegex(source, rf'\buint{width} {copy[1]}\b')
+                    self.assertNotIn('dm_private_load', source)
+                    if sys.platform == 'darwin' and shutil.which('xcrun'):
+                        import metal_kernel
+
+                        words = [0x12345678, 0xfedcba98, 0x80000000, 0x7fc00001][:width]
+                        self.assertEqual(metal_kernel.run(source, 'main0', words, 1, argument_buffer=True), words)
+
+    def test_private_wide_store_preserves_guest_width_and_lane_order(self):
+        hi, lo = ampere.HalfRed.LDG_R6
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for width, dynamic in ((2, False), (4, False), (4, True)):
+                with self.subTest(width=width, dynamic=dynamic):
+                    loads = [(hi, (lo & ~((0xffffff << 40) | (0xff << 16))) | (4 * i << 40) | ((24 + i) << 16))
+                             for i in range(width + 2)]
+                    ra = 5 if dynamic else 255
+                    store = (0x000fe20000100000 | ((5 if width == 2 else 6) << 9), 0x0000041800007387 | ra << 24)
+                    guards = [(0x000fe20000100800, 0x00000000ff007387 | (4 * j << 40) | (r << 32))
+                              for j, r in [(0, 24 + width), (width + 1, 25 + width)]]
+                    reads = [(0x000ea80000100800, 0x00000000ff007983 | (4 * i << 40) | ((16 + i) << 16))
+                             for i in range(width + 2)]
+                    outputs = [(0x000fe20000000900, 0x0000000008ff7986 | ((16 + i) << 32) | (4 * i << 40))
+                               for i in range(width + 2)]
+                    result = self.translate_code(root, 'metal', (
+                        ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.s2r_tid(5),
+                        *map(ampere.waiting, (*loads, *guards, store, *reads, *outputs)), ampere.EXIT),
+                        compute_local_bytes=4 * (width + 2))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    source = (root / 'metal.metal').read_text()
+                    offset = r'(?!1\])[^\n]+' if dynamic else '1'
+                    self.assertRegex(source, rf'uint{width} dm_words = uint{width}\(')
+                    self.assertRegex(source, rf'__builtin_memcpy\(&ctx\.local0\[{offset}\], &dm_words, sizeof\(dm_words\)\);')
+                    self.assertNotIn('dm_private_store', source)
+                    if sys.platform == 'darwin' and shutil.which('xcrun'):
+                        import metal_kernel
+
+                        words = [0x12345678, 0xfedcba98, 0x80000000, 0x7fc00001, 0xaaaaaaaa, 0x55555555][:width + 2]
+                        self.assertEqual(metal_kernel.run(source, 'main0', words, 1, argument_buffer=True),
+                                         [words[-2], *words[:width], words[-1]])
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_raw_vector_load_preserves_word_alignment(self):
+        from dmsh_chain import MAC_METAL
+        import metal_kernel
+        from test_dmsh_raw_last import sts
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for width in (2, 4):
+                with self.subTest(width=width):
+                    hi, _ = ampere.HalfRed.LDG_R6
+                    load = ((hi & ~(7 << 9)) | (5 if width == 2 else 6) << 9, 0x0000003f050c7981)
+                    result = self.translate_code(root, 'metal', (
+                        ampere.s2r_tid(9), ampere.s2r_tid(5), ampere.waiting(load),
+                        *(sts(12 + i, 4 * i) for i in range(width)), ampere.EXIT),
+                        shared=0x1000, nvn2_cs=[0, 0, 3, 0x40, 0])
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    msl = (root / 'metal.metal').read_text()
+                    start = msl.index(f'typedef uint{width} dm_uint{width}_a4 ')
+                    end = msl.index('\n}', start) + 2
+                    kernel = '#include <metal_stdlib>\nusing namespace metal;\n' + msl[start:end] + f'''
+kernel void k(device uint* data [[buffer(0)]])
+{{
+    uint tail[{width - 1}];
+    data[0] = dm_raw_load{width}(reinterpret_cast<ulong>(data + 1), tail);
+    for (uint i = 1; i < {width}; ++i)
+        data[i] = tail[i - 1];
+}}
+'''
+                    src, air = root / 'k.metal', root / 'k.ll'
+                    src.write_text(kernel)
+                    subprocess.run([*MAC_METAL, '-S', '-emit-llvm', str(src), '-o', str(air)], check=True)
+                    self.assertRegex(air.read_text(), rf'load <{width} x i32>, [^\n]*addrspace\(1\)[^\n]*align 4\b')
+                    words = [0, 0x12345678, 0xfedcba98, 0x80000000, 0xffffffff]
+                    self.assertEqual(metal_kernel.run(kernel, 'k', words, 1),
+                                     words[1:width + 1] + words[width:])
 
     def test_bounded_four_word_load_shares_bounds_without_a_branch(self):
         from test_dmsh_raw_last import sts
@@ -497,6 +626,32 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
                 metal = subprocess.run([*dmsh_chain.mac_metal(), str(path), '-o', str(root / 'metal.air')],
                                        capture_output=True, text=True)
                 self.assertEqual(metal.returncode, 0, metal.stderr)
+
+    def test_compute_counted_loop_below_abort_poll_needs_no_watchdog(self):
+        from test_dmsh_control_flow import bits, bra
+
+        init = bits((0, 12, 0x802), (12, 3, 7), (16, 8, 12), (72, 4, 15))
+        add = (0x000fc80007ffe0ff, 0x000000010c0c7810)
+        repeat = bra(3, 1, 0)
+        repeat = repeat[0], repeat[1] | 1 << 15
+        store = (0x000fe20000000900, 0x0000000c08ff7986)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for limit, loops, guarded in ((256, 1, False), (1024, 1, False), (1025, 1, True), (600, 2, True)):
+                with self.subTest(limit=limit, loops=loops):
+                    compare = (0x000fda0003f06270, 0x000000000c00780c | limit << 32)
+                    counted = (init, add, compare, repeat)
+                    result = self.translate_code(root, 'metal', (
+                        ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5,
+                        *map(ampere.waiting, (*counted * loops, store)), ampere.EXIT))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    source = (root / 'metal.metal').read_text()
+                    self.assertIn('while (', source)
+                    self.assertEqual('dm_lg_go(' in source, guarded, source)
+                    if not guarded and sys.platform == 'darwin' and shutil.which('xcrun'):
+                        import metal_kernel
+
+                        self.assertEqual(metal_kernel.run(source, 'main0', [0], 1, argument_buffer=True), [limit])
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_compute_threadgroup_spill_keeps_full_grid_slices(self):
@@ -663,8 +818,9 @@ kernel void probe(device uint* out [[buffer(0)]]) {
             source = (root / 'metal.metal').read_text()
             self.assertIn('dm_sample_border(ctx.resources->fp_t_tcb_8,', source)
             body = source.split('inline void dm_stage_body(thread DmContext& ctx)\n{', 1)[1].split('\n}', 1)[0]
-            self.assertEqual(body.count('dm_sample_coords(float2('), 1, body)
-            self.assertNotIn('as_type<uint2>(float2(', body)
+            self.assertNotIn('dm_sample_coords(', source)
+            self.assertEqual(body.count('float2 dm_coord = float2('), 1, body)
+            self.assertIn('select(dm_coord, float2(0.0f), (as_type<uint2>(dm_coord)', body)
             res = json.loads((root / 'metal.res.json').read_text())
             bindings = dmsh_reflect.reflect('metal', 'ps', '', res)
             self.assertEqual([(b['kind'], b.get('border_bit')) for b in bindings],
@@ -707,6 +863,30 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                 self.assertEqual(text.count('dm_depth_snap('), 2 if snap else 0)
                 self.assertEqual('fwidth(ctx.stageIn.position.z)' in text, snap)
 
+    def test_dynamic_uniform_checks_only_the_row_when_lane_is_proven(self):
+        ldc = (0x000e620000000800, 0x7b82 | 12 << 16 | 5 << 24 | 3 << 54)
+        store = (0x000fe20000000900, 0x0000000c08ff7986)
+        hi, lo = ampere.HalfRed.LDG_R6
+        read_offset = hi, (lo & ~((0xffffff << 40) | (0xff << 16))) | 5 << 16
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (
+                ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5,
+                ampere.waiting(read_offset), ampere.waiting(ldc), ampere.waiting(store), ampere.EXIT))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            self.assertNotRegex(source, r'\bdm_uniform_read(?:_row)?\(')
+            self.assertRegex(source, r'bool dm_valid = dm_index < \([^\n]+ >> 2\);')
+            self.assertRegex(source, r'reinterpret_cast<constant uint\*>\([^\n]+\)\[select\(0u, dm_index, dm_valid\)\]')
+            if sys.platform == 'darwin' and shutil.which('xcrun'):
+                import metal_kernel
+
+                for offset, size, expected in ((0, 0, 0), (12, 16, 13), (28, 32, 17), (32, 32, 0), (65536, 65536, 0)):
+                    with self.subTest(offset=offset, size=size):
+                        self.assertEqual(metal_kernel.run(source, 'main0', [offset, size], 1, uniform_fixture=True),
+                                         [expected, size])
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_fragment_reflects_fixed_uniform_extent(self):
         import test_dmsh_nvn2_buffers as graphics
 

@@ -33,7 +33,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly HashSet<string> _perVertexInputs = new(StringComparer.Ordinal);
         private readonly Dictionary<AstOperation, List<AstOperand>> _depthSnap = new();
         private readonly Dictionary<string, int> _borderSamplers = new(StringComparer.Ordinal);
-        private bool _sanitizeSampleCoords;
         private readonly Dictionary<AstTextureOperation, int> _tileSamples = new();
         private readonly List<MetalTileSample> _tileReads = new();
         private readonly HashSet<string> _otherTextureReads = new(StringComparer.Ordinal);
@@ -264,17 +263,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
             }
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");
-            if (_sanitizeSampleCoords)
-            {
-                output.AppendLine("""
-                    template <ushort N>
-                    inline __attribute__((always_inline)) vec<float, N> dm_sample_coords(vec<float, N> coord)
-                    {
-                        using Bits = vec<uint, N>;
-                        return select(coord, vec<float, N>(0.0f), (as_type<Bits>(coord) & 0x7fffffffu) > 0x7f800000u);
-                    }
-                    """);
-            }
             if (_borderSamplers.Count != 0)
             {
                 output.AppendLine("""
@@ -380,9 +368,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             foreach (int width in _rawVectorWidths)
             {
+                // Keep word alignment without turning the vector into a packed array of scalar loads.
+                output.AppendLine($"typedef uint{width} dm_uint{width}_a4 __attribute__((aligned(4)));");
                 output.AppendLine($"inline uint dm_raw_load{width}(ulong address, thread uint* words)");
                 output.AppendLine("{");
-                output.AppendLine($"    uint{width} v = uint{width}(*reinterpret_cast<device const packed_uint{width}*>(address));");
+                output.AppendLine($"    uint{width} v = *reinterpret_cast<device const dm_uint{width}_a4*>(address);");
                     for (int i = 1; i < width; i++)
                     {
                         output.AppendLine($"    words[{i - 1}] = v[{i}];");
@@ -403,12 +393,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("template<typename T, access A> inline void dm_buffer_image_store(texture_buffer<T, A> image, uint coord, uint bias, vec<T, 4> value) {");
                 output.AppendLine("    uint width = image.get_width();");
                 output.AppendLine("    if (bias <= width && coord < width - bias) image.write(value, coord + bias);");
-                output.AppendLine("}");
-            }
-            if (_handleTableElements.Any(p => _poolKinds.ContainsKey(p.Key) && p.Value.StartsWith("texture_buffer<", StringComparison.Ordinal)))
-            {
-                output.AppendLine("template<typename P> inline uint dm_buffer_pool_bias(constant P* p, uint index) {");
-                output.AppendLine("    return reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(p) + p->bias)[index];");
                 output.AppendLine("}");
             }
             if (_rowWrappedFetch)
@@ -1259,7 +1243,44 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             for (int i = 0; i < _functions.Count; i++)
-                Visit(_functions[i].MainBlock, i);
+            {
+                AstBlock main = _functions[i].MainBlock;
+                if (!HasSmallLoopBudget(main))
+                    Visit(main, i);
+            }
+        }
+
+        private static bool HasSmallLoopBudget(AstBlock main)
+        {
+            long checks = 0;
+            foreach (AstBlock loop in main.OfType<AstBlock>())
+            {
+                if (loop.Type != AstBlockType.DoWhile || loop.OfType<AstBlock>().Any() ||
+                    loop.OfType<AstOperation>().Any(op => op.Inst == Instruction.LoopContinue) ||
+                    loop.LLNode.Previous?.Value is not AstAssignment { Destination: AstOperand counter, Source: AstOperand { Type: OperandType.Constant } start } ||
+                    counter.AddressTaken || counter.Defs.Count != 2 ||
+                    loop.Last is not AstAssignment { Source: AstOperand updated } backedge || backedge.Destination != counter ||
+                    Definition(updated, loop) is not AstOperation { Inst: Instruction.Add } add ||
+                    add.GetSource(0) is not AstOperand previous || Definition(previous, loop) != counter ||
+                    add.GetSource(1) is not AstOperand { Type: OperandType.Constant, Value: 1 } ||
+                    loop.Condition is not AstOperand condition ||
+                    Definition(condition, loop) is not AstOperation { Inst: Instruction.LogicalNot } not ||
+                    not.GetSource(0) is not AstOperation { Inst: Instruction.CompareGreaterOrEqual } compare ||
+                    compare.GetSource(0) != updated ||
+                    compare.GetSource(1) is not AstOperand { Type: OperandType.Constant } limit ||
+                    start.Value == int.MaxValue)
+                    return false;
+
+                // Short-circuiting skips the guard on the final, false condition.
+                checks += Math.Max(0L, (long)limit.Value - start.Value - 1);
+                if (checks >= 1024)
+                    return false;
+            }
+            return true;
+
+            static IAstNode Definition(AstOperand value, AstBlock loop) =>
+                !value.AddressTaken && value.Defs.Count == 1 &&
+                value.Defs.First() is AstAssignment assignment && assignment.Parent == loop ? assignment.Source : null;
         }
 
         // Keep the state layout and budgets in sync with DMSH_LOOP_* and dmsh_rewrite.compute_loops.
@@ -1402,9 +1423,31 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                             if (lane == 4)
                                 Line(depth, "}");
                         }
-                        else
+                        else if (assignment.Source is AstOperation { Inst: Instruction.LoadPrivateVector } load)
                         {
-                            Line(depth, $"{name} = {As(assignment.Source, type)};");
+                            var (word, _) = PrivateMemory(load, 2);
+                            Line(depth, $"__builtin_memcpy(&{name}, &{word}, sizeof({name}));");
+                        }
+                        else if (!EmitUniformRowRead(assignment.Source, name, type, depth))
+                        {
+                            if (assignment.Source is AstTextureOperation { Inst: Instruction.TextureSample } texture)
+                            {
+                                bool scoped = false;
+                                var (expr, sourceType) = Image(texture, (coord, dims) =>
+                                {
+                                    Line(depth, "{");
+                                    scoped = true;
+                                    Line(depth + 1, $"float{dims} dm_coord = {coord};");
+                                    Line(depth + 1, $"float{dims} dm_safe_coord = select(dm_coord, float{dims}(0.0f), (as_type<uint{dims}>(dm_coord) & 0x7fffffffu) > 0x7f800000u);");
+                                    return "dm_safe_coord";
+                                });
+                                Line(depth + (scoped ? 1 : 0), $"{name} = {Cast(expr, sourceType, type)};");
+                                if (scoped) Line(depth, "}");
+                            }
+                            else
+                            {
+                                Line(depth, $"{name} = {As(assignment.Source, type)};");
+                            }
                         }
                         if (Stage == ShaderStage.Fragment && depth == 1 && _function == _functions[0] &&
                             assignment.Destination is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } tileLocal &&
@@ -1460,6 +1503,68 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         throw Unsupported(node.GetType().Name);
                 }
             }
+        }
+
+        private bool EmitUniformRowRead(IAstNode source, string destination, AggregateType type, int depth)
+        {
+            if (source is not AstOperation { Inst: Instruction.Load, StorageKind: StorageKind.ConstantBuffer, SourcesCount: 4 } load ||
+                load.GetSource(0) is not AstOperand { Type: OperandType.Constant } binding ||
+                load.GetSource(1) is not AstOperand { Type: OperandType.Constant, Value: 0 } ||
+                !AstHelper.UniformElementInRow(load.GetSource(3)) ||
+                load.GetSource(2) is AstOperand { Type: OperandType.Constant } &&
+                load.GetSource(3) is AstOperand { Type: OperandType.Constant })
+                return false;
+
+            var props = _parameters.Properties;
+            if (!props.BoundedConstantBuffers.TryGetValue(binding.Value, out int slot))
+                return false;
+
+            BufferDefinition buffer = GetUniform(binding.Value);
+            // cbsize_table caps game uniform sizes at 64 KiB (4096 uint4 rows).
+            if (buffer.Type.Fields[0].ArrayLength < 4096)
+                return false;
+            if (props.UniformSizesBinding < 0) throw Unsupported("bounded uniform without size table");
+
+            _fixedUniformBytes[buffer.Name] = -1;
+            RecordDriverRead(buffer.Name, null);
+            string words = UseBuffer(buffer);
+            string bytes = UniformWord(props.UniformSizesBinding, slot / 4, slot % 4);
+            Line(depth, "{");
+            if (UniformWordIndex(load) is { } index)
+            {
+                // The host rounds binding sizes to whole rows, so the word and row predicates are equivalent.
+                Line(depth + 1, $"uint dm_index = {As(index, AggregateType.U32)};");
+                Line(depth + 1, $"bool dm_valid = dm_index < ({bytes} >> 2);");
+                Line(depth + 1, $"uint dm_word = reinterpret_cast<constant uint*>({words})[select(0u, dm_index, dm_valid)];");
+            }
+            else
+            {
+                Line(depth + 1, $"uint dm_row = {As(load.GetSource(2), AggregateType.U32)};");
+                Line(depth + 1, $"bool dm_valid = dm_row < ({bytes} >> 4);");
+                Line(depth + 1, $"uint dm_word = {words}[select(0u, dm_row, dm_valid)][{As(load.GetSource(3), AggregateType.U32)}];");
+            }
+            string result = "select(0u, dm_word, dm_valid)";
+            Line(depth + 1, $"{destination} = {(type == AggregateType.U32 ? result : $"as_type<{TypeName(type)}>({result})")};");
+            Line(depth, "}");
+            return true;
+        }
+
+        private static AstOperand UniformWordIndex(AstOperation load)
+        {
+            static IAstNode Definition(IAstNode node) =>
+                node is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } local &&
+                local.Defs.Count == 1 && local.Defs.First() is AstAssignment assignment ? assignment.Source : node;
+
+            if (Definition(load.GetSource(2)) is not AstOperation { Inst: Instruction.ShiftRightU32 } row ||
+                row.GetSource(0) is not AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } index ||
+                index.Defs.Count != 1 || row.GetSource(1) is not AstOperand { Type: OperandType.Constant, Value: 2 } ||
+                Definition(load.GetSource(3)) is not AstOperation { Inst: Instruction.BitwiseAnd } lane)
+                return null;
+
+            if (lane.GetSource(1) == index)
+                return lane.GetSource(0) is AstOperand { Type: OperandType.Constant, Value: 3 } ? index : null;
+            return lane.GetSource(0) == index &&
+                lane.GetSource(1) is AstOperand { Type: OperandType.Constant, Value: 3 } ? index : null;
         }
 
         private string TryBoundedRead4(AstAssignment first)
@@ -1609,6 +1714,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     var (local, localType) = PrivateMemory(op, op.SourcesCount - 1);
                     Line(depth, $"{local} = {As(op.GetSource(op.SourcesCount - 1), localType)};");
                     break;
+                case Instruction.StorePrivateVector:
+                    int width = op.SourcesCount - 2;
+                    var (firstWord, _) = PrivateMemory(op, 2);
+                    string words = string.Join(", ", Enumerable.Range(2, width).Select(i => As(op.GetSource(i), AggregateType.U32)));
+                    Line(depth, "{");
+                    Line(depth + 1, $"uint{width} dm_words = uint{width}({words});");
+                    Line(depth + 1, $"__builtin_memcpy(&{firstWord}, &dm_words, sizeof(dm_words));");
+                    Line(depth, "}");
+                    break;
                 case Instruction.Store when op.StorageKind == StorageKind.GlobalMemory:
                     _writesDevice = true;
                     Line(depth, $"{GlobalWord(op, 3)} = {As(op.GetSource(2), AggregateType.U32)};");
@@ -1695,7 +1809,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         if (float.IsNaN(BitConverter.Int32BitsToSingle(c.Value)))
                             return "false";
                     }
-                    else
+                    else if (!AstHelper.IsIntegerToFloat(op.GetSource(i)))
                     {
                         guards.Append('!').Append(IsNan(Arg(i), "uint")).Append(" && ");
                     }
@@ -1753,7 +1867,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.ReciprocalSquareRoot when fp32 => $"rsqrt({Arg(0)})",
                 Instruction.Sine when fp32 => $"sin({Arg(0)})",
                 Instruction.Cosine when fp32 => $"cos({Arg(0)})",
-                Instruction.IsNan => IsNan(As(op.GetSource(0), AggregateType.FP32), "uint"),
+                Instruction.IsNan => AstHelper.IsIntegerToFloat(op.GetSource(0)) ? "false" :
+                    IsNan(As(op.GetSource(0), AggregateType.FP32), "uint"),
                 Instruction.PackHalf2x16 => $"as_type<uint>(half2({Arg(0)}, {Arg(1)}))",
                 Instruction.UnpackHalf2x16 when op.Index is 0 or 1 => $"float(as_type<half2>({Arg(0)})[{op.Index}])",
                 Instruction.Absolute when fp32 => $"fabs({Arg(0)})",
@@ -2192,7 +2307,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return null;
         }
 
-        private (string, AggregateType) Image(AstTextureOperation op)
+        private (string, AggregateType) Image(AstTextureOperation op, Func<string, int, string> sanitizeCoords = null)
         {
             bool query = op.Inst == Instruction.TextureQuerySize;
             bool queryLod = op.Inst == Instruction.Lod;
@@ -2398,7 +2513,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 if (def.BindlessPool)
                 {
                     string pool = $"ctx.resources->{def.Name}";
-                    bias = $"dm_buffer_pool_bias({pool}, min({As(op.GetSource(0), AggregateType.U32)}, {pool}->n))";
+                    bias = $"reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>({pool}) + {pool}->bias)[min({As(op.GetSource(0), AggregateType.U32)}, {pool}->n)]";
                 }
                 else
                 {
@@ -2473,8 +2588,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     string method = op.Index == 0 ? "calculate_clamped_lod" : "calculate_unclamped_lod";
                     return ($"{image}.{method}({samplerResource}, {coord})", AggregateType.FP32);
                 }
-                _sanitizeSampleCoords = true;
-                string safeCoords = $"dm_sample_coords({coord})";
+                string safeCoords = (sanitizeCoords ?? throw Unsupported("sample outside assignment"))(coord, dims);
                 string args = $"{samplerResource}, {safeCoords}{layer}";
                 if (gather)
                 {
@@ -2811,6 +2925,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             (string expr, AggregateType type) = Expression(node);
+            return Cast(expr, type, target);
+        }
+
+        private static string Cast(string expr, AggregateType type, AggregateType target)
+        {
             if (target == type) return expr;
             if (target == AggregateType.Bool) return $"(as_type<uint>({expr}) != 0u)";
             if (type == AggregateType.Bool) expr = $"({expr} ? -1 : 0)";

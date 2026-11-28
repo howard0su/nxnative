@@ -449,6 +449,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         {
             return inst switch
             {
+                Instruction.LoadPrivateVector or
                 Instruction.ImageLoad or
                 Instruction.TextureSample => true,
                 _ => false,

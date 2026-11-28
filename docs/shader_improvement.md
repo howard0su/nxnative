@@ -41,7 +41,34 @@ The readable-tile gap affected Ocarina's first-save route, not just archive coun
 
 Direct Metal emits portable MSL that preserves the guest instruction semantics. Leave GPU-specific instruction selection, scheduling, and register allocation to Apple's Metal compiler; do not infer the deployment GPU from the build host. The Mac compatibility target is M1 through M6. Compile the same shaders offline for available deployment targets, and report real-GPU correctness and performance separately by device. An offline compile is not a hardware result, and M1 timings do not establish performance on later chips.
 
-Correct GPU output and measured runtime performance take priority over static code size. Use 1.3x the guest machine instruction count as a threshold for investigating native instruction expansion, not as a correctness or performance gate. Count actual disassembled instructions for each target, excluding padding, and distinguish static counts from instructions executed on a game workload.
+**Input contract:** The translator consumes legal guest machine instructions, not source code that it must legalize. The opcode and its modifiers specify the operation, including its access width or lane count. Preserve that intent in IR and MSL: for example, `LDL.128` is one contiguous 16-byte private read with four register results, whether its base is immediate or computed at run time. Do not scalarize it or add a runtime guard just because the translator cannot re-prove the guest's private-memory preconditions. Preserve guest-defined behavior, including bounds or unmapped-memory behavior where those are part of the operation. Only claim alignment that is valid for the corresponding Metal address, and let the Metal compiler choose the native instruction sequence.
+
+**Native instruction target:** aim for one Apple GPU machine instruction per Maxwell or Ampere instruction when the target has an equivalent, not one MSL line or one AIR instruction. Preserve opcode semantics and vector width in IR rather than relying on Metal to recover them from scalarized code. Measure the attributable native instructions against a matched control; separate unavoidable expansion (no equivalent opcode or modifier) from avoidable compiler overhead. Count actual disassembled instructions, excluding padding, and distinguish static counts from instructions executed on a game workload. Correct GPU output and measured runtime performance take priority when they conflict with the static count.
+
+Run the local AGX comparison against two builds of the same game and profile:
+
+```sh
+python3 scripts/compare_agx.py /path/old/b-OLD.img /path/new/b-NEW.img \
+    --game 0400486024DEC000 --gpu g13g --decoder /path/to/applegpu.py \
+    --out /path/agx-report
+```
+
+Use a trusted local decoder with the `applegpu` instruction-descriptor API for the target GPU. The script inventories every mapped base key, selects one common pipeline per shader, and reports native instruction counts and bytes separately from metallib sizes. `report.tsv` orders measured shaders by instruction delta; `report.json` includes per-side failures and the exact pipeline, and `report.md` summarizes coverage and the largest increases. Exit 1 means incomplete coverage, even if a report was written. Use `--key` to narrow a run and `--pipeline KEY=FILE` to supply a single-pipeline `.mtl4-json` with a `KEY_b` library when the profile cannot reconstruct a match. Side libraries and other pipeline specializations are not included. Static ISA counts are not GPU timing.
+
+Use the mnemonic deltas and overlapping MSL signal groups to pick a compiler experiment: for example, more native memory operations alongside new private vector copies suggests comparing private array representations with the rest of the shader fixed. Signals are textual counts, can include helper definitions, and are not an opcode map. A decoded guest-op fixture with a matched control is needed to attribute native expansion to a lowering.
+
+### Generated inline helpers
+
+Prefer a direct MSL expression or scoped statement for one guest instruction. A helper marked `inline` does not itself imply a native call; the purpose of direct lowering is to expose the operation and its operands clearly to Metal.
+
+| Helper family | Disposition |
+|---|---|
+| Private vector transfers; single bounded uniform and storage reads | Private copies retain guest width and do not need a guard. A proven uniform lane and the host size cap eliminate redundant checks; dynamic binding size and sparse storage checks remain observable. Moving a necessary check is not guard elimination. |
+| Raw vector reads; `dm_storage_read4` | Raw reads still need a first-class multi-result load in place of the first-word return and private scratch protocol. The grouped bounded read is an existing four-operation fusion, not a single widened read. |
+| `dm_add`/`dm_mul` and other precise arithmetic; `dm_swizzle_add` | The scoped FP pragma prevents contraction and reassociation. Move the scope with the operation before removing the wrapper; for swizzle-add preserve lane selection and both arithmetic steps. |
+| Sample coordinates, `dm_depth_snap`, `dm_fragment_input` | Sample coordinates are evaluated and sanitized once at the sample site, including gathers with multiple offsets. Depth adjustment is a separate semantic policy; indexed fragment input dispatches over the typed stage interface. |
+| `dm_storage_*` atomics/CAS, `dm_image_*`, `dm_buffer_image_*`, `dm_row_fetch` | Bounds, retry/old-value ordering and image layout are observable. Lower at the operation site only with equivalent evaluation order and resource ABI. |
+| `dm_sample_border`, `dm_pool_mark`, `dm_capture_word`, `dm_stage_body`, `dm_alpha_pass`, `dm_blend_color`, `dm_logic*`, `dm_lg_*` | Host ABI, stage/entry sharing, or multi-operation emulation. Not one-to-one guest instruction wrappers; preserve their contracts. The buffer-pool bias lookup is expressed directly with the same ABI and index clamp. |
 
 ### First priority: native half on Metal, FP32 compatibility on SPIR-V
 

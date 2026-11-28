@@ -2096,6 +2096,22 @@ Direct Metal emits `main0_u` from the same structured shader body as `main0` and
 - **Fix:** pass the nonzero byte count when building an ordinary NVN2 compute job. Zero or absent metadata retains the old fallback. Mesh, task, NVN1 and ray-tracing jobs keep their existing inputs.
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders), whose terrain kernel declares 4,752 bytes.
 
+### Wide private accesses retain their width in Direct Metal IR
+
+- **Symptom:** Metal receives two or four scalar array accesses for one 64- or 128-bit guest `LDL` or `STL`.
+- **Cause:** `EmitLoad` and `EmitStore` expressed the individual guest register operands as scalar memory accesses, losing the width of the original operation.
+- **Fix:** emit one `LoadPrivateVector` or `StorePrivateVector` for both static and dynamic addresses. Structured IR extracts the result lanes for the guest registers. Direct Metal issues one `__builtin_memcpy` at the operation site, to or from a `uint2` or `uint4`, without requiring vector alignment on the private array. Legal guest private accesses already cover the full width; Metal chooses the machine instructions.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders), in terrain kernel `63c503a42355558a`.
+- **Check:** `test_dmsh_metal_codegen.py` decodes both widths, checks static and dynamic accesses, and verifies lane order, bit patterns, and the words adjoining a wide store.
+
+### Redundant checks in Direct Metal generated code
+
+- **Symptom:** small shaders can emit redundant lane bounds, NaN classification, or loop watchdog state.
+- **Cause:** the frontend masks dynamic `LDC` lanes to 0–3, integer-to-float conversions cannot produce NaNs, and a short counted loop can terminate before the first submission-abort poll.
+- **Fix:** retain the dynamic uniform binding-size check, but omit the lane check when Structured IR proves the lane and omit the declared row cap when the host's 64 KiB size cap is at least as restrictive. Skip NaN classification for integer-to-float values, leaving unknown floats and guest FTZ behavior intact. Skip watchdog state only when the function-wide bound proves fewer than 1,024 successful loop-condition checks; unrecognized loops still get containment.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders), for uniform checks. NaN and watchdog reductions are verified with decoded fixtures.
+- **Check:** `test_dmsh_metal_codegen.py` runs decoded shaders on Metal with empty and short uniform bindings, a NaN negative control, and counted loops on either side of the first abort poll.
+
 ### Compute shared memory past 32 KB
 
 - **Symptom:** `[RED] failed to create compute pipeline: Threadgroup memory size (49152) exceeds the maximum threadgroup memory allowed (32768)`, thousands a run; the dispatch is skipped. Once moved to device memory: with more than 512 workgroups in a dispatch, or an indirect one, workgroups found other workgroups' data in their shared memory (no game seen doing so).

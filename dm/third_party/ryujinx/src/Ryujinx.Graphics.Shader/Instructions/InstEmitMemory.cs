@@ -413,6 +413,20 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 _ => 1,
             };
 
+            if (UsePrivateVector(context, storageKind, count))
+            {
+                Operand[] words = new Operand[count];
+                for (int i = 0; i < count; i++)
+                    words[i] = Local();
+
+                Operand address = context.IAdd(srcA, Const(offset));
+                Operand firstWord = context.ShiftRightU32(address, Const(2));
+                context.Add(new Operation(Instruction.LoadPrivateVector, (1 << count) - 1, words, [Const(id), firstWord]));
+                for (int i = 0; i < count && rd + i < RegisterConsts.RegisterZeroIndex; i++)
+                    context.Copy(Register(new Register(rd + i, RegisterType.Gpr)), words[i]);
+                return;
+            }
+
             Operand baseOffset = context.Copy(srcA);
 
             for (int index = 0; index < count; index++)
@@ -479,6 +493,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
+        private static bool UsePrivateVector(EmitterContext context, StorageKind kind, int count) =>
+            kind == StorageKind.LocalMemory && count > 1 &&
+            context.TranslatorContext.Options.TargetLanguage == TargetLanguage.Metal;
+
         private static void EmitStore(
             EmitterContext context,
             StorageKind storageKind,
@@ -504,6 +522,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 LsSize2.B128 => 4,
                 _ => 1,
             };
+
+            if (UsePrivateVector(context, storageKind, count))
+            {
+                Operand[] sources = new Operand[2 + count];
+                sources[0] = Const(id);
+                sources[1] = context.ShiftRightU32(context.IAdd(srcA, Const(offset)), Const(2));
+                for (int i = 0; i < count; i++)
+                    sources[2 + i] = Register(rd + i >= RegisterConsts.RegisterZeroIndex ? rd : rd + i, RegisterType.Gpr);
+                context.Add(Instruction.StorePrivateVector, sources: sources);
+                return;
+            }
 
             Operand baseOffset = context.Copy(srcA);
 

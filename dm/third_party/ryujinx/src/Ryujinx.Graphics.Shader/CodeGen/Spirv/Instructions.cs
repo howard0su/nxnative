@@ -2167,7 +2167,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction row = context.Bitcast(u32, vec);
             SpvInstruction inBounds;
 
-            if (UniformElementInRow(elemNode))
+            if (AstHelper.UniformElementInRow(elemNode))
             {
                 // The host's size table is rounded to 256 bytes, so every
                 // row is entirely in or out of bounds. The direct comparison
@@ -2198,24 +2198,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             result = new OperationResult(varType, context.Select(type, inBounds, context.Load(type, pointer), zero));
             return true;
-        }
-
-        private static bool UniformElementInRow(IAstNode elem)
-        {
-            if (elem is AstOperand { Type: OperandType.Constant } constant)
-            {
-                return (uint)constant.Value < 4;
-            }
-
-            if (elem is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } local &&
-                local.Defs.Count == 1 && local.Defs.First() is AstAssignment assignment)
-            {
-                elem = assignment.Source;
-            }
-
-            return elem is AstOperation { Inst: Instruction.BitwiseAnd, SourcesCount: 2 } mask &&
-                (mask.GetSource(0) is AstOperand { Type: OperandType.Constant, Value: >= 0 and <= 3 } ||
-                 mask.GetSource(1) is AstOperand { Type: OperandType.Constant, Value: >= 0 and <= 3 });
         }
 
         private static SpvInstruction GetStoragePointer(CodeGenContext context, AstOperation operation, out AggregateType varType)

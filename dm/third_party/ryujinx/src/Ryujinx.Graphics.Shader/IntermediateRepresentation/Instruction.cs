@@ -82,6 +82,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         ImageAtomic,
         IsNan,
         Load,
+        LoadPrivateVector,
+        StorePrivateVector,
         Lod,
         LogarithmB2,
         LogicalAnd,
