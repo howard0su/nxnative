@@ -1176,6 +1176,7 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                     self.assertTrue(facts['vertex_pull'])
                     self.assertEqual(facts['vertex_shadows'], [{'location': 0, 'float': 16, 'sint': 17}] if loc == 0 else [])
                     src = (root / 'metal.metal').read_text()
+                    self.assertIn('float4 position [[position, invariant]];', src)
                     self.assertIn(f'dm_fetch(dm_lay, {loc}u, vertex_id, instance_id, base_instance)', src)
                     for sdk in ('macosx', 'iphoneos'):
                         lib = compile_lib(src, root, sdk, sdk)

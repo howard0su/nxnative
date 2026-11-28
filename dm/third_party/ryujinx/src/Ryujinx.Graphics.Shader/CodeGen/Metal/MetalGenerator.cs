@@ -2168,7 +2168,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 (name, attribute, type) = (Stage, output, io, count) switch
                 {
-                    (ShaderStage.Vertex, true, IoVariable.Position, 2) or
+                    // Depth and colour passes can use different vertex programs for the same geometry.
+                    (ShaderStage.Vertex, true, IoVariable.Position, 2) =>
+                        ("position", "position, invariant", AggregateType.FP32 | AggregateType.Vector4),
                     (ShaderStage.Fragment, false, IoVariable.FragmentCoord, 2) =>
                         ("position", "position", AggregateType.FP32 | AggregateType.Vector4),
                     (ShaderStage.Vertex, true, IoVariable.PointSize, 1) =>
