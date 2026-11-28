@@ -47,10 +47,16 @@ def source_evidence(lib, filename):
             'signals': {name: n for name, pattern in SOURCE_SIGNALS.items() if (n := len(re.findall(pattern, source)))}}
 
 
-def check_pipeline(config, key, stages):
-    libraries = config['libraries']
-    if sum(entry['label'] == f'{key}_b' for entry in libraries) != 1:
-        raise ValueError(f'expected exactly one library labeled {key}_b')
+def compare_source(row, old, new):
+    source = f'{row["key"]}_b.metal'
+    row.pop('msl', None)
+    if source in old[1] and source in new[1]:
+        baseline, candidate = source_evidence(old[0], source), source_evidence(new[0], source)
+        row['msl'] = dict(baseline=baseline, candidate=candidate,
+                          signal_delta=delta_counts(baseline['signals'], candidate['signals']))
+
+
+def stage_libraries(config):
     pipelines = [p for group in config['pipeline_descriptors'].values() for p in group]
     if len(pipelines) != 1:
         raise ValueError('expected exactly one pipeline')
@@ -58,9 +64,17 @@ def check_pipeline(config, key, stages):
     functions = {f'fnd:{entry["label"]}': entry['library'] for entry in entries['library_function_descriptors']}
     specialized = {f'fnd:{entry["label"]}': entry['function_descriptor']
                    for entry in entries.get('specialized_function_descriptors', ())}
+    return {stage: functions[specialized.get(fn, fn)].removeprefix('lib:')
+            for stage in STAGES.values()
+            if (fn := pipelines[0].get(f'{stage}_function_descriptor')) in functions or fn in specialized}
+
+
+def check_pipeline(config, key, stages):
+    if sum(entry['label'] == f'{key}_b' for entry in config['libraries']) != 1:
+        raise ValueError(f'expected exactly one library labeled {key}_b')
+    labels = stage_libraries(config)
     for stage in stages:
-        fn = pipelines[0].get(f'{stage}_function_descriptor')
-        if functions.get(specialized.get(fn, fn)) != f'lib:{key}_b':
+        if labels.get(stage) != f'{key}_b':
             raise ValueError(f'{stage} does not use {key}_b')
 
 
@@ -147,6 +161,27 @@ def shader_map(path):
             if KEY.fullmatch(r['dm_ctl_sha16'])}
 
 
+def read_keys(path):
+    """Base keys, one per line (a profile table's first column works); `#` lines are comments."""
+    keys = []
+    for line in path.read_text().splitlines():
+        if not line or line.startswith('#'):
+            continue
+        key = line.split('\t')[0].strip().lower()
+        if not KEY.fullmatch(key):
+            raise ValueError(f'{path}: expected a 16-hex-digit base key, got {line[:40]!r}')
+        keys.append(key)
+    if len(set(keys)) != len(keys):
+        raise ValueError(f'{path}: a base key appears twice')
+    return keys
+
+
+def partner_suffix(label):
+    """The product a pipeline partner is (`_b`, `_bp`, ...), for counting partner changes."""
+    stem, _, _ = label.partition('@')
+    return '_' + stem.partition('_')[2] if '_' in stem else stem
+
+
 def contexts(lib, pairs, zero, keys):
     chain = shader_lib.name_of(lib).removeprefix('b-')
     render, _, _ = pso.plan(lib, chain, pairs, zero)
@@ -172,6 +207,13 @@ def pipeline_signature(config):
     return hashlib.sha256(json.dumps(descriptor, sort_keys=True).encode()).hexdigest()
 
 
+def compare_partners(baseline, candidate, baseline_base, candidate_base):
+    old = set(baseline) - {baseline_base}
+    new = set(candidate) - {candidate_base}
+    return dict(added=sorted(new - old), removed=sorted(old - new),
+                changed=sorted(label for label in old & new if baseline[label] != candidate[label]))
+
+
 def native(lib, context, stages, options, decoder, work):
     kind, pipe = context
     archive = work / 'pipeline.mtl4a'
@@ -184,18 +226,22 @@ def native(lib, context, stages, options, decoder, work):
             bases, computes, meshes = ((pipe,), (), ()) if kind == 'render' else (
                 ((), (pipe,), ()) if kind == 'compute' else ((), (), (pipe,)))
             config = pso.script(lib, bases, computes, meshes)
+        labels = stage_libraries(config)
+        library_hashes = {}
         for entry in config['libraries']:
             label = entry['label']
             if kind == 'explicit' and label != f'{key}_b':
                 partner = Path(filename).parent / entry['path']
                 if not partner.is_file():
                     raise ValueError(f'missing fixed pipeline partner: {partner}')
+                library_hashes[label] = hashlib.sha256(partner.read_bytes()).hexdigest()
                 entry['path'] = str(partner.resolve())
                 continue
             stem, sep, function = label.partition('@')
             data = (lib / f'{stem}.metallib').read_bytes()
             if sep:
                 data = pso.dmsh_side.cut(data, {function})[1]
+            library_hashes[label] = hashlib.sha256(data).hexdigest()
             path = work / f'{label}.metallib'
             path.write_bytes(data)
             entry['path'] = str(path)
@@ -206,30 +252,61 @@ def native(lib, context, stages, options, decoder, work):
         run = subprocess.run(cmd, capture_output=True, text=True, timeout=options.timeout,
                              env=dict(os.environ, TMPDIR=str(work)))
         if run.returncode:
-            return None, {stage: {'status': 'compile_failed', 'error': (run.stderr or run.stdout)[-2000:]}
-                          for stage in stages}
+            return dict(stages={stage: {'status': 'compile_failed',
+                                        'error': (run.stderr or run.stdout)[-2000:]} for stage in stages})
         data = archive.read_bytes()
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
-        return None, {stage: {'status': 'compile_failed', 'error': str(exc)} for stage in stages}
-    result = {}
+        return dict(stages={stage: {'status': 'compile_failed', 'error': str(exc)} for stage in stages})
+    stages_result = {}
     for stage in stages:
         try:
             code = section(section(data, ('__' + stage).encode()), b'__text')
             mnemonics = instruction_mix(code, decoder)
-            result[stage] = {'status': 'ok', 'native_bytes': len(code),
-                             'instructions': sum(mnemonics.values()), 'mnemonics': dict(sorted(mnemonics.items())),
-                             'native_sha256': hashlib.sha256(code).hexdigest()}
+            stages_result[stage] = {'status': 'ok', 'native_bytes': len(code),
+                                    'instructions': sum(mnemonics.values()),
+                                    'mnemonics': dict(sorted(mnemonics.items())),
+                                    'native_sha256': hashlib.sha256(code).hexdigest()}
         except ValueError as exc:
-            result[stage] = {'status': 'decode_failed', 'error': str(exc)}
-    return pipeline_signature(config), result
+            stages_result[stage] = {'status': 'decode_failed', 'error': str(exc)}
+    return dict(signature=pipeline_signature(config), libraries=library_hashes, stage_libraries=labels,
+                stages=stages_result)
 
 
-def compare(old, new, mapping, pairs, zero, options, decoder):
+COMPARED = ('compared', 'pipeline_config_changed')
+
+
+def load_checkpoint(options, checkpoint_id):
+    """Successful automatic comparisons from the same inputs, by key."""
+    path = Path(options.work) / 'rows.jsonl'
+    done = {}
+    if options.resume and checkpoint_id and path.is_file():
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(row, dict) and row.pop('checkpoint_id', None) == checkpoint_id
+                        and row.get('status') in COMPARED and row.get('pipeline', [None])[0] != 'explicit'):
+                    done[row['key']] = row
+    return done
+
+
+def compare(old, new, mapping, pairs, zero, options, decoder, unmapped=(), checkpoint_id=None):
     old_lib, old_files = old
     new_lib, new_files = new
     rows = []
     eligible = {}
+    done = load_checkpoint(options, checkpoint_id)
+    for key in sorted(unmapped):
+        rows.append(dict(key=key, stage='unmapped', baseline_metallib_bytes=None, candidate_metallib_bytes=None,
+                         status='absent_from_shader_map'))
     for key, stage in sorted(mapping.items()):
+        if key in done and key not in options.pipelines:
+            row = done[key]
+            compare_source(row, old, new)
+            rows.append(row)
+            continue
         filename = f'{key}_b.metallib'
         a = (old_lib / filename).stat().st_size if filename in old_files else None
         b = (new_lib / filename).stat().st_size if filename in new_files else None
@@ -243,6 +320,8 @@ def compare(old, new, mapping, pairs, zero, options, decoder):
             eligible[key] = stage
         rows.append(row)
 
+    if not eligible:
+        return rows
     old_contexts = contexts(old_lib, pairs, zero, eligible)
     new_contexts = contexts(new_lib, pairs, zero, eligible)
     jobs = {}
@@ -255,7 +334,11 @@ def compare(old, new, mapping, pairs, zero, options, decoder):
         if row['key'] in options.pipelines:
             common = {('explicit', (row['key'], options.pipelines[row['key']]))}
         if not common:
+            in_old, in_new = key in old_contexts, key in new_contexts
             row['status'] = 'no_matched_pipeline'
+            row['no_pipeline'] = ('both_without_common_context' if in_old and in_new else
+                                  'candidate_pipeline_only' if in_new else
+                                  'baseline_pipeline_only' if in_old else 'no_pipeline_either_side')
             continue
         context = min(common)
         row['pipeline'] = context
@@ -277,36 +360,49 @@ def compare(old, new, mapping, pairs, zero, options, decoder):
     if jobs:
         print(f'AGX: {len(jobs)} matched pipelines queued for {len(eligible)} eligible shaders',
               file=sys.stderr, flush=True)
-    with ThreadPoolExecutor(max_workers=options.jobs) as pool:
+    checkpoint = Path(options.work) / 'rows.jsonl'
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    with checkpoint.open('a+b') as saved, ThreadPoolExecutor(max_workers=options.jobs) as pool:
+        if jobs and saved.tell():
+            saved.seek(-1, 2)
+            if saved.read(1) != b'\n':
+                saved.write(b'\n')
         # Submit bounded groups rather than enqueueing a future for the entire corpus.
         pending = iter(jobs.items())
         while batch := list(islice(pending, 4 * options.jobs)):
-            for selected, ((old_signature, baseline), (new_signature, candidate)) in pool.map(compile_pair, batch):
+            for selected, (baseline, candidate) in pool.map(compile_pair, batch):
                 for stage, row in selected.items():
-                    a, b = baseline[stage], candidate[stage]
+                    a, b = baseline['stages'][stage], candidate['stages'][stage]
                     row.update(baseline=a, candidate=b)
-                    row.update(baseline_pipeline_sha256=old_signature, candidate_pipeline_sha256=new_signature)
-                    if old_signature is not None and new_signature is not None and old_signature != new_signature:
-                        row['status'] = 'pipeline_config_changed'
-                    elif a['status'] == b['status'] == 'ok':
+                    row['baseline_pipeline_sha256'] = baseline.get('signature')
+                    row['candidate_pipeline_sha256'] = candidate.get('signature')
+                    if 'libraries' in baseline and 'libraries' in candidate:
+                        row['baseline_library_sha256'] = baseline['libraries']
+                        row['candidate_library_sha256'] = candidate['libraries']
+                        row['partner_delta'] = compare_partners(baseline['libraries'], candidate['libraries'],
+                                                                baseline['stage_libraries'][stage],
+                                                                candidate['stage_libraries'][stage])
+                    if a['status'] == b['status'] == 'ok':
                         row['delta_instructions'] = b['instructions'] - a['instructions']
+                        row['delta_native_bytes'] = b['native_bytes'] - a['native_bytes']
+                        row['identical_native'] = a['native_sha256'] == b['native_sha256']
                         row['mnemonic_delta'] = delta_counts(a['mnemonics'], b['mnemonics'])
-                        source = f'{row["key"]}_b.metal'
-                        if source in old_files and source in new_files:
-                            a_source, b_source = source_evidence(old_lib, source), source_evidence(new_lib, source)
-                            row['msl'] = dict(baseline=a_source, candidate=b_source,
-                                              signal_delta=delta_counts(a_source['signals'], b_source['signals']))
-                        row['status'] = 'compared'
+                        compare_source(row, old, new)
+                        row['status'] = ('compared' if baseline.get('signature') == candidate.get('signature')
+                                         else 'pipeline_config_changed')
                     else:
                         row['status'] = ('compile_failed' if 'compile_failed' in (a['status'], b['status'])
                                          else 'decode_failed')
                     outcomes[row['status']] += 1
+                    saved.write(json.dumps(dict(row, checkpoint_id=checkpoint_id)).encode() + b'\n')
+                    saved.flush()
                 completed += 1
                 now = time.monotonic()
                 if completed == len(jobs) or now - last_progress >= 30:
                     summary = ', '.join(f'{name}={count}' for name, count in sorted(outcomes.items()))
-                    print(f'AGX: {completed}/{len(jobs)} pipelines finished in {now - started:.0f}s ({summary})',
-                          file=sys.stderr, flush=True)
+                    kept = f', {len(done)} rows kept from rows.jsonl' if done else ''
+                    print(f'AGX: {completed}/{len(jobs)} pipelines finished in {now - started:.0f}s '
+                          f'({summary}{kept})', file=sys.stderr, flush=True)
                     last_progress = now
     return rows
 
@@ -315,13 +411,31 @@ def write_report(path, metadata, rows):
     counts = dict(sorted(Counter(r['status'] for r in rows).items()))
     compared = sorted((r for r in rows if r['status'] == 'compared'),
                       key=lambda r: (-r['delta_instructions'], r['key']))
-    summary = dict(metadata, counts=counts, total=len(rows), increased=sum(r['delta_instructions'] > 0 for r in compared),
+    changed = [r for r in rows if r['status'] == 'pipeline_config_changed']
+    selection = metadata.get('selection', {})
+    summary = dict(metadata, counts=counts, total=len(rows),
+                   reconciles=len({r['key'] for r in rows}) == len(rows) == selection.get('requested', len(rows)),
+                   increased=sum(r['delta_instructions'] > 0 for r in compared),
                    decreased=sum(r['delta_instructions'] < 0 for r in compared),
                    unchanged=sum(r['delta_instructions'] == 0 for r in compared),
-                   identical_native=sum(r['baseline']['native_sha256'] == r['candidate']['native_sha256'] for r in compared))
+                   identical_native=sum(r['identical_native'] for r in compared))
     summary['by_stage'] = {stage: dict(sorted(Counter(r['status'] for r in rows if r['stage'] == stage).items()))
                            for stage in sorted({r['stage'] for r in rows})}
     summary['net_instruction_delta'] = sum(r['delta_instructions'] for r in compared)
+    summary['native_bytes'] = {side: sum(r[side]['native_bytes'] for r in compared)
+                               for side in ('baseline', 'candidate')}
+    summary['metallib_bytes'] = {side: sum(r[f'{side}_metallib_bytes'] or 0 for r in rows)
+                                 for side in ('baseline', 'candidate')}
+    summary['pipeline_config_changed'] = counts.get('pipeline_config_changed', 0)
+    summary['no_matched_pipeline_by_reason'] = dict(sorted(
+        Counter(r['no_pipeline'] for r in rows if r['status'] == 'no_matched_pipeline').items()))
+    summary['no_matched_pipeline_by_stage_reason'] = {
+        stage: dict(sorted(Counter(r['no_pipeline'] for r in rows
+                                   if r['stage'] == stage and r['status'] == 'no_matched_pipeline').items()))
+        for stage in sorted({r['stage'] for r in rows})}
+    summary['partner_changes'] = Counter(partner_suffix(label)
+                                         for r in (*compared, *changed)
+                                         for change in r.get('partner_delta', {}).values() for label in change)
     recurring = Counter()
     signal_groups = {}
     for row in compared:
@@ -339,46 +453,95 @@ def write_report(path, metadata, rows):
     path.mkdir(parents=True, exist_ok=True)
     (path / 'report.json').write_text(json.dumps(dict(summary=summary, shaders=rows), indent=2) + '\n')
     with (path / 'report.tsv').open('w', newline='') as stream:
-        fields = ['key', 'stage', 'status', 'delta_instructions', 'baseline_instructions', 'candidate_instructions',
-                  'baseline_native_bytes', 'candidate_native_bytes', 'baseline_metallib_bytes', 'candidate_metallib_bytes']
+        fields = ['key', 'stage', 'status', 'identical_native', 'delta_instructions', 'delta_native_bytes',
+                  'baseline_instructions', 'candidate_instructions', 'baseline_native_bytes', 'candidate_native_bytes',
+                  'baseline_metallib_bytes', 'candidate_metallib_bytes', 'baseline_pipeline_sha256',
+                  'candidate_pipeline_sha256', 'matched_contexts', 'no_pipeline', 'partner_delta']
         writer = csv.DictWriter(stream, fields, delimiter='\t', extrasaction='ignore')
         writer.writeheader()
-        for row in [*compared, *(r for r in rows if r['status'] != 'compared')]:
+        for row in [*compared, *changed, *(r for r in rows if r['status'] not in COMPARED)]:
             metrics = {f'{side}_{metric}': row.get(side, {}).get(metric)
                        for side in ('baseline', 'candidate') for metric in ('instructions', 'native_bytes')}
+            metrics['partner_delta'] = json.dumps(row['partner_delta']) if 'partner_delta' in row else None
             writer.writerow(dict(row, **metrics))
+    selection = summary.get('selection') or {}
     with (path / 'report.md').open('w') as stream:
-        stream.write(f'# AGX shader comparison\n\n{len(compared)} / {len(rows)} mapped shaders compared on '
+        stream.write(f'# AGX shader comparison\n\n{len(compared)} / {len(rows)} shaders compared on '
                      f'`{summary["gpu"]}`. {summary["scope"]}.\n\n')
+        if selection:
+            stream.write(f'Scope: {selection.get("description", "")} Native byte identity and counts cover the '
+                         f'set below; it is not the whole shader map unless the two numbers are equal.\n\n')
+            stream.write('|Set|Keys|\n|---|---:|\n')
+            for name, count in (('requested for this comparison', selection.get('requested', len(rows))),
+                                ('of those, present in the game shader map', selection.get('in_shader_map')),
+                                ('of those, absent from the game shader map', selection.get('absent_from_shader_map')),
+                                ('whole game shader map', selection.get('shader_map_keys'))):
+                if count is not None:
+                    stream.write(f'|{name}|{count}|\n')
+            stream.write('\n')
         stream.write(f'{summary["increased"]} increased, {summary["decreased"]} decreased, '
-                     f'{summary["unchanged"]} unchanged counts ({summary["identical_native"]} byte-identical native programs); '
-                     f'net instruction delta {summary["net_instruction_delta"]:+d} on the measured set.\n\n')
+                     f'{summary["unchanged"]} unchanged instruction counts ({summary["identical_native"]} '
+                     f'byte-identical native programs); net instruction delta {summary["net_instruction_delta"]:+d}, '
+                     f'native code {summary["native_bytes"]["baseline"]:,} -> {summary["native_bytes"]["candidate"]:,} '
+                     f'bytes on the measured set.\n\n')
         stream.write('|Coverage|Shaders|\n|---|---:|\n')
         for status, count in counts.items():
             stream.write(f'|{status}|{count}|\n')
-        stream.write('\n## Where to investigate\n\n'
+        stream.write(f'|reconciles with the total|{"yes" if summary["reconciles"] else "no"}|\n\n')
+        stream.write('Per stage (a library of one base key answers for the stages it is compiled into):\n\n')
+        stages = sorted(summary['by_stage'])
+        stream.write('|Stage|' + '|'.join(stages) + '|\n|---|' + '---:|' * len(stages) + '\n')
+        for status in counts:
+            stream.write(f'|{status}|' + '|'.join(str(summary['by_stage'][stage].get(status, 0)) for stage in stages) + '|\n')
+        stream.write('\n')
+        if summary['no_matched_pipeline_by_reason']:
+            stream.write('Why a key had no matched pipeline, by stage (a matched pipeline is one the *same* '
+                         'pipeline context names on both sides; these keys have no native comparison, and a '
+                         'library of theirs may still be in both archives):\n\n')
+            reasons = sorted(summary['no_matched_pipeline_by_reason'])
+            stream.write('|Stage|' + '|'.join(reasons) + '|total|\n|---|' +
+                         '---:|' * (len(reasons) + 1) + '\n')
+            for stage in stages:
+                where = summary['no_matched_pipeline_by_stage_reason'].get(stage, {})
+                stream.write(f'|{stage}|' + '|'.join(str(where.get(reason, 0)) for reason in reasons) +
+                             f'|{sum(where.values())}|\n')
+            stream.write('|all|' + '|'.join(str(summary['no_matched_pipeline_by_reason'][reason])
+                                            for reason in reasons) +
+                         f'|{sum(summary["no_matched_pipeline_by_reason"].values())}|\n\n')
+        if summary['pipeline_config_changed']:
+            stream.write(f'{summary["pipeline_config_changed"]} rows decoded with different pipeline configurations. '
+                         'The matched-configuration totals exclude these rows. `--pipeline KEY=FILE` compiles each side into one '
+                         'fixed pipeline with the other libraries held byte-for-byte in place.\n\n')
+        stream.write('## Where to investigate\n\n'
                      'Use recurring AGX changes to pick an instruction family. Compare the MSL signals to choose a '
                      'lowering to isolate, then inspect a decoded guest-op fixture with the rest of the pipeline fixed. '
                      'Neither mnemonic counts nor MSL signals establish guest-op attribution, spills, or runtime cost.\n\n')
         if recurring:
             stream.write('Most frequent additions among growing shaders: ' +
                          ', '.join(f'`{name}` ({n} shaders)' for name, n in recurring.most_common(10)) + '.\n\n')
+        if summary['partner_changes']:
+            stream.write('Partner libraries that moved (by product): ' +
+                         ', '.join(f'`{name}` ({n})' for name, n in summary['partner_changes'].most_common(8)) + '.\n\n')
         if signal_groups:
-            stream.write('Overlapping groups by changed MSL signal (correlation, not attribution):\n\n'
-                         '|Signal|Shaders|Grew|Shrank|Net ISA delta|\n|---|---:|---:|---:|---:|\n')
+            stream.write('Overlapping groups by changed MSL signal (correlation, not attribution):\n\n')
+            stream.write('|Signal|Shaders|Grew|Shrank|Net ISA delta|\n|---|---:|---:|---:|---:|\n')
             for name, group in sorted(signal_groups.items(), key=lambda item: (-item[1]['shaders'], item[0])):
                 stream.write(f'|`{name}`|{group["shaders"]}|{group["grew"]}|{group["shrank"]}|{group["net_delta"]:+d}|\n')
             stream.write('\n')
-        stream.write('Largest increases (up to 25):\n\n|Key|Stage|Baseline ISA|Candidate ISA|Delta|Top AGX changes|MSL signals|\n'
-                     '|---|---|---:|---:|---:|---|---|\n')
-        for row in islice((r for r in compared if r['delta_instructions'] > 0), 25):
-            isa = ', '.join(f'`{k}` {v:+d}' for k, v in islice(row['mnemonic_delta'].items(), 5)) or 'no mix change'
-            signals = ', '.join(f'`{k}` {v:+d}' for k, v in row.get('msl', {}).get('signal_delta', {}).items())
-            stream.write(f'|`{row["key"]}`|{row["stage"]}|{row["baseline"]["instructions"]}|'
-                         f'{row["candidate"]["instructions"]}|+{row["delta_instructions"]}|{isa}|'
-                         f'{signals or ("no signal change" if "msl" in row else "source unavailable")}|\n')
+        for title, picked in (('Largest increases (up to 25)', (r for r in compared if r['delta_instructions'] > 0)),
+                              ('Largest decreases (up to 25)', (r for r in reversed(compared)
+                                                                if r['delta_instructions'] < 0))):
+            stream.write(f'{title}:\n\n|Key|Stage|Baseline ISA|Candidate ISA|Delta|Top AGX changes|MSL signals|\n'
+                         '|---|---|---:|---:|---:|---|---|\n')
+            for row in islice(picked, 25):
+                isa = ', '.join(f'`{k}` {v:+d}' for k, v in islice(row['mnemonic_delta'].items(), 5)) or 'no mix change'
+                signals = ', '.join(f'`{k}` {v:+d}' for k, v in row.get('msl', {}).get('signal_delta', {}).items())
+                stream.write(f'|`{row["key"]}`|{row["stage"]}|{row["baseline"]["instructions"]}|'
+                             f'{row["candidate"]["instructions"]}|{row["delta_instructions"]:+d}|{isa}|'
+                             f'{signals or ("no signal change" if "msl" in row else "source unavailable")}\n')
+            stream.write('\n')
     print(f'{len(compared)}/{len(rows)} shaders compared: {counts}; report: {path}')
-    return 0 if len(compared) == len(rows) and rows else 1
+    return 0 if len(compared) == len(rows) and rows and summary['reconciles'] else 1
 
 
 def main(argv=None):
@@ -394,6 +557,10 @@ def main(argv=None):
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--timeout', type=int, default=600, help='seconds per metal-tt invocation')
     parser.add_argument('--key', action='append', help='restrict to a base shader key (repeatable); default: all mapped keys')
+    parser.add_argument('--keys-file', type=Path, help='restrict to the base keys listed in this file (one per line, '
+                                                      'or a profile table); the report separates those absent from the map')
+    parser.add_argument('--resume', action='store_true',
+                        help='reuse successful automatic rows in --out/rows.jsonl from the same inputs')
     parser.add_argument('--pipeline', action='append', default=[], metavar='KEY=FILE',
                         help='use a single-pipeline .mtl4-json for KEY; replace its KEY_b library and hold other libraries fixed')
     options = parser.parse_args(argv)
@@ -404,12 +571,28 @@ def main(argv=None):
     try:
         profile = game.load(options.game)
         zero = profile.get('depth_mode', 'gl') == 'zero'
-        mapping = shader_map(profile.table('shader_map.tsv'))
+        whole_map = shader_map(profile.table('shader_map.tsv'))
+        mapping, unmapped = dict(whole_map), ()
+        if options.keys_file:
+            requested = read_keys(options.keys_file)
+            unmapped = tuple(k for k in requested if k not in whole_map)
+            mapping = {k: whole_map[k] for k in requested if k in whole_map}
+            selection = dict(description=f'the {len(requested)} base keys of {options.keys_file.name}, not the whole map; ',
+                             requested=len(requested), in_shader_map=len(mapping), absent_from_shader_map=len(unmapped),
+                             shader_map_keys=len(whole_map), keys_file=str(options.keys_file),
+                             keys_file_sha256=hashlib.sha256(options.keys_file.read_bytes()).hexdigest())
+        else:
+            selection = dict(description=f'the whole game shader map ({len(whole_map)} base keys); ',
+                             requested=len(whole_map), in_shader_map=len(mapping), absent_from_shader_map=0,
+                             shader_map_keys=len(whole_map))
         if options.key:
             unknown = set(options.key) - mapping.keys()
             if unknown:
-                raise ValueError(f'keys absent from the game map: {", ".join(sorted(unknown))}')
+                raise ValueError(f'keys absent from the selected set: {", ".join(sorted(unknown))}')
             mapping = {k: mapping[k] for k in options.key}
+            unmapped = ()
+            selection.update(description=selection['description'] + 'narrowed to the --key list; ',
+                             requested=len(mapping), in_shader_map=len(mapping), absent_from_shader_map=0)
         if not mapping:
             raise ValueError('empty shader map')
         options.pipelines = {}
@@ -428,14 +611,27 @@ def main(argv=None):
         decoder = load_decoder(options.decoder.resolve())
         options.out.mkdir(parents=True, exist_ok=True)
         options.work = options.out.resolve()
+        sdk_build = subprocess.check_output(['xcrun', '-sdk', pso.sdk(options.platform),
+                                             '--show-sdk-build-version'], text=True).strip()
         metadata = dict(game=profile.id, baseline=str(options.baseline), candidate=str(options.candidate),
-                        gpu=options.arch, platform=options.platform, os_min=options.os_min,
+                        gpu=options.arch, platform=options.platform, os_min=options.os_min, sdk_build=sdk_build,
                         metal_tt=pso.tool_version(options.platform), depth_mode='zero' if zero else 'gl',
                         decoder_sha256=hashlib.sha256(options.decoder.read_bytes()).hexdigest(),
+                        selection=selection, chains=dict(baseline=shader_lib.name_of(options.baseline),
+                                                         candidate=shader_lib.name_of(options.candidate)),
                         scope='one deterministic matched base pipeline context per shader; static ISA, not runtime timing')
-        rows = compare(old, new, mapping, pairs, zero, options, decoder)
+        checkpoint = hashlib.sha256()
+        for path in (options.baseline, options.candidate):
+            checkpoint.update(pso.library_stamp(path))
+        for path in (Path(__file__), Path(pso.__file__), Path(pso.dmsh_side.__file__),
+                     Path(shader_lib.__file__), profile.table('shader_map.tsv')):
+            checkpoint.update(hashlib.sha256(path.read_bytes()).digest())
+        settings = {name: metadata[name] for name in ('gpu', 'platform', 'os_min', 'sdk_build', 'metal_tt',
+                                                     'depth_mode', 'decoder_sha256')}
+        checkpoint.update(json.dumps((settings, pairs), sort_keys=True).encode())
+        rows = compare(old, new, mapping, pairs, zero, options, decoder, unmapped, checkpoint.hexdigest())
         return write_report(options.out, metadata, rows)
-    except (OSError, ValueError, ImportError) as exc:
+    except (OSError, ValueError, ImportError, subprocess.CalledProcessError) as exc:
         print(f'[RED] compare_agx: {exc}', file=sys.stderr)
         return 2
 

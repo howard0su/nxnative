@@ -53,9 +53,13 @@ python3 scripts/compare_agx.py /path/old/b-OLD.img /path/new/b-NEW.img \
     --out /path/agx-report
 ```
 
-Use a trusted local decoder with the `applegpu` instruction-descriptor API for the target GPU. The script inventories every mapped base key, selects one common pipeline per shader, and reports native instruction counts and bytes separately from metallib sizes. `report.tsv` orders measured shaders by instruction delta; `report.json` includes per-side failures and the exact pipeline, and `report.md` summarizes coverage and the largest increases. Exit 1 means incomplete coverage, even if a report was written. Use `--key` to narrow a run and `--pipeline KEY=FILE` to supply a single-pipeline `.mtl4-json` with a `KEY_b` library when the profile cannot reconstruct a match. Side libraries and other pipeline specializations are not included. Static ISA counts are not GPU timing.
+Use a trusted local decoder with the `applegpu` instruction-descriptor API for the target GPU. The script inventories every mapped base key by default. Pass `--keys-file` for the seen set or `--key` for a focused run. It selects one common pipeline per shader and records native instruction counts and bytes separately from metallib sizes. `report.tsv` orders matched results by instruction delta. `report.json` includes per-side failures, the pipeline, and SHA-256 digests of the libraries supplied to Metal. `report.md` summarizes coverage and the largest increases. Partner changes include libraries whose bytes changed under the same label. The headline totals require matching pipeline configurations. Exit 1 signals incomplete matched coverage, even when the reports were written. Use `--pipeline KEY=FILE` to supply a single-pipeline `.mtl4-json` with a `KEY_b` library and hold the other libraries fixed. Static ISA counts do not measure GPU time.
 
 Use the mnemonic deltas and overlapping MSL signal groups to pick a compiler experiment: for example, more native memory operations alongside new private vector copies suggests comparing private array representations with the rest of the shader fixed. Signals are textual counts, can include helper definitions, and are not an opcode map. A decoded guest-op fixture with a matched control is needed to attribute native expansion to a lowering.
+
+`--resume` reuses successful automatic comparisons when the archives, profile
+tables, compiler settings, and decoder match. Key filters can differ across
+chunks. Explicit pipeline overrides and failed comparisons are evaluated again.
 
 ### Generated inline helpers
 
