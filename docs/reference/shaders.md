@@ -2100,7 +2100,7 @@ Direct Metal emits `main0_u` from the same structured shader body as `main0` and
 
 - **Symptom:** Metal receives two or four scalar array accesses for one 64- or 128-bit guest `LDL` or `STL`.
 - **Cause:** `EmitLoad` and `EmitStore` expressed the individual guest register operands as scalar memory accesses, losing the width of the original operation.
-- **Fix:** emit one `LoadPrivateVector` or `StorePrivateVector` for both static and dynamic addresses. Structured IR extracts the result lanes for the guest registers. Direct Metal issues one `__builtin_memcpy` at the operation site, to or from a `uint2` or `uint4`, without requiring vector alignment on the private array. Legal guest private accesses already cover the full width; Metal chooses the machine instructions.
+- **Fix:** emit one `LoadPrivateVector` or `StorePrivateVector` for both static and dynamic addresses. Structured IR extracts the result lanes for the guest registers. For a constant index whose whole access fits the private word array, Direct Metal emits individual word accesses at the MSL boundary so Metal can promote those slots. Dynamic addresses use one `__builtin_memcpy` to or from a `uint2` or `uint4`. Both forms require only word alignment.
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders), in terrain kernel `63c503a42355558a`.
 - **Check:** `test_dmsh_metal_codegen.py` decodes both widths, checks static and dynamic accesses, and verifies lane order, bit patterns, and the words adjoining a wide store.
 

@@ -456,10 +456,14 @@ class MetalCodeGen(unittest.TestCase):
                         compute_local_bytes=4 + 4 * width)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     source = (root / 'metal.metal').read_text()
-                    offset = r'(?!1\])[^\n]+' if dynamic else '1'
-                    copy = re.search(rf'__builtin_memcpy\(&(\w+), &ctx\.local0\[{offset}\], sizeof\(\1\)\);', source)
-                    self.assertIsNotNone(copy, source)
-                    self.assertRegex(source, rf'\buint{width} {copy[1]}\b')
+                    if dynamic:
+                        copy = re.search(r'__builtin_memcpy\(&(\w+), &ctx\.local0\[(?!1\])[^\n]+\], sizeof\(\1\)\);', source)
+                        self.assertIsNotNone(copy, source)
+                        self.assertRegex(source, rf'\buint{width} {copy[1]}\b')
+                    else:
+                        accesses = ', '.join(f'ctx.local0[{i + 1}]' for i in range(width))
+                        self.assertIn(f'= uint{width}({accesses});', source)
+                        self.assertNotIn('__builtin_memcpy', source)
                     self.assertNotIn('dm_private_load', source)
                     if sys.platform == 'darwin' and shutil.which('xcrun'):
                         import metal_kernel
@@ -490,9 +494,13 @@ class MetalCodeGen(unittest.TestCase):
                         compute_local_bytes=4 * (width + 2))
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     source = (root / 'metal.metal').read_text()
-                    offset = r'(?!1\])[^\n]+' if dynamic else '1'
                     self.assertRegex(source, rf'uint{width} dm_words = uint{width}\(')
-                    self.assertRegex(source, rf'__builtin_memcpy\(&ctx\.local0\[{offset}\], &dm_words, sizeof\(dm_words\)\);')
+                    if dynamic:
+                        self.assertRegex(source, r'__builtin_memcpy\(&ctx\.local0\[(?!1\])[^\n]+\], &dm_words, sizeof\(dm_words\)\);')
+                    else:
+                        for lane in range(width):
+                            self.assertIn(f'ctx.local0[{lane + 1}] = dm_words[{lane}];', source)
+                        self.assertNotIn('__builtin_memcpy', source)
                     self.assertNotIn('dm_private_store', source)
                     if sys.platform == 'darwin' and shutil.which('xcrun'):
                         import metal_kernel

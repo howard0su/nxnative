@@ -1442,7 +1442,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         else if (assignment.Source is AstOperation { Inst: Instruction.LoadPrivateVector } load)
                         {
                             var (word, _) = PrivateMemory(load, 2);
-                            Line(depth, $"__builtin_memcpy(&{name}, &{word}, sizeof({name}));");
+                            int width = (type & AggregateType.ElementCountMask) == AggregateType.Vector2 ? 2 : 4;
+                            if (PrivateVectorWords(load, width) is { } words)
+                                Line(depth, $"{name} = {TypeName(type)}({string.Join(", ", words)});");
+                            else
+                                Line(depth, $"__builtin_memcpy(&{name}, &{word}, sizeof({name}));");
                         }
                         else if (!EmitUniformRowRead(assignment.Source, name, type, depth))
                         {
@@ -1736,7 +1740,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     string words = string.Join(", ", Enumerable.Range(2, width).Select(i => As(op.GetSource(i), AggregateType.U32)));
                     Line(depth, "{");
                     Line(depth + 1, $"uint{width} dm_words = uint{width}({words});");
-                    Line(depth + 1, $"__builtin_memcpy(&{firstWord}, &dm_words, sizeof(dm_words));");
+                    if (PrivateVectorWords(op, width) is { } destinations)
+                    {
+                        for (int i = 0; i < width; i++)
+                            Line(depth + 1, $"{destinations[i]} = dm_words[{i}];");
+                    }
+                    else
+                    {
+                        Line(depth + 1, $"__builtin_memcpy(&{firstWord}, &dm_words, sizeof(dm_words));");
+                    }
                     Line(depth, "}");
                     break;
                 case Instruction.Store when op.StorageKind == StorageKind.GlobalMemory:
@@ -2238,6 +2250,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _private[id] = memory;
             string index = array ? As(op.GetSource(1), AggregateType.S32) : "0";
             return ($"ctx.local{id}[{index}]", type);
+        }
+
+        private string[] PrivateVectorWords(AstOperation op, int width)
+        {
+            int id = Constant(op.GetSource(0));
+            MemoryDefinition memory = _private[id];
+            if (memory.Type != (AggregateType.U32 | AggregateType.Array) ||
+                op.GetSource(1) is not AstOperand { Type: OperandType.Constant, Value: >= 0 } index ||
+                index.Value > memory.ArrayLength - width)
+            {
+                return null;
+            }
+
+            // Explicit word accesses let Metal promote fixed private slots without assuming vector alignment.
+            return Enumerable.Range(index.Value, width).Select(word => $"ctx.local{id}[{word}]").ToArray();
         }
 
         private (string, AggregateType) Shared(AstOperation op, int count)
