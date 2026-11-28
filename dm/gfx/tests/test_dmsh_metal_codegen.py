@@ -318,6 +318,43 @@ class MetalCodeGen(unittest.TestCase):
                         self.assertEqual(metal_kernel.run(source, 'main0', [1, nan], 1, argument_buffer=True),
                                          [expected, nan])
 
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_ordered_fset_relations_preserve_nan_and_ftz_on_gpu(self):
+        import metal_kernel
+
+        load_high, load_low = ampere.HalfRed.LDG_R6
+
+        def load(register, offset):
+            bits = load_low & ~((0xffffff << 40) | (0xff << 16))
+            return load_high, bits | offset << 40 | register << 16
+
+        high, low = ampere.CompareFtz.FSET
+        ops = [ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, load(19, 24), load(20, 28)]
+        for index, predicate in enumerate((1, 2, 3, 4, 6, 5)):
+            ops.append(((high & ~(0xf << 12)) | predicate << 12, low & ~(1 << 63)))
+            ops.append((0x000fe20000000900, 0x0000000608ff7986 | index * 4 << 40))
+
+        equal = (0, 1, 1, 0, 1, 0)
+        less = (1, 0, 1, 0, 0, 1)
+        greater = (0, 0, 0, 1, 1, 1)
+        unordered = (0, 0, 0, 0, 0, 0)
+        cases = (
+            (0, 0x80000000, equal), (1, 0, equal), (0x80000001, 0, equal),
+            (0x3f800000, 0x40800000, less), (0x7f800000, 0xff800000, greater),
+            (0x7fc00000, 0x3f800000, unordered), (0x3f800000, 0xff800001, unordered),
+        )
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (*map(ampere.waiting, ops), ampere.EXIT))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            inputs = ([0] * 6 + [lhs, rhs] for lhs, rhs, _ in cases)
+            results = metal_kernel.run_cases(source, 'main0', inputs, 1, argument_buffer=True)
+            for (lhs, rhs, mask), actual in zip(cases, results, strict=True):
+                with self.subTest(lhs=hex(lhs), rhs=hex(rhs)):
+                    expected = [0x3f800000 if passed else 0 for passed in mask]
+                    self.assertEqual(actual, expected + [lhs, rhs])
+
     def test_fragment_position_shares_render_scale_load(self):
         from test_dmsh_nvn2_buffers import PS_SPH
 
@@ -701,6 +738,102 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(metal_kernel.run((root / 'metal.metal').read_text(), 'main0', words, 1,
                                                   argument_buffer=True), [expected, *words[1:]])
+
+    SWIZZLE_ADD = (0x000fe20000000015, 0x0000000113067822)   # FSWZADD R6, R19, R6: the 2-bit selector of each of
+    # the four positions of the guest's 2x2 quad sits at bits 32..39, so one byte picks what every lane adds.
+
+    def swizzle_add_job(self, selector):
+        hi, lo = ampere.HalfRed.LDG_R6
+
+        def load(reg, offset):
+            return hi, (lo & ~((0xffffff << 40) | (0xff << 16))) | offset << 40 | reg << 16
+
+        swz_hi, swz_lo = self.SWIZZLE_ADD
+        return (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, load(19, 4), load(21, 8),
+                ampere.waiting((swz_hi, swz_lo & ~(0xff << 32) | selector << 32)),
+                ampere.waiting((0x000fe20000000900, 0x0000000608ff7986)), ampere.EXIT)
+
+    def swizzle_probe(self, root, selector, form):
+        """The emitted helper, or a plain add or subtract: what dropping the helper would leave for those positions."""
+        self.assertEqual(self.translate_code(root, 'metal', self.swizzle_add_job(selector)).returncode, 0)
+        emitted = (root / 'metal.metal').read_text()
+        defs = '\n'.join(re.findall(r'inline float dm_swizzle_add\([^)]*\)[^{]*\{[^}]*\}', emitted))
+        self.assertTrue(defs, 'the translator emitted no swizzle-add helper')
+        x, y = 'as_type<float>(w[0])', 'as_type<float>(w[1])'
+        call = (f'dm_swizzle_add({x}, {y}, {selector}u, lane)' if form == 'helper' else
+                f'({x} + {y})' if form == 'add' else f'({x} - {y})')
+        return ('#include <metal_stdlib>\nusing namespace metal;\n' + defs +
+                '\nkernel void probe(device uint* w, uint lane [[thread_index_in_simdgroup]])\n'
+                f'{{ w[4 + (lane & 3u)] = as_type<uint>({call}); }}\n')
+
+    def test_swizzle_add_keeps_one_helper_for_every_selector(self):
+        # One lane-taking helper for every selector. An integer sign xor (flip the sign bit of the operand the
+        # position negates, then one add) is exact wherever no position asks for 0 times x, and it costs the same
+        # AGX instructions and 4% less time, which does not pay for a chain change and a full shader rebuild;
+        # the selectors that do ask for it (bit pairs 11: 0xff, 0x0f, 0xeb) need the multiply itself.
+        for selector in (0x00, 0x55, 0xaa, 0xff, 0x66, 0x5a, 0xeb, 0x0f):
+            with self.subTest(selector=selector), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                result = self.translate_code(root, 'metal', self.swizzle_add_job(selector))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                msl = (root / 'metal.metal').read_text()
+                self.assertRegex(msl, r'dm_swizzle_add\(')
+                self.assertIn('thread_index_in_simdgroup', msl)
+
+    def guest_swizzle(self, x, y, selector, lane):
+        import ctypes
+        import struct
+        field = (selector >> (2 * (lane & 3))) & 3
+        total = x * (1.0, -1.0, 1.0, 0.0)[field] + y * (1.0, 1.0, -1.0, 1.0)[field]
+        return ctypes.c_float(total).value   # the guest's one float32 add, overflow included
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'needs Metal')
+    def test_the_swizzle_add_helper_matches_the_guest_at_every_lane_position(self):
+        # Uniform selectors, which cost one add once the index folds, and the mixed ones Ocarina of Time's seen
+        # shaders use, at each of the four positions of the quad.
+        import math
+        import metal_kernel
+        import struct
+        values = ((2.0, 10.0), (-2.0, 10.0), (2.0, 2.0), (0.0, -0.0), (-0.0, 0.0), (float('inf'), 1.0),
+                  (float('nan'), 1.0), (float('inf'), float('inf')), (float('inf'), -float('inf')),
+                  (-3.4028234663852886e+38, 1e+38), (3.4028234663852886e+38, 3.4028234663852886e+38))
+        for selector in (0x00, 0x55, 0xaa, 0xff, 0x66, 0x5a, 0xeb, 0x0f):
+            with self.subTest(selector=selector), tempfile.TemporaryDirectory() as work:
+                probe = self.swizzle_probe(Path(work), selector, 'helper')
+                for x, y in values:
+                    words = [struct.unpack('<I', struct.pack('<f', v))[0] for v in (x, y)] + [0] * 6
+                    out = metal_kernel.run(probe, 'probe', words, 4)
+                    for lane in range(4):
+                        want = self.guest_swizzle(x, y, selector, lane)
+                        got = struct.unpack('<f', struct.pack('<I', out[4 + lane]))[0]
+                        detail = f'lane {lane}, selector 0x{selector:02x}, x={x}, y={y}'
+                        if math.isnan(want):
+                            self.assertTrue(math.isnan(got), detail)
+                        else:
+                            self.assertEqual(struct.pack('<f', got), struct.pack('<f', want), detail)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'needs Metal')
+    def test_the_swizzle_add_zero_position_needs_the_multiply(self):
+        # With an infinite x, 0 times x produces NaN and a plain add or subtract produces infinity.
+        import math
+        import metal_kernel
+        import struct
+
+        def nan_words(words):
+            return [math.isnan(struct.unpack('<f', struct.pack('<I', w))[0]) for w in words]
+
+        one = struct.unpack('<I', struct.pack('<f', 1.0))[0]
+        with tempfile.TemporaryDirectory() as work:
+            helper = self.swizzle_probe(Path(work), 0xff, 'helper')
+        for form in ('add', 'sub'):
+            with self.subTest(form=form), tempfile.TemporaryDirectory() as work:
+                folded = self.swizzle_probe(Path(work), 0xff, form)
+                for x in (float('inf'), float('-inf')):
+                    words = [struct.unpack('<I', struct.pack('<f', x))[0], one] + [0] * 6
+                    kept = nan_words(metal_kernel.run(helper, 'probe', words, 4)[4:])
+                    gone = nan_words(metal_kernel.run(folded, 'probe', words, 4)[4:])
+                    self.assertTrue(all(kept), f'{form}, x={x}: the helper gave {kept}')
+                    self.assertFalse(any(gone), f'{form}, x={x}: the folded result gave {gone}')
 
     def test_unsupported_stage_has_no_fallback(self):
         with tempfile.TemporaryDirectory() as work:

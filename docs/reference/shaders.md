@@ -2107,10 +2107,10 @@ Direct Metal emits `main0_u` from the same structured shader body as `main0` and
 ### Redundant checks in Direct Metal generated code
 
 - **Symptom:** small shaders can emit redundant lane bounds, NaN classification, or loop watchdog state.
-- **Cause:** the frontend masks dynamic `LDC` lanes to 0–3, integer-to-float conversions cannot produce NaNs, and a short counted loop can terminate before the first submission-abort poll.
-- **Fix:** retain the dynamic uniform binding-size check, but omit the lane check when Structured IR proves the lane and omit the declared row cap when the host's 64 KiB size cap is at least as restrictive. Skip NaN classification for integer-to-float values, leaving unknown floats and guest FTZ behavior intact. Skip watchdog state only when the function-wide bound proves fewer than 1,024 successful loop-condition checks; unrecognized loops still get containment.
-- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders), for uniform checks. NaN and watchdog reductions are verified with decoded fixtures.
-- **Check:** `test_dmsh_metal_codegen.py` runs decoded shaders on Metal with empty and short uniform bindings, a NaN negative control, and counted loops on either side of the first abort poll.
+- **Cause:** the frontend masks dynamic `LDC` lanes to 0–3, integer-to-float conversions cannot produce NaNs, and a short counted loop can terminate before the first submission-abort poll. Under the chain's relaxed Metal math mode, `<`, `<=`, `==`, `>=`, and `>` are already false when either operand is NaN. Metal's `!=` accepts unordered operands.
+- **Fix:** retain the dynamic uniform binding-size check, but omit the lane check when Structured IR proves the lane and omit the declared row cap when the host's 64 KiB size cap is at least as restrictive. Emit the native ordered comparisons directly and keep the NaN guard on ordered `!=` for operands that can be NaN. Preserve the guest's FTZ and explicit unordered predicates. Skip watchdog state only when the function-wide bound proves fewer than 1,024 successful loop-condition checks; unrecognized loops still get containment.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#shaders), for uniform checks and NaN checks on fragment comparisons. Watchdog reductions are verified with decoded fixtures.
+- **Check:** `test_dmsh_metal_codegen.py` runs decoded shaders on Metal with empty and short uniform bindings, all six ordered FP32 predicates with signed zeros, infinities, and NaNs, and counted loops on either side of the first abort poll.
 
 ### Compute shared memory past 32 KB
 

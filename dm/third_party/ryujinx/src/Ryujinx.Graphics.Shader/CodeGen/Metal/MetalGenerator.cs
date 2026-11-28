@@ -1809,7 +1809,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         if (float.IsNaN(BitConverter.Int32BitsToSingle(c.Value)))
                             return "false";
                     }
-                    else if (!AstHelper.IsIntegerToFloat(op.GetSource(i)))
+                    else if (symbol == "!=" && !AstHelper.IsIntegerToFloat(op.GetSource(i)))
                     {
                         guards.Append('!').Append(IsNan(Arg(i), "uint")).Append(" && ");
                     }

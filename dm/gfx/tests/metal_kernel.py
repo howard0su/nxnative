@@ -187,6 +187,12 @@ int main(int ac, char **av) { @autoreleasepool {
 
 def run(msl, function, words, threads, per_group=32, argument_buffer=False, texture_fixture=False, buffer_index=0, *, runtime=False, uniform_fixture=False):
     """words (ints) after threads run function of msl; argument_buffer: the function takes them as entry 0 of an argument buffer at index 0, as translated shaders do"""
+    return run_cases(msl, function, [words], threads, per_group, argument_buffer, texture_fixture, buffer_index,
+                     runtime=runtime, uniform_fixture=uniform_fixture)[0]
+
+
+def run_cases(msl, function, cases, threads, per_group=32, argument_buffer=False, texture_fixture=False, buffer_index=0, *, runtime=False, uniform_fixture=False):
+    """Build the runner and offline library once, then read back independent GPU runs."""
     with tempfile.TemporaryDirectory() as w:
         w = Path(w); (w / 'k.metal').write_text(msl); (w / 'r.m').write_text(RUNNER)
         product = w / 'k.metal'
@@ -196,7 +202,11 @@ def run(msl, function, words, threads, per_group=32, argument_buffer=False, text
             subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'k.air'), '-o', str(product)], check=True, capture_output=True)
         subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
         mode = 4 if uniform_fixture else 3 if texture_fixture else 2 if (argument_buffer and 'cp_c27' in msl) else int(argument_buffer)
-        out = subprocess.run([str(w / 'r'), str(product), function, str(mode), str(threads),
-                              str(per_group), str(buffer_index), *(f'{x:08x}' for x in words)], capture_output=True, text=True)
-        if out.returncode: raise AssertionError(out.stdout + out.stderr)
-        return [int(x, 16) for x in out.stdout.split()]
+        command = [str(w / 'r'), str(product), function, str(mode), str(threads), str(per_group), str(buffer_index)]
+        results = []
+        for index, words in enumerate(cases):
+            out = subprocess.run([*command, *(f'{x:08x}' for x in words)], capture_output=True, text=True)
+            if out.returncode:
+                raise AssertionError(f'GPU case {index}: {out.stdout}{out.stderr}')
+            results.append([int(x, 16) for x in out.stdout.split()])
+        return results
