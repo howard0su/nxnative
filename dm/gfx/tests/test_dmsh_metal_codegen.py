@@ -902,6 +902,7 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                 self.assertIs(metal['may_discard'], may_discard)
 
     def test_fragment_pool_marks_preserve_early_depth_only_without_guest_side_effects(self):
+        import dmsh_abi
         from test_dmsh_nvn2_buffers import ISETP_NE_P0_R5, MOV_R6_C3_10_NP0, PS_SPH
 
         # A computed texture handle uses the pool; the gather writes the fragment's R0.
@@ -931,6 +932,11 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                 self.assertEqual(result.returncode, 0, result.stderr)
                 src = (root / 'metal.metal').read_text()
                 self.assertEqual('dm_pool_mark(ctx.resources->' in src, pool)
+                constant = f'constant bool dm_pool_mark_off [[function_constant({dmsh_abi.POOL_MARK_FC})]];'
+                self.assertEqual(constant in src, pool)
+                if pool:
+                    guard = 'if (!is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off)'
+                    self.assertLess(src.index(guard), src.index('atomic_fetch_or_explicit', src.index(guard)))
                 entries = re.findall(r'(?m)^fragment \w+ (main0\w*)\(', src)
                 self.assertTrue(entries)
                 early = re.findall(r'(?m)^\[\[early_fragment_tests\]\]\nfragment \w+ (main0\w*)\(', src)

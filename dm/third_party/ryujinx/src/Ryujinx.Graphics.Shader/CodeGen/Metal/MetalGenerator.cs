@@ -464,13 +464,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 if (_poolKinds.ContainsValue("texture"))
                 {
-                    output.AppendLine("template<typename P> inline uint dm_pool_mark(constant P* p, uint i)");
-                    output.AppendLine("{");
-                    output.AppendLine("    device uint* word = reinterpret_cast<device uint*>(p->seen) + (i >> 5);");
-                    output.AppendLine("    uint bit = 1u << (i & 31u);");
-                    output.AppendLine("    if (!(*word & bit)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(word), bit, memory_order_relaxed);");
-                    output.AppendLine("    return i;");
-                    output.AppendLine("}");
+                    output.AppendLine("""
+                        constant bool dm_pool_mark_off [[function_constant(218)]];
+                        template<typename P> inline uint dm_pool_mark(constant P* p, uint i)
+                        {
+                            if (!is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off)
+                            {
+                                device uint* word = reinterpret_cast<device uint*>(p->seen) + (i >> 5);
+                                uint bit = 1u << (i & 31u);
+                                if (!(*word & bit)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(word), bit, memory_order_relaxed);
+                            }
+                            return i;
+                        }
+                        """); // DMSH_POOL_MARK_FC and dmsh_reflect.py POOL_MARK
                 }
                 foreach (var (name, element) in _handleTableElements.OrderBy(p => p.Key, StringComparer.Ordinal))
                 {
