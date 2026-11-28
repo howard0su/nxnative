@@ -1710,18 +1710,25 @@ def replayer_for(tree, g, a):
     return dst
 
 
-REPLAY_DIGEST = re.compile(r'^replay (\d+): digest ([0-9a-f]{64}) (==|!=) live ([0-9a-f]{64})', re.M)
+REPLAY_DIGEST = re.compile(r'^replay (\d+): digest ([0-9a-f]{64}) (==|!=) live ([0-9a-f]{64})(.*)$', re.M)
 REPLAY_PIXELS = re.compile(r'^replay (\d+): (\d+) pixels differ from the live frame \(largest byte difference (\d+), x (\d+)-(\d+) y (\d+)-(\d+)\)', re.M)
+REPLAY_STATS = re.compile(r', GPU (-?\d+(?:\.\d+)?) ms; (\d+) passes, (\d+) draws, (\d+) segments(?:, (\d+) dispatches)?$')
 
 
 def parse_replays(text):
-    """nvn_replay's output → [{index, digest, same, live, pixels, largest, box}] (pixels None: a replay that equals the live frame, or a capture without the live pixels)"""
+    """Read replay digests, pixel differences, and GPU metrics present in the log."""
     px = {int(m[1]): (int(m[2]), int(m[3]), [int(m[4]), int(m[5]), int(m[6]), int(m[7])]) for m in REPLAY_PIXELS.finditer(text)}
     out = []
     for m in REPLAY_DIGEST.finditer(text):
         k = int(m[1]); p = px.get(k)
-        out.append({'index': k, 'digest': m[2], 'same': m[3] == '==', 'live': m[4], 'pixels': 0 if m[3] == '==' else p[0] if p else None,
-                    'largest': p[1] if p else 0, 'box': p[2] if p else None})
+        replay = {'index': k, 'digest': m[2], 'same': m[3] == '==', 'live': m[4], 'pixels': 0 if m[3] == '==' else p[0] if p else None,
+                  'largest': p[1] if p else 0, 'box': p[2] if p else None}
+        stats = REPLAY_STATS.search(m[5])
+        if stats:
+            replay.update(gpu_ms=float(stats[1]), passes=int(stats[2]), draws=int(stats[3]), segments=int(stats[4]))
+            if stats[5] is not None:
+                replay['dispatches'] = int(stats[5])
+        out.append(replay)
     return out
 
 

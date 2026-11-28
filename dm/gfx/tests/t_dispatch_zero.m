@@ -9,12 +9,12 @@ void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 int main(void) { @autoreleasepool {
     mtl_init();
-    uint64_t writes = g_wr_epoch, indices = g_mdx_epoch;
+    uint64_t writes = g_wr_epoch, indices = g_mdx_epoch, dispatches = mtl_dispatch_count();
     const uint32_t dims[][3] = {{0, 8, 1}, {8, 0, 1}, {8, 8, 0}, {0, 0, 1}};
     for (unsigned i = 0; i < sizeof dims / sizeof *dims; i++) {
         p_dispatch d = {0}; d.x = dims[i][0]; d.y = dims[i][1]; d.z = dims[i][2];
         dispatch(&d);
-        if (g_wr_epoch != writes || g_mdx_epoch != indices || g_cb || g_enc || g_blit) {
+        if (g_wr_epoch != writes || g_mdx_epoch != indices || mtl_dispatch_count() != dispatches || g_cb || g_enc || g_blit) {
             fprintf(stderr, "FAIL: empty grid changed replay state\n"); return 1;
         }
     }

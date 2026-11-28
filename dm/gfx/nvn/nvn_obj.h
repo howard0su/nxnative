@@ -340,6 +340,7 @@ int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1);   // The frame's earli
 double mtl_gpu_queue_ms(uint64_t f);   // From the frame's first commit to g_q4 to its first GPUStart (ms); -1 until all complete, or with no commit time
 int mtl_gpu_done(uint64_t f, uint64_t *t1);   // 1 when all of frame f's command buffers completed (latest GPUEnd in *t1, 0 if none had a time), 0 while running, -1 if no record
 void mtl_stats(uint64_t *passes, uint64_t *draws);
+uint64_t mtl_dispatch_count(void);
 void mtl_args_stats(uint64_t *enc, uint64_t *reuse, uint64_t *patch);
 void mtl_use_stats(uint64_t *call, uint64_t *skip);
 uint64_t mtl_drawable_ns_take(void);   // Take and zero: cumulative ns spent waiting for nextDrawable in present   // Cumulative useResource calls actually issued / skipped by same-encoder dedup   // Cumulative argument buffer new-encode / reuse counts

@@ -403,6 +403,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     char live[65]; cap_hex(pres->sha256, live); int same_all = 1, ok_all = 1; uint64_t worst_px = 0;
     for (int rep = 0; rep < warm; rep++) {
         uint64_t exec_ns = 0, setup_ns = 0, pass0 = 0, draw0 = 0, frame_no = rep == 0 && mtl_frame ? mtl_frame : 1000000 + (uint64_t)rep;   // the first replay takes the live frame number (frame-keyed diagnostics)
+        uint64_t dispatch0 = 0;
         if (tdir) { char tp[1200]; snprintf(tp, sizeof tp, "%s/r%d_%%d.png", tdir, index + rep); dm_gfx_texdump_next(tp); g_td_frame = (long)frame_no; }
         if (rep) {   // back to the state at the first submit
             for (uint32_t r = 0; r < rp_nrg; r++) if (rp_rg[r].mem) {
@@ -433,7 +434,10 @@ int main(int argc, char **argv) { @autoreleasepool {
                     if (!cap_rec_fields(h.op, rp_seg[idx] + o + 8, h.size, &rp_dec, NULL) || rp_bad) RFAIL("submit %u segment %u: op %u at %u does not decode", s, idx, h.op, o); o += h.size; } }
             uint64_t *hs = malloc((size_t)MAX(nh, 1) * 8); for (uint32_t i = 0; i < nh; i++) { if (top[i] >= rp_nseg) RFAIL("submit %u: handle %u names no segment", s, i); hs[i] = (uint64_t)(uintptr_t)rp_seg[top[i]]; }
             uint64_t t1 = now_ns(); setup_ns += t1 - t0;
-            if (s == 1) mtl_stats(&pass0, &draw0);
+            if (s == 1) {
+                mtl_stats(&pass0, &draw0);
+                dispatch0 = mtl_dispatch_count();
+            }
             mtl_set_frame(frame_no);
             mtl_set_queue_origin_lower_left(qll);
             mtl_sub_begin(); nvn_ft_poll();
@@ -493,8 +497,9 @@ int main(int argc, char **argv) { @autoreleasepool {
         uint64_t pass1, draw1; mtl_stats(&pass1, &draw1);
         if (opt_writes) { uint64_t a[6]; mtl_vbuf_stats(&a[0], &a[1], &a[2], &a[3], &a[4], &a[5]); printf("vbuf: resolve %llu reuse %llu set %llu skip %llu unaligned copies %llu (%llu bytes)\n", a[0], a[1], a[2], a[3], a[4], a[5]); }
         if (have_px) printf("replay %d: %llu pixels differ from the live frame (largest byte difference %u, x %u-%u y %u-%u)\n", index + rep, (unsigned long long)npx, big, x0, x1, y0, y1);
-        printf("replay %d: digest %s %s live %s (%ux%u format %u); submit CPU %.2f ms (+ %.2f ms applying the captured state), GPU %.2f ms; %llu passes, %llu draws, %llu segments\n", index + rep, out, same ? "==" : "!=", live, w, h, pf, exec_ns / 1e6, setup_ns / 1e6, gpu,
-               (unsigned long long)(pass1 - pass0), (unsigned long long)(draw1 - draw0), (unsigned long long)g_seg + 1);
+        printf("replay %d: digest %s %s live %s (%ux%u format %u); submit CPU %.2f ms (+ %.2f ms applying the captured state), GPU %.2f ms; %llu passes, %llu draws, %llu segments, %llu dispatches\n", index + rep, out, same ? "==" : "!=", live, w, h, pf, exec_ns / 1e6, setup_ns / 1e6, gpu,
+               (unsigned long long)(pass1 - pass0), (unsigned long long)(draw1 - draw0), (unsigned long long)g_seg + 1,
+               (unsigned long long)(mtl_dispatch_count() - dispatch0));
     }
     if (same_all) printf("MATCH: the replayed frame equals the live frame\n");
     else if (ok_all) printf("MATCH within --max-pixels %llu: the replayed frame differs from the live frame in at most %llu pixels\n", (unsigned long long)maxpx, (unsigned long long)worst_px);

@@ -107,15 +107,19 @@ def frames(tsv, t0, t1):
 
 
 def submit_metrics(tsv, t0, t1):
-    """Per-frame and per-draw replay/submit CPU and instruction medians over [t0, t1) from @draws, @sub_cpu_ms, @sub_instr."""
+    """Replay workload, shader setup frames, and submit CPU metrics over [t0, t1)."""
     sel = frame_rows(tsv, t0, t1)
     draws = [r['@draws'] for r in sel if r.get('@draws', 0) > 0]
+    dispatches = [r['@dispatches'] for r in sel if '@dispatches' in r]
     sub_cpu = [r['@sub_cpu_ms'] for r in sel if r.get('@sub_cpu_ms', -1) >= 0]
     sub_minstr = [r['@sub_instr'] / 1e6 for r in sel if r.get('@sub_instr', 0) > 0]
     us_draw = [r['@sub_cpu_ms'] * 1000.0 / r['@draws'] for r in sel if r.get('@draws', 0) > 0 and r.get('@sub_cpu_ms', -1) >= 0]
     kinstr_draw = [r['@sub_instr'] / r['@draws'] / 1e3 for r in sel if r.get('@draws', 0) > 0 and r.get('@sub_instr', 0) > 0]
     out: dict[str, float | int] = {}
-    for k, xs, digits in (('draws_p50', draws, 0), ('sub_cpu_p50', sub_cpu, 2), ('sub_us_draw', us_draw, 2),
+    if any('@lib_new' in row or '@pso_new' in row for row in sel):
+        out['shader_setup_frames'] = sum(bool(row.get('@pso_new') or row.get('@lib_new')) for row in sel)
+    for k, xs, digits in (('draws_p50', draws, 0), ('dispatches_p50', dispatches, 0),
+                          ('sub_cpu_p50', sub_cpu, 2), ('sub_us_draw', us_draw, 2),
                           ('sub_minstr_p50', sub_minstr, 2), ('sub_kinstr_draw', kinstr_draw, 2)):
         v = pct(xs, 50)
         if v is not None: out[k] = int(round(v)) if digits == 0 else round(v, digits)
@@ -395,8 +399,9 @@ def run_benchmark():
                 else:
                     print(f'  {label} run {i + 1}: no frames (see {d / "log.txt"})', flush=True)
         keys = ['fps', 'frame_p50', 'frame_p95', 'frame_p99', 'frame_max', 'shown_p99', 'shown_max', 'dropped', 'over_budget', 'gpu_p50', 'gpu_p95']
-        sub_keys = ['draws_p50', 'sub_cpu_p50', 'sub_us_draw', 'sub_minstr_p50', 'sub_kinstr_draw']
-        if any(r.get(k) is not None for rs_ in results.values() for r in rs_ if run_ok(r) for k in sub_keys): keys += sub_keys
+        sub_keys = ['draws_p50', 'dispatches_p50', 'shader_setup_frames', 'sub_cpu_p50',
+                    'sub_us_draw', 'sub_minstr_p50', 'sub_kinstr_draw']
+        keys += [key for key in sub_keys if any(row.get(key) is not None for runs in results.values() for row in runs if run_ok(row))]
         keys += ['game_speed', 'red_lines']
         md = (f'{gid}, route `{a.route}` ({route["about"]}), window {route["secs"]:g} s, fps target {a.fps or "profile"}, render scale {a.scale or "profile"}; '
               f'medians over runs (range); times in ms; over_budget = frames longer than 1.5 frame times\n\n' + table(results, keys) + '\n')

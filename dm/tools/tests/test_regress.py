@@ -482,15 +482,20 @@ class Regress(unittest.TestCase):
 
     def test_parse_replays(self):
         live, other = 'a' * 64, 'b' * 64
-        text = (f'replay 1: digest {live} == live {live} (1920x1080 format 70); submit CPU 1 ms\nMATCH: the replayed frame equals the live frame\n'
+        text = (f'replay 1: digest {live} == live {live} (1920x1080 format 70); submit CPU 1.00 ms (+ 2.00 ms applying the captured state), GPU 3.25 ms; 4 passes, 5 draws, 6 segments, 0 dispatches\n'
+                'MATCH: the replayed frame equals the live frame\n'
                 f'replay 2: 97 pixels differ from the live frame (largest byte difference 46, x 1648-1676 y 739-746)\n'
-                f'replay 2: digest {other} != live {live} (1920x1080 format 70); submit CPU 1 ms\n'
+                f'replay 2: digest {other} != live {live} (1920x1080 format 70); submit CPU 1.00 ms (+ 2.00 ms applying the captured state), GPU 3.50 ms; 4 passes, 5 draws, 6 segments\n'
                 f'replay 3: digest {other} != live {live} (1920x1080 format 70)\n2 of 3 fresh replays match the live frame (within 100 pixels)\n')
         r = regress.parse_replays(text)
         self.assertEqual([x['index'] for x in r], [1, 2, 3])
         self.assertEqual((r[0]['same'], r[0]['pixels']), (True, 0))
+        self.assertEqual([r[0][key] for key in ('gpu_ms', 'passes', 'draws', 'segments', 'dispatches')], [3.25, 4, 5, 6, 0])
         self.assertEqual((r[1]['same'], r[1]['pixels'], r[1]['largest'], r[1]['box']), (False, 97, 46, [1648, 1676, 739, 746]))
+        self.assertEqual(r[1]['gpu_ms'], 3.5)
+        self.assertNotIn('dispatches', r[1])
         self.assertIsNone(r[2]['pixels'])   # a capture without the live pixels: compared by digest only
+        self.assertNotIn('gpu_ms', r[2])
 
     def test_replay_grade(self):
         live = 'a' * 64

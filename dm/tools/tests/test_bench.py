@@ -54,13 +54,19 @@ class Bench(unittest.TestCase):
                 cpu = 2.0 if i < 5 else 6.0   # 2.0 us/draw then 3.0 us/draw
                 instr = 20_000_000 if i < 5 else 60_000_000   # 20k then 30k instr/draw
                 rows += [f'{i}\t@t_s\t{t:.3f}', f'{i}\t@draws\t{draws}', f'{i}\t@sub_cpu_ms\t{cpu}', f'{i}\t@sub_instr\t{instr}']
+                if i >= 5:
+                    rows += [f'{i}\t@dispatches\t{max(i - 6, 0)}', f'{i}\t@pso_new\t{int(i in (5, 6))}',
+                             f'{i}\t@lib_new\t{int(i in (6, 8))}']
             f.write_text('\n'.join(rows) + '\n')
             m = bench.submit_metrics(f, 10.5, 11.0)   # frames 5..9
             self.assertEqual(m['draws_p50'], 2000)
+            self.assertEqual(m['dispatches_p50'], 1)
+            self.assertEqual(m['shader_setup_frames'], 3)
             self.assertEqual(m['sub_cpu_p50'], 6.0)
             self.assertEqual(m['sub_us_draw'], 3.0)
             self.assertEqual(m['sub_minstr_p50'], 60.0)
             self.assertEqual(m['sub_kinstr_draw'], 30.0)
+            self.assertNotIn('dispatches_p50', bench.submit_metrics(f, 10.0, 10.5))
             self.assertEqual(bench.submit_metrics(f, 20.0, 21.0), {})
 
     def test_percentile(self):
