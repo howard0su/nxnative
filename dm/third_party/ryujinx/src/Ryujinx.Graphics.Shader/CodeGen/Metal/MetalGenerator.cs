@@ -893,8 +893,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     {
                         foreach (var field in blendOutputs)
                         {
-                            int shift = 2 * (field.Attribute[6] - '0'); // DMSH_BLEND_ZERO_BITS and DMSH_BLEND_ROUND_BITS
-                            output.AppendLine($"    ctx.stageOut.{field.Name} = dm_blend_color(ctx.stageOut.{field.Name}, blend, {shift}u);");
+                            int color = field.Attribute[6] - '0';
+                            output.AppendLine($"    ctx.stageOut.{field.Name} = dm_blend_color(ctx.stageOut.{field.Name}, blend, {color}u);");
                         }
                     }
                     if (typed)
@@ -1016,14 +1016,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             // Same draw-state ABI and arithmetic as the legacy blend_zero lowering.
             output.AppendLine("struct DmBlendState { uint zero; uint round; };");
             output.AppendLine("constant bool dm_blend_off [[function_constant(217)]];"); // DMSH_BLEND_OFF_FC
-            output.AppendLine("inline float4 dm_blend_color(float4 c, constant DmBlendState& state, uint shift)");
+            output.AppendLine("inline float4 dm_blend_color(float4 c, constant DmBlendState& state, uint color)");
             output.AppendLine("{");
             output.AppendLine("    if (is_function_constant_defined(dm_blend_off) && dm_blend_off) return c;");
-            output.AppendLine("    uint zero = (state.zero >> shift) & 3u;");
+            output.AppendLine("    uint zero = (state.zero >> (2u * color)) & 3u;"); // DMSH_BLEND_ZERO_BITS
             output.AppendLine("    if ((zero == 1u && c.w == 0.0f) || (zero == 2u && c.w == 1.0f))");
             output.AppendLine("        c.xyz = select(c.xyz, float3(0.0f), (as_type<uint3>(c.xyz) & uint3(0x7f800000u)) == uint3(0x7f800000u));");
-            output.AppendLine("    uint roundMode = (state.round >> shift) & 3u;");
+            output.AppendLine("    uint roundMode = (state.round >> (3u * color)) & 7u;"); // DMSH_BLEND_ROUND_BITS
             output.AppendLine("    if (roundMode == 0u) return c;");
+            output.AppendLine("    if (roundMode == 4u)"); // DMSH_ROUND_F16
+            output.AppendLine("    {");
+            output.AppendLine("        uint4 bits = as_type<uint4>(c);");
+            output.AppendLine("        uint4 exponent = (bits >> 23u) & 0xffu, sign = bits & 0x80000000u;");
+            // Keep the mantissa bits representable in half, including on the subnormal grid.
+            output.AppendLine("        uint4 truncated = bits & ~((uint4(1u) << (126u - clamp(exponent, 103u, 113u))) - 1u);");
+            output.AppendLine("        truncated = select(truncated, sign, exponent < 103u);");
+            output.AppendLine("        truncated = select(truncated, sign | 0x477fe000u, exponent > 142u);");
+            output.AppendLine("        return as_type<float4>(select(truncated, bits, exponent == 255u));");
+            output.AppendLine("    }");
             output.AppendLine("    float4 scale = roundMode == 1u ? float4(255.0f) : (roundMode == 2u ? float4(65535.0f) : float4(1023.0f, 1023.0f, 1023.0f, 3.0f));");
             output.AppendLine("    return rint(precise::clamp(c, 0.0f, 1.0f) * scale) / scale;");
             output.AppendLine("}");
@@ -1104,7 +1114,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     string value = type == variant ? $"value.{name}" : $"as_type<{msl}>(value.{name})";
                     if (type == (AggregateType.FP32 | AggregateType.Vector4) && element == AggregateType.FP32)
                     {
-                        value = $"dm_blend_color({value}, blend, {2 * n}u)";
+                        value = $"dm_blend_color({value}, blend, {n}u)";
                     }
                     members.AppendLine($"    {msl} {name}_{suffix} [[{attribute}, function_constant(dm_{suffix}{n})]];");
                     stores.AppendLine($"    if (dm_{suffix}{n}) result.{name}_{suffix} = {value};");

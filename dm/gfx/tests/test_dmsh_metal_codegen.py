@@ -1327,8 +1327,8 @@ kernel void probe(device uint* out [[buffer(0)]]) {
             self.assertIn(f'dm_alpha_on [[function_constant({dmsh_abi.TYPED_ALPHA_FC})]]', text)
             self.assertIn('if (!dm_alpha_pass(ctx.stageOut.color0.w, alpha)) discard_fragment();', text)
             self.assertIn('if (dm_has_alpha && !dm_alpha_pass(ctx.stageOut.color0.w, alpha)) discard_fragment();', text)
-            self.assertIn('ctx.stageOut.color1 = dm_blend_color(ctx.stageOut.color1, blend, 2u);', text)
-            self.assertIn('if (dm_fp1) result.color1_fp = dm_blend_color(value.color1, blend, 2u);', text)
+            self.assertIn('ctx.stageOut.color1 = dm_blend_color(ctx.stageOut.color1, blend, 1u);', text)
+            self.assertIn('if (dm_fp1) result.color1_fp = dm_blend_color(value.color1, blend, 1u);', text)
             self.assertIn('if (dm_si1) result.color1_si = as_type<int4>(value.color1);', text)
             compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(source), '-o', str(root / 'out.air')],
                                       capture_output=True, text=True)
@@ -1348,6 +1348,18 @@ kernel void probe(device uint* words [[buffer(0)]], uint i [[thread_position_in_
             rgb = [0x7fc00000, 0xff800000, 0x3f000000]
             self.assertEqual(metal_kernel.run(probe, 'probe', [*rgb, 0, *rgb, 0x3f800000], 2),
                              [0, 0, rgb[2], 0, *rgb, 0x3f800000])
+
+            # Target 1 uses separate bit strides for blend zero and ROP rounding.
+            state = (f'{{{1 << dmsh_abi.BLEND_ZERO_BITS}u, '
+                     f'{dmsh_abi.ROUND_F16 << dmsh_abi.BLEND_ROUND_BITS}u}}')
+            f16_probe = probe.replace('{1u, 0u}', state).replace('state, 0u)', 'state, 1u)')
+            values = [0x7fc00000, 0xff800000, 0x3f801001, 0,
+                      0x47800000, 0x337fffff, 0x33ffffff, 0x80000000,
+                      0x7fc00000, 0xff800000, 0xc7800000, 0x3f800000]
+            expected = [0, 0, 0x3f800000, 0,
+                        0x477fe000, 0, 0x33800000, 0x80000000,
+                        0x7fc00000, 0xff800000, 0xc77fe000, 0x3f800000]
+            self.assertEqual(metal_kernel.run(f16_probe, 'probe', values, 3), expected)
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_bounded_copy_matches_legacy_gpu_result(self):
