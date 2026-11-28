@@ -592,7 +592,26 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else
             {
-                Instruction inst = (cond & ~FComp.Nan) switch
+                bool unordered = (cond & FComp.Nan) != 0;
+                FComp comparison = cond & ~FComp.Nan;
+                // The complement of an ordered comparison includes NaN. In Direct Metal,
+                // ordered != is the only relation that needs an explicit NaN guard.
+                bool invert = unordered && comparison != FComp.Eq && fpType == Instruction.FP32 &&
+                    context.TranslatorContext.Options.TargetLanguage == TargetLanguage.Metal;
+                if (invert)
+                {
+                    comparison = comparison switch
+                    {
+                        FComp.Lt => FComp.Ge,
+                        FComp.Le => FComp.Gt,
+                        FComp.Gt => FComp.Le,
+                        FComp.Ge => FComp.Lt,
+                        FComp.Ne => FComp.Eq,
+                        _ => throw new ArgumentException($"Unexpected condition \"{cond}\"."),
+                    };
+                }
+
+                Instruction inst = comparison switch
                 {
                     FComp.Lt => Instruction.CompareLess,
                     FComp.Eq => Instruction.CompareEqual,
@@ -604,7 +623,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 };
                 res = context.Add(inst | fpType, Local(), srcA, srcB);
 
-                if ((cond & FComp.Nan) != 0)
+                if (invert)
+                {
+                    res = context.BitwiseNot(res);
+                }
+                else if (unordered)
                 {
                     if (!aNonNan)
                     {

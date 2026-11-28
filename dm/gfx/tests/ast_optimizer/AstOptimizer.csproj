@@ -14,6 +14,7 @@
     <Compile Include="$(RyuSrc)/**/*.cs" Exclude="$(RyuSrc)/obj/**;$(RyuSrc)/bin/**" />
     <ProjectReference Include="$(RyuProjects)/Ryujinx.Common/Ryujinx.Common.csproj" />
     <ProjectReference Include="$(RyuProjects)/Spv.Generator/Spv.Generator.csproj" />
+    <EmbeddedResource Include="../../tools/dmsh_pull.metal" LogicalName="dmsh_pull.metal" />
     <EmbeddedResource Include="$(RyuSrc)/CodeGen/Glsl/HelperFunctions/*.glsl">
       <LogicalName>Ryujinx.Graphics.Shader.CodeGen.Glsl.HelperFunctions.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>

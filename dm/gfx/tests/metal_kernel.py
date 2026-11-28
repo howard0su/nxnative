@@ -22,7 +22,11 @@ int main(int ac, char **av) { @autoreleasepool {
         l = src ? [d newLibraryWithSource:src options:options error:&e] : nil;
     } else l = [d newLibraryWithURL:[NSURL fileURLWithPath:path] error:&e];
     if (!l) { puts(e.description.UTF8String); return 2; }
-    id<MTLFunction> f = [l newFunctionWithName:@(av[2])];
+    NSString *name = @(av[2]);
+    id<MTLFunction> f = [l newFunctionWithName:name];
+    if (f.functionConstantsDictionary.count)
+        f = [l newFunctionWithName:name constantValues:[MTLFunctionConstantValues new] error:&e];
+    if (!f) { fprintf(stderr, "%s\n", e ? e.localizedDescription.UTF8String : "missing Metal function"); return 2; }
     id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:f error:&e]; if (!ps) { puts(e.description.UTF8String); return 2; }
     int n = ac - 7, mode = atoi(av[3]); id<MTLBuffer> b = [d newBufferWithLength:4 * (n > 4 ? n : 4) options:MTLResourceStorageModeShared]; memset(b.contents, 0, b.length);
     for (int i = 0; i < n; i++) ((unsigned *)b.contents)[i] = (unsigned)strtoul(av[7 + i], 0, 16);

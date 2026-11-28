@@ -278,7 +278,7 @@ class MetalCodeGen(unittest.TestCase):
 
         depth = (0x000fe20000000000, 0x7321 | 19 << 16 | 255 << 24 | 0x78 << 40)
         hi, _ = ampere.CompareFtz.FSETP
-        compare = hi, 0x000000ff1300720b  # FSETP.NEU.FTZ with zero as the second operand.
+        compare = (hi & ~(0xf << 12)) | (5 << 12), 0x000000ff1300720b  # FSETP.NE.FTZ with zero.
         kill = (0x000fe20000000000, 0x95b)
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -296,7 +296,7 @@ class MetalCodeGen(unittest.TestCase):
     def test_float_compare_skips_nan_check_for_integer_conversion(self):
         convert = (0x000fe20000201000, 0x0000000500137306)  # I2F.U32 R19, R5.
         hi, _ = ampere.CompareFtz.FSET
-        compare = (hi & ~(1 << 16), 0x000000ff1306720a)  # FSET.NEU.AND R6, R19, RZ, PT.
+        compare = ((hi & ~(0x1f << 12)) | (5 << 12), 0x000000ff1306720a)  # FSET.NE.AND R6, R19, RZ, PT.
         store = (0x000fe20000000900, 0x0000000608ff7986)
         hi, lo = ampere.HalfRed.LDG_R6
         read = hi, (lo & ~((0xffffff << 40) | (0xff << 16))) | 19 << 16 | 4 << 40
@@ -314,12 +314,11 @@ class MetalCodeGen(unittest.TestCase):
                         import metal_kernel
 
                         nan = 0x7fc00001
-                        expected = 0x3f800000 if expect_nan_check else 0
                         self.assertEqual(metal_kernel.run(source, 'main0', [1, nan], 1, argument_buffer=True),
-                                         [expected, nan])
+                                         [0, nan])
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
-    def test_ordered_fset_relations_preserve_nan_and_ftz_on_gpu(self):
+    def test_fset_relations_preserve_nan_and_ftz_on_gpu(self):
         import metal_kernel
 
         load_high, load_low = ampere.HalfRed.LDG_R6
@@ -329,30 +328,30 @@ class MetalCodeGen(unittest.TestCase):
             return load_high, bits | offset << 40 | register << 16
 
         high, low = ampere.CompareFtz.FSET
-        ops = [ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, load(19, 24), load(20, 28)]
-        for index, predicate in enumerate((1, 2, 3, 4, 6, 5)):
+        ops = [ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, load(19, 48), load(20, 52)]
+        for index, predicate in enumerate((1, 2, 3, 4, 6, 5, 9, 10, 11, 12, 14, 13)):
             ops.append(((high & ~(0xf << 12)) | predicate << 12, low & ~(1 << 63)))
             ops.append((0x000fe20000000900, 0x0000000608ff7986 | index * 4 << 40))
 
         equal = (0, 1, 1, 0, 1, 0)
         less = (1, 0, 1, 0, 0, 1)
         greater = (0, 0, 0, 1, 1, 1)
-        unordered = (0, 0, 0, 0, 0, 0)
         cases = (
             (0, 0x80000000, equal), (1, 0, equal), (0x80000001, 0, equal),
             (0x3f800000, 0x40800000, less), (0x7f800000, 0xff800000, greater),
-            (0x7fc00000, 0x3f800000, unordered), (0x3f800000, 0xff800001, unordered),
+            (0x7fc00000, 0x3f800000, None), (0x3f800000, 0xff800001, None),
         )
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             result = self.translate_code(root, 'metal', (*map(ampere.waiting, ops), ampere.EXIT))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             source = (root / 'metal.metal').read_text()
-            inputs = ([0] * 6 + [lhs, rhs] for lhs, rhs, _ in cases)
+            inputs = ([0] * 12 + [lhs, rhs] for lhs, rhs, _ in cases)
             results = metal_kernel.run_cases(source, 'main0', inputs, 1, argument_buffer=True)
             for (lhs, rhs, mask), actual in zip(cases, results, strict=True):
                 with self.subTest(lhs=hex(lhs), rhs=hex(rhs)):
-                    expected = [0x3f800000 if passed else 0 for passed in mask]
+                    expected_mask = (0,) * 6 + (1,) * 6 if mask is None else mask * 2
+                    expected = [0x3f800000 if passed else 0 for passed in expected_mask]
                     self.assertEqual(actual, expected + [lhs, rhs])
 
     def test_fragment_position_shares_render_scale_load(self):

@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 #include <stdint.h>
 #include <string.h>
+#include "../../nvn/dmsh_abi.h"
 
 static int graphics(id<MTLDevice> device, NSString *directory, BOOL zeroDepth, BOOL negativeClipDistance) {
     NSError *error = nil;
@@ -12,8 +13,11 @@ static int graphics(id<MTLDevice> device, NSString *directory, BOOL zeroDepth, B
         NSURL *url = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:file]];
         id<MTLLibrary> library = [device newLibraryWithURL:url error:&error];
         if (!library) { fprintf(stderr, "%s\n", error.description.UTF8String); return 2; }
-        id<MTLFunction> function = [library newFunctionWithName:zeroDepth && [stage isEqualToString:@"vs"] ? @"main0_z" : @"main0"];
-        if (!function) return 2;
+        NSString *entry = zeroDepth && [stage isEqualToString:@"vs"] ? @"main0_z" : @"main0";
+        id<MTLFunction> function = [library newFunctionWithName:entry];
+        if (function.functionConstantsDictionary.count)
+            function = [library newFunctionWithName:entry constantValues:[MTLFunctionConstantValues new] error:&error];
+        if (!function) { fprintf(stderr, "%s\n", error ? error.localizedDescription.UTF8String : "missing Metal function"); return 2; }
         if ([stage isEqualToString:@"vs"]) pipelineDesc.vertexFunction = function;
         else pipelineDesc.fragmentFunction = function;
     }
@@ -38,8 +42,10 @@ static int graphics(id<MTLDevice> device, NSString *directory, BOOL zeroDepth, B
     id<MTLCommandBuffer> command = [queue commandBuffer];
     id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
     const float positions[3][4] = {{-1, -1, -.5f, 1}, {3, -1, -.5f, 1}, {-1, 3, -.5f, 1}};
+    const uint32_t blend[2] = {0, 0};
     [encoder setRenderPipelineState:pipeline];
     [encoder setVertexBytes:positions length:sizeof positions atIndex:0];
+    [encoder setFragmentBytes:blend length:sizeof blend atIndex:DMSH_BLEND_BUFFER];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1
                baseInstance:negativeClipDistance ? 5 : 4];
     [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
