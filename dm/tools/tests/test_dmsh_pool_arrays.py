@@ -140,15 +140,15 @@ kernel void main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]], device uint
         self.assertNotIn('dm_pool_mark', out)
         b = {e['msl_name']: e for e in NS['reflect']('k', 'cs', out, {'sbufs': [], 'cbufs': []})}
         self.assertEqual((b['cp_ib_cb0_40000000_']['kind'], b['cp_ib_cb0_40000000_']['elem']), (abi.KIND_IMG_POOL, 'texture_buffer<float, access::read_write>'))
-        # Fragment shader with a marked tex_pool + read-only buffer image pool keeps early_fragment_tests (BUFFER_POOL_READ's own dm_buffer_write definition must not suppress it);
-        # actually calling dm_buffer_write keeps depth tests late
+        # A read-only buffer image pool allows a separate early entry. Its helper's
+        # unused store definition must not be treated as a guest write.
         frag_hdr = ('struct spvDescriptorSetBuffer0\n{\n'
                     '    array<texture2d<float>, 1048576> fp_t2d_cb0_40000000 [[id(0)]];\n'
                     '    array<texture_buffer<float, access::read_write>, 1048576> fp_ib_cb0_40000000_ [[id(1048576)]];\n};\n')
         frag_ro = frag_hdr + 'fragment main0_out main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]])\n{\n    float4 a = d.fp_t2d_cb0_40000000[i].sample(s, u) + d.fp_ib_cb0_40000000_[i].read(0u);\n}\n'
         frag_wr = frag_hdr + 'fragment main0_out main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]])\n{\n    float4 a = d.fp_t2d_cb0_40000000[i].sample(s, u); d.fp_ib_cb0_40000000_[i].write(a, 0u);\n}\n'
-        self.assertIn('[[early_fragment_tests]] fragment main0_out main0(', NS['pool_arrays'](frag_ro))
-        self.assertNotIn('early_fragment_tests', NS['pool_arrays'](frag_wr))
+        self.assertEqual(NS['pool_early_variant'](NS['pool_arrays'](frag_ro)), 'standard')
+        self.assertIsNone(NS['pool_early_variant'](NS['pool_arrays'](frag_wr)))
         # Callable forwarding of a buffer-image pool also wraps .write() into dm_buffer_write
         callable_msl = ('struct spvDescriptorSetBuffer0\n{\n    array<texture_buffer<uint, access::write>, 1048576> cp_ib_cb0_40000000_ [[id(0)]];\n};\n'
                         'void put(uint idx, constant array<texture_buffer<uint, access::write>, 1048576>& cp_ib_cb0_40000000_)\n{\n'
@@ -195,15 +195,18 @@ kernel void main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]], device uint
         self.assertNotIn('atomic_load', mark)
         self.assertIn('if (!(*w & b)) atomic_fetch_or_explicit(', mark)
 
-    def test_mark_keeps_depth_test_early(self):
+    def test_mark_allows_a_separate_early_entry(self):
         pool = 'struct spvDescriptorSetBuffer0\n{\n    array<texture2d<float>, 1048576> fp_t_cb0_40000000 [[id(0)]];\n};\n'
         use = 'fragment main0_out main0(constant spvDescriptorSetBuffer0& d [[buffer(0)]])\n{\n    float4 c = d.fp_t_cb0_40000000[i].sample(s, u);%s\n}\n'
         out = NS['pool_arrays'](pool + use % '')
-        self.assertIn('[[early_fragment_tests]] fragment main0_out main0(', out)   # the mark is its only store
-        for keeps_late in (' discard_fragment();', ' out.gl_FragDepth [[depth(any)]];', ' d.img.write(c, p);', ' atomic_fetch_add_explicit(q, 1u, memory_order_relaxed);', '\n    device uint* q [[id(9)]];'):
-            self.assertNotIn('early_fragment_tests', NS['pool_arrays'](pool + use % keeps_late))
-        twice = NS['pool_arrays'](pool + '[[early_fragment_tests]] ' + use % '')
-        self.assertEqual(twice.count('early_fragment_tests'), 1)
+        self.assertNotIn('early_fragment_tests', out)
+        self.assertEqual(NS['pool_early_variant'](out), 'standard')
+        self.assertEqual(NS['pool_early_variant'](NS['pool_arrays'](pool + use % ' discard_fragment();')), 'read_only')
+        for keeps_late in (' out.gl_FragDepth [[depth(any)]];', ' d.img.write(c, p);', ' atomic_fetch_add_explicit(q, 1u, memory_order_relaxed);', '\n    device uint* q [[id(9)]];'):
+            self.assertIsNone(NS['pool_early_variant'](NS['pool_arrays'](pool + use % keeps_late)))
+        guest_early = NS['pool_arrays'](pool + '[[ early_fragment_tests ]] ' + use % '')
+        self.assertEqual(guest_early.count('early_fragment_tests'), 1)
+        self.assertIsNone(NS['pool_early_variant'](guest_early))
 
     def test_slot_arrays_stay(self):
         src = MSL.replace('1048576', '32').replace('4096', '32')

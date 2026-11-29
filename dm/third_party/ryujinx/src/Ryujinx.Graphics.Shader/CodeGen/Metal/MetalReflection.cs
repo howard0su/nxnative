@@ -23,6 +23,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         int ThreadgroupSpillBytes = 0,
         MetalLoopSite[] LoopSites = null,
         string EntryAlpha = null,
+        string EntryEarly = null,
         bool EntryTypedDual = false,
         bool EntryTypedLogic = false,
         string EntryDiscard = null,

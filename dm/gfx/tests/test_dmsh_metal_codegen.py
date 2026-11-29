@@ -547,17 +547,18 @@ kernel void k(device uint* data [[buffer(0)]])
                                      words[1:width + 1] + words[width:])
 
     def test_bounded_four_word_load_shares_bounds_without_a_branch(self):
-        from test_dmsh_raw_last import sts
         from test_dmsh_storage_bounds import LDG_R8_R5_UR4
 
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
+            hi, lo = ampere.HalfRed.LDG_R6
+            offset = hi, (lo & ~((0xffffff << 40) | (0xff << 16))) | (5 << 16)  # LDG R5, [R8.64]
             hi, lo = LDG_R8_R5_UR4
-            load = ((hi & ~(7 << 9)) | 6 << 9, lo)
-            result = self.translate_code(root, 'metal', (
-                ampere.ULDC_SB0, ampere.s2r_tid(5), ampere.waiting(load),
-                *(ampere.waiting(sts(8 + i, 4 * i)) for i in range(4)), ampere.EXIT),
-                shared=0x1000)
+            load = (hi & ~(7 << 9)) | (6 << 9), (lo & ~(0xff << 16)) | (16 << 16)  # LDG.128 R16, [R5 + UR4]
+            stores = [(0x000fe20000000900, 0x0000000008ff7986 | ((16 + i) << 32) | ((4 + 4 * i) << 40))
+                      for i in range(4)]  # STG [R8.64 + 4 + 4*i], R16+i
+            ops = (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, offset, load, *stores)
+            result = self.translate_code(root, 'metal', (*map(ampere.waiting, ops), ampere.EXIT))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             source = (root / 'metal.metal').read_text()
             start = source.index('inline uint4 dm_storage_read4(')
@@ -568,6 +569,14 @@ kernel void k(device uint* data [[buffer(0)]])
 
             if sys.platform == 'darwin' and shutil.which('xcrun'):
                 import metal_kernel
+
+                inputs = [[byte, *([0xdeadbeef] * 4), 11, 22, 33, 44]
+                          for byte in (20, 21, 28, 36, 0xfffffff8, 0xffffffff)]
+                expected = []
+                for data in inputs:
+                    indices = [((data[0] + 4 * lane) & 0xffffffff) >> 2 for lane in range(4)]
+                    expected.append([data[0], *(data[i] if i < len(data) else 0 for i in indices), *data[5:]])
+                self.assertEqual(metal_kernel.run_cases(source, 'main0', inputs, 1, argument_buffer=True), expected)
 
                 kernel = '#include <metal_stdlib>\nusing namespace metal;\n' + helper + '''
 kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_grid]])
@@ -933,7 +942,7 @@ kernel void probe(device uint* out [[buffer(0)]]) {
         store = (0x000fe20000000900, 0x0000080608ff7986)
         writes = (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.HalfRed.LDG_R6,
                   ampere.waiting(store))
-        for case in ('pool', 'no_pool', 'discard', 'sample_mask', 'depth', 'store'):
+        for case in ('pool', 'no_pool', 'discard', 'sample_mask', 'depth', 'store', 'guest_early'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
                 header = bytearray(PS_SPH)
@@ -944,7 +953,8 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                     ops = (*ops[:-1], predicate_input, ISETP_NE_P0_R5, kill, ops[-1])
                 if case == 'store':
                     ops = writes + ops
-                result = self.translate_code(root, 'metal', ops, header=header, stage='ps', stage_bank=29)
+                result = self.translate_code(root, 'metal', ops, header=header, stage='ps', stage_bank=29,
+                                             early_fragment_tests=case == 'guest_early')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 src = (root / 'metal.metal').read_text()
                 self.assertEqual('dm_pool_mark(ctx.resources->' in src, pool)
@@ -956,7 +966,9 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                 entries = re.findall(r'(?m)^fragment \w+ (main0\w*)\(', src)
                 self.assertTrue(entries)
                 early = re.findall(r'(?m)^\[\[early_fragment_tests\]\]\nfragment \w+ (main0\w*)\(', src)
-                self.assertEqual(early, entries if case == 'pool' else [])
+                self.assertEqual(early, entries if case == 'guest_early' else ['main0_early'] if case == 'pool' else [])
+                facts = json.loads((root / 'metal.res.json').read_text())['metal']
+                self.assertEqual(facts['entry_early'], 'main0_early' if case == 'pool' else None)
 
     def test_bound_float_sample_emits_a_reflected_border_twin(self):
         import dmsh_reflect

@@ -342,8 +342,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("    uint4 lanes = uint4(0u, 1u, 2u, 3u);");
                 output.AppendLine("    uint4 wide = first + lanes;");
                 output.AppendLine("    uint4 index = wide & 0x3fffffffu;");
-                // Byte offsets wrap before the shift; subtract the carry in word units.
-                output.AppendLine("    bool4 valid = ((first + before) + lanes - (wide & 0x40000000u)) < total;");
+                // Use the wrapped byte offset's word index for both the check and the load.
+                output.AppendLine("    bool4 valid = (index + before) < total;");
                 output.AppendLine("    uint4 safe = select(uint4(0), index, valid);");
                 output.AppendLine("    uint4 loaded = uint4(words[safe.x], words[safe.y], words[safe.z], words[safe.w]);");
                 output.AppendLine("    return select(uint4(0), loaded, valid);");
@@ -745,13 +745,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 output.AppendLine($"    DmContext ctx = {{{string.Join(", ", state)}}};");
             }
+            // Pool tracking is a host side effect. Its early entry is selected only when
+            // the draw does not use alpha testing, alpha-to-coverage or another variant.
+            bool poolEarly = Stage == ShaderStage.Fragment && !def.EarlyZForce &&
+                _poolKinds.ContainsValue("texture") && !_mayDiscard && !_writesDevice &&
+                !_stageOutputs.ContainsKey("depth") && !_stageOutputs.ContainsKey("sampleMask");
             void EmitEntry(string name, bool remapDepth, bool typed = false, bool alpha = false, bool discard = false, bool capture = false,
                 bool feedback = false, bool tile = false, bool pull = false, bool shadow = false)
             {
-                // Host-only pool marks must not turn an otherwise early depth test into a late one.
-                if (Stage == ShaderStage.Fragment && (def.EarlyZForce ||
-                    (_poolKinds.ContainsValue("texture") && !_mayDiscard && !_writesDevice &&
-                     !_stageOutputs.ContainsKey("depth") && !_stageOutputs.ContainsKey("sampleMask"))))
+                if (Stage == ShaderStage.Fragment && (def.EarlyZForce || name == "main0_early"))
                 {
                     output.AppendLine("[[early_fragment_tests]]");
                 }
@@ -929,13 +931,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 EntryTyped: typedOutput ? "main0_u" : null, BlendFixup: blendOutputs.Length != 0,
                 MayDiscard: _mayDiscard, FixedUniformBytes: _fixedUniformBytes, DriverReads: DriverReads(),
                 ThreadgroupSpillBytes: _spillShared ? sharedBytes : 0, LoopSites: _loopSites.Values.ToArray(),
-                EntryAlpha: alphaOutput != null ? "main0_a" : null, EntryTypedDual: dualOutput, EntryTypedLogic: typedOutput,
+                EntryAlpha: alphaOutput != null ? "main0_a" : null, EntryEarly: poolEarly ? "main0_early" : null,
+                EntryTypedDual: dualOutput, EntryTypedLogic: typedOutput,
                 EntryDiscard: Stage == ShaderStage.Vertex && _writesDevice ? "main0_discard" : null,
                 EntryGeometryCapture: captureVertex ? "main0_gs" : null,
                 EntryTransformFeedback: feedbackVertex ? "main0_tf" : null, ViewportMask: _vertexViewportMask,
                 TileFetch: tileFetch ? new(_tileReads.ToArray(), _otherTextureReads.Order(StringComparer.Ordinal).ToArray()) : null,
                 VertexPull: vertexPull, VertexShadows: vertexShadows);
             EmitEntry(reflection.Entry, remapDepth: reflection.EntryZeroDepth != null);
+            if (reflection.EntryEarly != null) EmitEntry(reflection.EntryEarly, remapDepth: false);
             if (reflection.EntryZeroDepth != null) EmitEntry(reflection.EntryZeroDepth, remapDepth: false);
             if (reflection.EntryTyped != null) EmitEntry(reflection.EntryTyped, remapDepth: false, typed: true);
             if (reflection.EntryAlpha != null) EmitEntry(reflection.EntryAlpha, remapDepth: false, alpha: true);

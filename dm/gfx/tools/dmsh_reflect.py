@@ -407,17 +407,17 @@ _ARRAY_DEVICE_ACCESSOR = re.compile(
 
 def pool_early_variant(src):
     """Return the eligible draw state for a fragment with host texture read tracking."""
-    if POOL_MARK not in src or '[[early_fragment_tests]]' in src:
+    if POOL_MARK not in src or re.search(r'\[\[\s*early_fragment_tests\s*\]\]', src):
         return None
     own = src.replace(POOL_MARK, '').replace(BUFFER_POOL_READ, '').replace(ROW_POOL_READ, '')
     # The template defines this accessor even when no writable device array is instantiated.
     # Leave the remaining device declarations and stores in the proof.
-    own, removed = _ARRAY_DEVICE_ACCESSOR.subn('', own)
+    own = _ARRAY_DEVICE_ACCESSOR.sub('', own)
     if _POOL_WRITES.search(own) or re.search(r'\bdevice\b', re.sub(r'\bconst\s+device\b', '', own)):
         return None
     if _DISCARD.search(own):
         return 'read_only'
-    return 'standard' if removed else None
+    return 'standard'
 
 
 def pool_arrays(src):
@@ -503,12 +503,6 @@ def pool_arrays(src):
         if src.startswith(')', end) and src[:access.start()].endswith('spvImageFence('): continue   # a fence on the element (before a read of what this thread wrote): no coordinate to move
         end, replacement = _buffer_pool_operation(src, end, base, index, pool_row_fetch(name))
         src = src[:access.start()] + replacement + src[end:]
-    # The mark stores to memory, so Metal would test this fragment shader against depth after running it: every covered pixel is shaded (no hidden surface removal) and the depth it tests differs by
-    # an ulp from a prepass's, which fails an EQUAL pass along contours. The mark is the host's own, so it must not change when the test runs: early, unless the shader discards or writes depth, which
-    # a test before it would get wrong (then it stays late, and only costs the shading)
-    own = src.replace(POOL_MARK, '').replace(BUFFER_POOL_READ, '').replace(ROW_POOL_READ, '')
-    if marked and not _DISCARD.search(own) and not _POOL_WRITES.search(own):
-        src = re.sub(r'^(?<!\]\] )fragment\s', '[[early_fragment_tests]] fragment ', src, flags=re.M)
     return src
 
 def direct_tile_fetch(metal, bindings):

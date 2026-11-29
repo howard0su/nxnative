@@ -1179,6 +1179,7 @@ def finish_direct(key, w, j, c1, msl, lib):
             **({'entry_tf': metal['entry_tf'], 'tf_strides': [e['stride'] if e else 0 for e in j['tf']]} if metal['entry_tf'] else {}),
             **({'layer_out': True} if any(f['attribute'] == 'render_target_array_index' for f in metal['outputs']) else {}),
             **({'alpha': {'entries': [alpha]}} if alpha else {}),
+            **({'entry_early': metal['entry_early']} if metal['entry_early'] else {}),
             **({'entry_u': typed, 'entry_u_side': True, 'entry_u_alpha': bool(alpha),
                 'entry_u_dual': metal['entry_u_dual'], 'entry_u_logic': metal['entry_u_logic']} if typed else {}),
             **({'blend_zero': True} if metal['blend_fixup'] else {}),

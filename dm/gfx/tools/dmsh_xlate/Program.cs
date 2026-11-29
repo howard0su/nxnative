@@ -335,6 +335,7 @@ static partial class SwshXlate
                         ["fixed_uniform_bytes"] = fixedUniformBytes,
                         ["tg_spill"] = metal.ThreadgroupSpillBytes,
                         ["entry_alpha"] = metal.EntryAlpha,
+                        ["entry_early"] = metal.EntryEarly,
                         ["entry_u_dual"] = metal.EntryTypedDual,
                         ["entry_u_logic"] = metal.EntryTypedLogic,
                         ["entry_discard"] = metal.EntryDiscard,
