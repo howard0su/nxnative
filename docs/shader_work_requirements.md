@@ -1,5 +1,8 @@
 # Direct Metal shader work: requirements and acceptance criteria
 
+What each Python shader rewrite needs in the new backend, one policy at a time:
+[the rewrite audit](shader_rewrite_audit.md).
+
 The compiler should produce one native AGX instruction per Maxwell or Ampere
 instruction where a semantically equivalent instruction exists. Preserve guest
 behavior, not the shape or line count of the generated Metal. See

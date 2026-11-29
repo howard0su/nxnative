@@ -1,6 +1,8 @@
 # Direct Metal shader work plan
 
-This plan follows the [requirements and acceptance criteria](shader_work_requirements.md).
+This plan follows the [requirements and acceptance criteria](shader_work_requirements.md) and
+[the rewrite audit](shader_rewrite_audit.md), which lists every Python shader rewrite with its
+Direct Metal status and verdict.
 The GPU fault, foliage flicker, and seen-set comparison have independent evidence
 gates. Establish the gameplay routes first. Use the existing AGX report to guide
 the compiler experiments, and schedule bulk compilation outside timing runs.
