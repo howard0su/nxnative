@@ -31,7 +31,7 @@ Of section B's 46 policies: 28 `done`, 10 `port` (one of them only once geometry
 `partly`, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
 `done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
 C are 2 `done` and 3 `port`. The order below is what each unblocks on the only profile that
-runs Direct today, Wonder (`dm/games/010015100B514000`, `metal_direct true`):
+runs Direct today, Wonder (`dm/games/010015100B514000`, the title brought up on the backend):
 
 1. **The host-facing reads** - `raster_facts`, the `c1` guard, `cb_extent`, `first_store`,
    `early_read_only` (section C, and entry 22). The bindings and the driver-segment reads are
@@ -976,10 +976,12 @@ removed their subgroups.
   388-byte vertex record is the size case); the host draws the pair as a mesh draw and falls back
   to the compute path without one.
 - **Direct:** not built: `_mesh = []` when `metal_direct` (`dmsh_build.py:1513`).
-- **Verdict:** `moot` for the Direct library, but note the consequence: a Direct profile has no
-  geometry-to-mesh product at all, so its passthrough geometry draws take the compute path only
-  when the compute path exists, which it does not (entry 20). Geometry, its lean kernel and this
-  composition land together or not at all.
+- **Verdict:** `port`, behind entry 44 rather than independently: `compose` takes the vertex library
+  source and the lean kernel source as text (`dmsh_mesh.py:82`), and today both of those texts are
+  spirv-cross shaped (`spvDescriptorSet0.vertex_output`, `trb_data[`). The Direct form is the Direct
+  vertex library (which a Direct profile already builds) plus a Direct lean kernel and its capture reads
+  taken from typed metadata; until 44 lands a Direct profile has no geometry-to-mesh product at all, so
+  its passthrough geometry draws would take the compute path, which it does not have either.
 
 ### 46. `dmsh_rt_compile` / `dmsh_rt_build` - the universal ray-tracing library
 

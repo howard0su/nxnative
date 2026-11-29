@@ -65,17 +65,21 @@ fragment float4 main0(main0_in in [[stage_in]]) {{ return in.v0 + in.missing; }}
 
 
 class Pairing(unittest.TestCase):
-    def test_direct_opt_in_changes_profile_input_stamp(self):
-        legacy = dmsh_chain.inputs(self.g)
+    def test_metal_direct_default_keys_the_profile_stamp(self):
+        default = dmsh_chain.inputs(self.g)   # no row: direct Metal, the default
         self.g.rows.append(('metal_direct', ['true']))
-        self.assertNotEqual(dmsh_chain.inputs(self.g), legacy)
+        self.assertEqual(dmsh_chain.inputs(self.g), default)   # the same build, the same stamp
+        self.g.rows[-1] = ('metal_direct', ['false'])
+        self.assertNotEqual(dmsh_chain.inputs(self.g), default)   # the legacy chain is another product
+        self.g.rows.pop()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.profile = self.root / 'profile'; self.profile.mkdir()
         self.package = self.root / 'shader/pkg'; self.package.mkdir(parents=True)
-        self.g = types.SimpleNamespace(table=lambda n: self.profile / n, rows=[])
+        def get(key, d=None): return next((v[0] for k, v in self.g.rows if k == key), d)
+        self.g = types.SimpleNamespace(table=lambda n: self.profile / n, rows=[], get=get)
         self.g.table('shader_pairs.tsv').write_text('# BNSH\nv\tf0\n')
         self.extra = self.package.parent / 'pso_pairs.tsv'
         self.extra.write_text('# BAHS\nv\tf1\nv\tf6\nv\tf1\n\n')

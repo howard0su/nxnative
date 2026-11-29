@@ -25,9 +25,9 @@ _bad = tool_lock.check_tools(False) if SOURCE_ONLY else tool_lock.check_tools()
 if _bad: sys.exit('\n'.join('[RED] translation chain tools do not match the lock file: ' + b for b in _bad) + '\n(if the tools changed, run tool_lock.py --update-lock and commit the lock file; if the translator just was not rebuilt, rebuild it)')
 CHAIN = dmsh_chain.version(); out = os.path.join(out, 'b-' + CHAIN)
 GAME = dmsh_chain.load_game()   # the current game profile (DM_GAME): the tables come from here
-_direct = GAME.get('metal_direct', 'false')
+_direct = GAME.get('metal_direct', 'true')
 if _direct not in ('true', 'false'): sys.exit('[RED] metal_direct must be true or false')
-METAL_DIRECT = _direct == 'true'
+METAL_DIRECT = dmsh_chain.metal_direct(GAME)   # the default for every profile; metal_direct=false keeps the legacy chain
 if f'"{CHAIN}"' not in open(dmsh_chain.HEADER).read(): sys.exit(f'[RED] {dmsh_chain.HEADER} does not hold the current translation chain version {CHAIN}: run dmsh_chain.py --header first and commit it (otherwise the host cannot find these libraries)')
 INPUTS = dmsh_chain.inputs(GAME)   # the digest of the profile's inputs, which a full build stamps on its libraries (b-<V>/inputs.tsv)
 XLATE = os.environ.get('XLATE', os.path.join(dmsh_chain.XLATE_DIR, 'dmsh_xlate'))
@@ -1194,7 +1194,7 @@ def finish_direct(key, w, j, c1, msl, lib):
 
 keys = build_keys(want, loc, PAIRS)
 if want: want = set(keys)   # dependency outputs are cleaned too, so a failed pixel build cannot leave old MSL for padding
-if METAL_DIRECT and RT_KEYS: sys.exit('[RED] metal_direct does not support ray-tracing jobs')
+if METAL_DIRECT and RT_KEYS: sys.exit('[RED] metal_direct does not support ray-tracing jobs')   # ray tracing stays on the SPIR-V chain: direct Metal has no product for it
 keys = [key for key in keys if key not in RT_KEYS]   # one universal RT library includes every discovered module, even on a partial build
 NJ = int(os.environ.get('J', '8'))
 PROCS = 0 if SOURCE_ONLY else int(os.environ.get('DMSH_PROCS', NJ))   # processes that finish shaders (fin_worker); 0: NJ threads of this one

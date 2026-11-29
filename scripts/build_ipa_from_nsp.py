@@ -1270,8 +1270,11 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
     # has no state page and the host keeps the game's own present interval anyway (fps_present_cap: a cap needs a frame step or an engine limit the host writes)
     matched = 'main' in frame_step_builds(g.dir / 'patches.py', 'MATCH_FRAME_STEP')
     own_step = shader_only or not stubs or matched or not (d / 'ExeFS/main').exists() or build_id(d / 'ExeFS/main') in stubs
+    direct_row = shader_only   # the direct Metal backend is the default, so a derived build must be told not to use it
     for line in (g.dir / 'game.tsv').read_text(encoding='utf-8').splitlines():
-        if not shader_only and line.split(T, 1)[0] == 'metal_direct': continue   # another executable build has not been validated
+        if not shader_only and line.split(T, 1)[0] == 'metal_direct':
+            if not direct_row: out.append(f'metal_direct{T}false'); direct_row = True   # another executable build has not been validated on it
+            continue
         if not own_step and line.split(T, 1)[0] == 'fps_target' and line.partition(T)[2].strip() != '0':
             out += ['# the profile has frame step stubs for other builds only: this version\'s main has none, so it keeps the game\'s own step', f'fps_target{T}0']; continue
         if line.split(T, 1)[0] in ids: out.append(ids[line.split(T, 1)[0]]); continue
@@ -1293,6 +1296,7 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
             if not put: out += [row, f'package{T}{ver}', f'shader_versions{T}{ver}']; put = True
             continue
         out.append(line)
+    if not direct_row: out += ['# this executable build has not been validated on the direct Metal backend', f'metal_direct{T}false']
     text, kf, skf = '\n'.join(out) + '\n', derived_key(pdir), derived_split_key(pdir)   # beside the profile, not in it: no tool reads them as tables
     key = fingerprint(('files', src), text)
     # What the split reads of the derived profile besides the tables it writes (split_profile_inputs): game.tsv's settings and the registered tables of SPLIT_TABLES the folder

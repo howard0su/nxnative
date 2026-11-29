@@ -107,8 +107,12 @@ def load_game():   # the current game profile (DM_GAME), only for what needs one
     sys.path.insert(0, os.path.join(GFX, '../games')); import game
     return game.load()
 
-def profile_rows(g):   # the profile keys that change how a shader is built
-    return ''.join(f'{k}\t{chr(9).join(v)}\n' for k, v in g.rows if k == 'metal_direct' or k.startswith(('nvn_', 'shader_'))).encode()
+def metal_direct(g):   # the backend a profile's NVN shaders are built with; the default is direct Metal, and metal_direct=false keeps the legacy chain
+    return g.get('metal_direct', 'true') == 'true'
+
+def profile_rows(g, metal=None):   # the profile keys that change how a shader is built, metal_direct as the build actually uses it (its default is true)
+    return (f'metal_direct\t{"true" if (metal_direct(g) if metal is None else metal) else "false"}\n'
+            + ''.join(f'{k}\t{chr(9).join(v)}\n' for k, v in g.rows if k != 'metal_direct' and k.startswith(('nvn_', 'shader_')))).encode()
 
 def manifest_path(g):
     gz = g.table('pso_manifest.tsv.gz')
