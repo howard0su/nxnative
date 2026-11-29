@@ -14,41 +14,12 @@ compilation outside gameplay timing runs.
    dispatch counts, and shader coverage. Use pass-level GPU times to select
    performance work and report compilation hitches separately. Prioritize
    shaders that execute in the measured route.
-2. Use the existing compiler evidence to start cleanup and incorporate gameplay
-   measurements as they become available. Preserve guest semantics and require
-   readback for lowering changes. Keep the historical GPU page-fault investigation open
-   with its existing evidence and reproduction criteria.
-3. Keep foliage diagnosis separate from performance. The sword-triggered grass
-   disappearance passed its replay check after restoring the missing compute
-   shader. Use the nearby flower replay and capture the distant-tree case at
-   the affected camera distance.
-
-## Rebase on `origin/main`
-
-- [x] Finish validating the local compiler, test-harness, and documentation
-  changes before starting the rebase. Complete the local chain build, compare
-  its stamped library against the prior chain, and verify that the rebuilt
-  host loads the candidate library on the recorded Ocarina of Time route.
-  See the full unordered-comparison build in the
-  [Ocarina of Time game note](../dm/games/0400486024DEC000/README.md).
-- [x] Rebase the shader work on `origin/main`. Reconcile the FP16 rounding ABI
-  first, then verify the affected lowering and GPU readback fixtures against
-  that ABI.
-- [ ] Make `dm_pool_mark` the first isolated Ocarina of Time GPU A/B. Use
-  `DM_NVN_POOL_MARK_SKIP=ab` with the same Direct Metal host and stamped shader
-  archive across phases. Repeat with the phase order inverted. Fix the save,
-  input route, render scale, prewarm, cache, and mesh settings. Check the
-  captured output and per-frame draw, dispatch, and pass counts before
-  comparing warmed GPU times. Exclude pipeline setup and periodic discovery
-  probes from the timing window. The first reversed-phase pair finished with
-  different screenshots and workloads. See the pool mark phases in the
-  [Ocarina of Time game note](../dm/games/0400486024DEC000/README.md).
-- [x] Verify the prewarm, cache, and mesh host changes during the rebase.
-- [x] Once the merged source is settled, rebuild `dmsh_xlate`, update
-  `dmsh_chain.lock`, and regenerate `dmsh_chain.h` from that source. Rebuild the
-  stamped shader libraries and host. Confirm that each validation run loads
-  the archive for its host's chain and profile inputs. The Mac runs loaded
-  chain `28a7cec35f49` with profile inputs `090ee23b4f45`.
+2. Audit raster behaviour and generated code in parallel with gameplay timing.
+   For cross-pass correctness, compare complete draw sequences and check a
+   known output independently of either backend. For lowering changes, require
+   decoded GPU readback and native-code measurements with fixed partners.
+3. Finish the distant-tree check across a recorded LOD change. Investigate the
+   historical GPU page fault on its own reproduction route.
 
 ## 0. Pin the inputs
 
@@ -83,25 +54,38 @@ compilation outside gameplay timing runs.
   candidate coverage and verify that the fix goes past the original failure
   point without a page fault, hang, GPU revocation, or lost draws.
 
-## 2. P1 — Diagnose distant-tree flicker
+## 2. P1 — Verify the tree fix and audit cross-pass behaviour
 
-- Record a route that holds the camera steady at the affected distance and then
-  crosses the LOD boundary. Fill route shader misses first. Capture consecutive
-  frames on both builds with the same save, camera, inputs, and settings. Use a
-  console capture or a validated rendering path as the reference.
-- Match the affected foliage draws and compare color and depth coverage, mesh
-  outputs, and selected LOD across the flicker. Trace the first divergence to
-  its producer. Verify the fix at the original distance and through LOD
-  transitions, with intact coverage and depth. Keep separate evidence for the
-  GPU fault even if some foliage keys appear in both investigations.
+- [ ] Record a route that crosses a verified LOD boundary. Use traced geometry
+  or selected LOD to confirm the transition. Capture consecutive frames with
+  the same save, camera inputs, settings, and complete route coverage. Compare
+  depth and colour coverage through the transition with a verified reference.
+- [ ] Add a GPU regression for paired depth and colour draws. Run both passes
+  on the same captured geometry and bindings. Compare the original and fixed
+  Direct pairs with both passes on Legacy, then use mixed pairs to localize a
+  difference. Read back pre-pass depth and colour coverage and record the
+  actual entry points and raster state. Require the original pair to fail the
+  coverage check and the fixed pair to pass. Use the 43 observed candidate
+  pairs from Slot 1 to select further cases with different vertex programs.
+- [ ] Inspect runtime alpha-test,
+  alpha-to-coverage, depth/stencil write state, and the selected entry for the
+  shaders seen in Slot 1. Extend the GPU checks to alpha-to-coverage, feedback
+  variants and read-only EQUAL in both backends. Measure the common opaque and
+  feedback paths with the dedicated automatic early entry.
+- [ ] Audit other raster contracts that a successful pipeline link cannot
+  verify. Start with interpolation and provoking-vertex rules on shared
+  varyings, depth exports and sample masks on fragment variants, and tests
+  against a depth texture written by an earlier pass. Use a known-answer GPU
+  fixture for each so agreement between the two backends also has a check.
 
 ## 3. P1 — Finish the seen-set AGX comparison
 
-- Start by auditing the existing local `agx-seen-59a7ec7c1c7c/` report. It lists
-  15,997 comparisons and 1,337 unmatched pipelines (948 pixel, 369 mesh, 20
-  task) against the 17,334 requested keys. Use the candidate's
-  `requested-keys.txt` with `compare_agx.py --keys-file` for this report. Without
-  that filter the tool inventories the full 42,847-key map.
+- Recover the historical 17,334-key list and both named archives, or identify
+  their provenance from preserved artifacts. The game note records 16,193
+  decoded keys and 1,141 unmatched pipelines in the later report. The local
+  requested list and an archive are currently missing. With the original list,
+  run `compare_agx.py --keys-file` for the acceptance report. Keep any progress
+  on the current 42,847-key map outside those historical totals.
 - Verify the report inputs and spot-check compute, vertex/pixel, and mesh/task
   pipelines. Establish the source archives, target, SDK, pair tables, decoder,
   and script revision before reusing checkpoints. Retry unmatched keys with
@@ -129,22 +113,20 @@ compilation outside gameplay timing runs.
   and control flow around repeated work, then isolate one edit with the same
   pipeline partners. Record byte-identical native controls so source cleanup
   can be evaluated separately from GPU optimizations.
-- Reuse the current `FSWZADD` fixtures after checking their coverage. Exercise
-  uniform selectors at all four lane positions, mixed selectors, and values
-  that distinguish the guest's multiply/add behavior from a folded form,
-  including NaNs and signed zero where applicable. Compare the emitted code
-  against a matched native control before changing the lowering.
-- Use decoded single-op fixtures with matched controls to isolate private
-  wide accesses. Keep `LDL` and `STL` width in IR. Compare the current copy
-  emission with valid word accesses using only proven alignment. Check lane
-  order, adjacent words, overlapping scalar/wide accesses, and immediate and
-  computed addresses. Repeat with only that emission changed in terrain
-  kernel `63c503a42355558a`. Record native instruction and byte deltas on
-  available relevant targets and distinguish offline ISA from on-device
-  readback. Classify remaining expansion as necessary, avoidable, or unresolved.
+- Measure the four-word bounded storage read change on the same GPU workload,
+  holding the vertex partner and fragment pipeline state fixed.
+- Classify the remaining native expansion in terrain kernel `63c503a42355558a`
+  after the private wide-access lowering change. For further edits, keep
+  `LDL` and `STL` width in IR and reuse the decoded alignment, lane order,
+  adjacency, and overlapping-access fixtures.
 
 ## 5. P2 — Measure matched gameplay and close the work
 
+- Repeat the isolated `dm_pool_mark` GPU A/B with matched output and per-frame
+  draw, dispatch, and pass counts. Alternate `DM_NVN_POOL_MARK_SKIP=ab` phase
+  orders on the same host and stamped archive. Fix the save, input route,
+  render scale, prewarm, cache, and mesh settings. Exclude pipeline setup and
+  periodic discovery probes from the timing window.
 - Use a recorded gameplay route or valid replay that exercises the changed
   lowering. Confirm output parity and matched draw and dispatch counts before
   timing. Alternate warmed baseline and candidate runs with the same save,
