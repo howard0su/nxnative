@@ -1052,6 +1052,28 @@ What backs the Direct column above. Reproduce with the pinned tools
   float_add,gather_offsets,hmma,max_threads,metalwa,per_vertex,raw_noinline,shared_store,tg_fence,
   tg_spill,uniform_tests,wide,wrapv,zsnap}.py` (175 tests together, 17 of them skipped because
   they want `DMSH_TEST_METAL=1` to compile with `metal-tt` or run on the GPU).
+- **Whole-package Direct coverage, Ocarina of Time (Switch 2).** `dmsh_dryrun.py <pkg> metal <out>`
+  over the game's shader packages: 42,847 distinct shaders (deduplicated by control section and code
+  area; the control section alone gives 16,609), of which 22,352 pixel, 15,850 vertex, 4,125
+  compute, 500 mesh and 20 task. Every one of them built a Direct Metal job and every one produced
+  MSL: no stage refused and no Ampere instruction was refused by the translator, with default
+  queries. The Mac compiler refused three compute shaders, all for bracket nesting past 256: their
+  Direct sources need `-fbracket-depth` 262, 257 and 257, which
+  the chain's own `-fbracket-depth=1024` already passes ([Bracket nesting past the front end's 256](reference/shaders.md#bracket-nesting-past-the-front-ends-256)) -
+  so 42,847 of 42,847. Of those three, the 262-deep `max` chain is Direct-only (the same job through
+  SPIR-V and spirv-cross nests 4 on its deepest line, so it stays under the default), and the two
+  `if` ladders need 257 on both routes, so only the first is caused by going Direct. Chain
+  `89a073f65854` cuts both shapes before either backend sees them (`IntegerChainBalance`,
+  `IfLadderFlattening`), and the same three sources then bisect to 15, 40 and 40: no flag needed;
+  over 2,687 shaders of this package those are the only three sources whose MSL changed at all. The same survey with `spirv` (the chain's legacy route, same translator and
+  spirv-cross) also builds all 42,847, so on this game the two routes reach exactly the same set of
+  shaders: Direct refuses nothing the legacy route builds. The same count comes out of a full `dmsh_build.py` run on the Direct profile,
+  which also pairs the shaders and answers the queries ([the game's note](../dm/games/0400486024DEC000/README.md)).
+  What the package does not hold is the stages Direct refuses: the control sections' stage byte
+  (offset +0x56) reads 0 for the 15,850 vertex, 1 for the 22,352 pixel, 5 for the 4,125 compute, 6
+  for the 20 task and 7 for the 500 mesh records, with no 2, 3, 4 or 8 (hull, domain, geometry,
+  ray tracing), so those `moot` rows stay unmeasured on this game. The stage byte agrees with each
+  record's package name for all 42,847.
 - **Not measured yet, and what would settle it:** the `uniform_tests` compiler blow-up on
   `692008b305ce264f` (entry 15), the `raw_noinline` compile-time question on Ocarina of Time's
   foliage mesh pair (entry 26), the `max_threads` small-kernel codegen difference on an M1 / M2
@@ -1073,10 +1095,26 @@ What backs the Direct column above. Reproduce with the pinned tools
   translates live shaders through Direct too. Worth watching for two reasons: it writes an empty
   `shader_pairs.tsv`, so a live shader gets no `vs_pad` mask and no `_bp` / `_bf` side library
   (entries 33, 41, 42), and it accepts only NVN1 vertex and pixel shaders.
-- `dmsh_dryrun.py`: a coverage survey of a whole Switch shader package. It is not in the chain and
-  not Direct-aware - upstream Ryujinx `ShaderTools` to SPIR-V, `spirv-cross` to MSL, `metal` to
-  AIR, with the default queries and no rewrite - so its pass rate says nothing about the Direct
-  route.
+- `dmsh_dryrun.py`: a coverage survey of a whole Switch shader package, and not in the chain. It
+  runs the chain's two routes and nothing else: `spirv` for the legacy one (the in-repo translator
+  with its SPIR-V backend, then the in-repo `spirv-cross` with `dmsh_build.py`'s flags) and `metal`
+  for the Direct one (the same translator with `backend=metal`, no SPIR-V and no `spirv-cross`
+  anywhere), both compiled with the chain's Mac flags. An earlier form of the `spirv` route ran the
+  upstream Ryujinx ShaderTools executable instead, which is not the chain and needs a build of its
+  own, so a failure there is not a failure of this chain. Both routes build each job the way
+  `dmsh_build.py` `job_for` does for an NVN2 package - the stage, code area, `c1` segment and
+  compute `c[0]` layout read from the control section (`dmsh_ampere.py`), early fragment tests from
+  control `+0x5b`, and a task / mesh stage sent as compute with its stage memory - so the survey is
+  the build without the rewrites. What
+  it does not do is answer the queries (no `shader_facts.tsv`), pair vertex and pixel shaders, or
+  run a rewrite: so a compile failure there is not by itself a Direct gap, and a pass is not a
+  semantic check. It builds jobs for NVN2 packages only, both routes: the NVN1 branch of `job_for`
+  (the 0x30 header, `c1` at control `+0x700`, the feedback layout) is not mirrored yet, which is
+  the next thing to add - the Switch 1 games are where most of the audit's `port` rows came from.
+  It also refuses a record whose control stage byte (control `+0x56`) says a ray-tracing stage, as
+  `job_for` raises for one. `dm/gfx/tests/test_dmsh_dryrun.py` builds a synthetic NVN2 package and
+  checks the Direct route's job fields, its deduplication, and that a control section lying about
+  its code area or naming a ray-tracing stage record is reported instead of translated.
 - The shader translator's own IR transforms (`Translation/Transforms/…`, e.g. `SharedMemoryFence`,
   `GlobalToStorage`, `TensorPass`) are shared by both backends and are where the entry audit says
   a fix belongs.

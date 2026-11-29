@@ -16,6 +16,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             RunPass<SharedAtomicSignedCas>(context);
             RunPass<ShufflePass>(context);
             RunPass<TensorPass>(context);
+            RunPass<IntegerChainBalance>(context);
             RunPass<VertexToCompute>(context);
             RunPass<GeometryToCompute>(context);
         }

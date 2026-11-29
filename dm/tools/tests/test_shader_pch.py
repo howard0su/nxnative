@@ -174,8 +174,9 @@ class RealCompiler(Tmp):
 
 
 class BracketDepth(Tmp):
-    """-fbracket-depth=1024 in every library compile (dmsh_build.py METAL_DEPTH, ios_metal.DEPTH): Ocarina of Time's compute shaders 1f78730053feb036 and e172bd7ec218ab8e nest 259
-    brackets deep, past the front end's 256. The records do not name it, so it must change no output of a source within the default limit"""
+    """-fbracket-depth=1024 in every library compile (dmsh_build.py METAL_DEPTH, ios_metal.DEPTH): Ocarina of Time's compute shaders 1f78730053feb036 and e172bd7ec218ab8e nest past 256
+    on both routes, and 2931f56608980ca4 only through Direct (docs/reference/shaders.md, "Bracket nesting past the front end's 256"). The records do not name it, so it must change no
+    output of a source within the default limit"""
     DEEP = '#include <metal_stdlib>\nusing namespace metal;\nkernel void main0(device uint* o [[buffer(0)]]) { o[0] = ' + '(' * 300 + '1u' + ')' * 300 + '; }\n'
 
     def test_the_build_and_ios_take_the_same_depth(self):   # dmsh_build.py is a script, so its value is read from its source
