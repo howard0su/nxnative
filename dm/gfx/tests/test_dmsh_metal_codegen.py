@@ -1670,6 +1670,69 @@ kernel void probe(device uint* words [[buffer(0)]], uint i [[thread_position_in_
                 self.assertEqual(metal_kernel.run(source, 'main0', [0, 0x3fc00000, 0, 0], 1024, argument_buffer=True)[0],
                                  expected)
 
+    def atomg(self, operation, size):
+        """ATOMG.E.<op> on [R20.64] with R19, the storage-bounds fixture's form, with the operation (1 min, 2 max)
+        and the size field (73..76: 0 unsigned, 1 signed) of the word set."""
+        from test_dmsh_storage_bounds import ATOMG_ADD
+
+        hi, lo = ATOMG_ADD
+        return (hi & ~(0xf << 9) & ~(0x1f << 23) | size << 9 | operation << 23, lo)
+
+    def atomg_program(self, atomic):
+        from test_dmsh_nvn2_buffers import ULDC64_C0_10
+        from test_dmsh_storage_bounds import LDG_R8_R5_UR4, MOV_R20_UR4, MOV_R21_UR5, S2R_R5, waiting
+
+        # R20.64 is the storage buffer's address and R19 the value; the tid keeps both live.
+        return (ULDC64_C0_10, S2R_R5, waiting(LDG_R8_R5_UR4), MOV_R20_UR4, MOV_R21_UR5,
+                (0x000fe20008000000, 0x0000000500137c02), waiting(atomic))   # MOV R19, R5
+
+    def test_a_signed_min_or_max_on_a_storage_word_is_one_native_atomic(self):
+        # A game's ATOMG/ATOMS.SMIN/SMAX (InstEmitMemory.cs's AtomicMinS32 / AtomicMaxS32) had no signed atomic for the
+        # Metal target, so GlobalToStorage wrote it as a bounds-checked read, a min and a compare-and-swap retry loop -
+        # Tears of the Kingdom's c7830fac6bbcb5b7 is that loop, which the build also had to contain (shader_rewrite_audit.md 6).
+        # Metal's atomic_fetch_min / _max take atomic_int as well as atomic_uint, so each form is one atomic now.
+        for name, atomic, reduction, word in (('min, signed', self.atomg(1, 1), 'min', 'int'),
+                                              ('max, signed', self.atomg(2, 1), 'max', 'int'),
+                                              ('min, unsigned', self.atomg(1, 0), 'min', 'uint')):
+            with self.subTest(reduction=name), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                result = self.translate_code(root, 'metal', (*self.atomg_program(atomic), ampere.EXIT))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / 'metal.metal').read_text()
+                self.assertIn(f'atomic_fetch_{reduction}_explicit((device atomic_{word}*)&words[index]', source)
+                self.assertIn(f'dm_storage_{reduction}{"_s32" if word == "int" else ""}(ctx.resources->cp_s0,', source)
+                self.assertNotIn('dm_storage_cas', source)
+                self.assertNotIn('DmLoopState', source)   # with the loop gone there is nothing to contain
+                self.assertNotIn('dm_storage_read', source)   # the read was the loop's first step
+                if sys.platform == 'darwin' and shutil.which('xcrun'):
+                    import dmsh_chain
+
+                    compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(root / 'metal.metal'),
+                                               '-o', str(root / 'out.air')], capture_output=True, text=True)
+                    self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'needs Metal')
+    def test_a_signed_min_atomic_answers_the_smallest_signed_value(self):
+        # Run both emitted helpers over one SIMD group of 32 lanes writing the same word: with negative operands the
+        # signed and unsigned reductions differ, so this is what makes the signed form an atomic_int and not an
+        # atomic_uint read as an int. Expected after the race: the signed minimum, -20, and the unsigned one, 0.
+        import ctypes
+        import metal_kernel
+
+        helpers = {}
+        for name, atomic in (('s32', self.atomg(1, 1)), ('u32', self.atomg(1, 0))):
+            with tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                self.assertEqual(self.translate_code(root, 'metal', (*self.atomg_program(atomic), ampere.EXIT)).returncode, 0)
+                emitted = (root / 'metal.metal').read_text()
+                helpers[name] = re.search(r'inline uint dm_storage_min(?:_s32)?\([^;]*;[^}]*\}\n', emitted).group(0)
+        probe = ('#include <metal_stdlib>\nusing namespace metal;\n' + helpers['s32'] + helpers['u32'] +
+                 '\nkernel void probe(device uint* w, uint lane [[thread_index_in_simdgroup]])\n'
+                 '{ int v = as_type<int>(lane) - 20; dm_storage_min_s32(w, 0, 0u, 32u, v); dm_storage_min(w, 1, 0u, 32u, uint(v)); }\n')
+        out = metal_kernel.run(probe, 'probe', [0] * 32, 32)
+        self.assertEqual(ctypes.c_int(out[0]).value, -20)
+        self.assertEqual(out[1], 0)
+
     def test_a_half_pair_add_keeps_its_swap_loop(self):
         # Open in shader_rewrite_audit.md 6: RED.ADD.F16x2 (EmitAtomicAddF16x2) adds each half of the word, which is not
         # one atomic of a whole word, so Direct leaves the loop. Donkey Kong Bananza's muck normal pass is that shape.

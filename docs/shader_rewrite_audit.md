@@ -58,6 +58,11 @@ the generator's own (`FindFloatAtomicAdds` and `FloatAtomicAdd`, `MetalGenerator
 drops that loop's containment site, and both Metal compiler workarounds are emitted by the
 generator, KK3's ballot form behind the same `dm_mwa3_fc` the host already knows (entry 19).
 
+The signed min/max reduction of entry 6 is folded too (`dm_storage_min_s32`,
+`docs/reference/shaders.md#a-signed-min-or-max-on-a-storage-word-was-a-compare-and-swap-loop`), so
+the only compare-and-swap loops left on the Direct route are the `F16x2` pair add, a threadgroup
+word and a swap behind a call.
+
 `done` rows still need the fixture, not the code: the legacy suite for each (the test named in
 its section) should be pointed at a Direct build of the same program, so a later generator
 change cannot silently drop the behaviour. `moot` rows are gated on the stage they belong to
@@ -104,7 +109,7 @@ Stage-only and later ones follow the same table.
 | 3 | `bit0_mask` | `dmsh_rewrite.py:52` | every stage | absent | `port` |
 | 4 | `select_guards` | `dmsh_rewrite.py:221` | every stage | done | done |
 | 5 | `mul_extended` | `dmsh_rewrite.py:154` | every stage | done | done |
-| 6 | `float_add_msl` | `dmsh_rewrite.py:131` | every stage | done in the generator | done, F16x2 open |
+| 6 | `float_add_msl` | `dmsh_rewrite.py:131` | every stage | done in the generator, with the signed min/max reduction | done, F16x2 open |
 | 7 | `gather_offsets` | `dmsh_rewrite.py:805` | every stage | done, narrower | `port` (coverage) |
 | 8 | `hmma_msl` | `dmsh_rewrite.py:545` | compute and mesh | done | done |
 | 9 | `shared_store_msl` | `dmsh_rewrite.py:669` | every stage | done | done |
@@ -285,6 +290,12 @@ Stage-only and later ones follow the same table.
   `test_a_float_add_to_storage_is_one_native_atomic` (shape, the helper, no compare-and-swap,
   compiled) and `test_a_float_add_to_storage_sums_on_gpu` (1,024 threads on this Mac's GPU, the
   same word through Direct's atomic and the translator's loop through spirv-cross).
+- **Same family, same fold:** a signed `ATOMG`/`ATOMS` min or max (`AtomicMinS32` / `AtomicMaxS32`)
+  was not an inline storage operation outside SPIR-V, so `GlobalToStorage` wrote it as a
+  compare-and-swap reduction loop; `StorageAtomic` now answers the pair with Metal's
+  `atomic_fetch_min` / `atomic_fetch_max` on a `device atomic_int` (`dm_storage_min_s32` /
+  `dm_storage_max_s32` behind the same bounds guard), and the gate lets them through for the Metal
+  target. Tears of the Kingdom's `c7830fac6bbcb5b7` is that loop, 1 of its 28,669 shaders.
 - **Verdict:** done for `GlobalMemory` and `StorageBuffer`. Open, both left as the loop on
   purpose: the `F16x2` form of `InstEmitMemory.cs:256` (Donkey Kong Bananza's muck normal pass,
   `test_a_half_pair_add_keeps_its_swap_loop` pins it), whose two half sums are not one atomic of
@@ -1079,7 +1090,7 @@ What backs the Direct column above. Reproduce with the pinned tools
   function-constant alternative nor the KK9 loop-break guard was present (entry 19); both are
   emitted now, and `volatile` uniform reads (entry 15) are still absent. The same probe found no `const device` storage buffer (entry 12), which the generator
   now emits.
-- **Which ports the shipped Direct libraries actually reach.** Tears of the Kingdom 1.4.3, the profile that runs the backend end to end, holds 28,669 cached shaders and every one of them is Direct output (no legacy-shaped source among them). Counted over that library image by text, not by re-translating: 6,114 shaders carry storage slots, 8,206 slots with 4,896 never written through their binding (entry 12); 21 hold a `simd_*` call and none has a `break` inside a loop, so the KK9 guard (19b) changes nothing on it; 8 of them hold a `simd_ballot` (5 pixel, 3 compute) with 17 ballot calls between them, and those 8 are the only shaders that gain the KK3 helper (19a): rebuilt with the new rule each calls `dm_mwa_ballot` once per ballot with one helper and the `dm_mwa3_fc` constant, and 104 ballot-free controls (705 products, 15 s) gained neither; 1 holds a compare-and-swap float-add loop, now one native atomic add (entry 6); 70 store one value into position z and w, and the 47 of them with no branch in the body are the far-plane draws the generator now marks (section C: rebuilt 110 of the library's own shaders with the new rule, and it marked exactly those 47, no other of the 110); 607 gather, 663 of their files on `texture2d` and the 8 on `texture2d_array` all with a zero offset; none reads a texture pool (no `dm_pool_mark`, so `pool_early_variant` and its early entry never apply there) and none snaps a fragment depth (17). Refused shapes fail closed - the generator throws `Unsupported` - and no shader of this library was refused, which is why the coverage rows (7, 17, 33, 34) show nothing on it.
+- **Which ports the shipped Direct libraries actually reach.** Tears of the Kingdom 1.4.3, the profile that runs the backend end to end, holds 28,669 cached shaders and every one of them is Direct output (no legacy-shaped source among them). Counted over that library image by text, not by re-translating: 6,114 shaders carry storage slots, 8,206 slots with 4,896 never written through their binding (entry 12); 21 hold a `simd_*` call and none has a `break` inside a loop, so the KK9 guard (19b) changes nothing on it; 8 of them hold a `simd_ballot` (5 pixel, 3 compute) with 17 ballot calls between them, and those 8 are the only shaders that gain the KK3 helper (19a): rebuilt with the new rule each calls `dm_mwa_ballot` once per ballot with one helper and the `dm_mwa3_fc` constant, and 104 ballot-free controls (705 products, 15 s) gained neither; 1 holds a compare-and-swap float-add loop, now one native atomic add (entry 6), and 1 holds a signed-min compare-and-swap reduction, now one `dm_storage_min_s32` with no loop site (same family); 70 store one value into position z and w, and the 47 of them with no branch in the body are the far-plane draws the generator now marks (section C: rebuilt 110 of the library's own shaders with the new rule, and it marked exactly those 47, no other of the 110); 607 gather, 663 of their files on `texture2d` and the 8 on `texture2d_array` all with a zero offset; none reads a texture pool (no `dm_pool_mark`, so `pool_early_variant` and its early entry never apply there) and none snaps a fragment depth (17). Refused shapes fail closed - the generator throws `Unsupported` - and no shader of this library was refused, which is why the coverage rows (7, 17, 33, 34) show nothing on it.
 - **Direct's own suite.** `DMSH_TEST_XLATE=dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate
   PYTHONPATH=dm/ios/tools:. python3 -m unittest dm.gfx.tests.test_dmsh_metal_codegen`: 61 tests,
   all pass in about two minutes. Two things the command above carries: the file has no `__main__`

@@ -377,10 +377,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             foreach (string atomic in _boundedAtomics)
             {
-                output.AppendLine($"inline uint dm_storage_{atomic}(device uint* words, int index, uint before, uint total, uint value)");
+                bool signed = atomic.EndsWith("_s32", StringComparison.Ordinal);
+                string word = signed ? "atomic_int" : "atomic_uint", operand = signed ? "int value" : "uint value";
+                output.AppendLine($"inline uint dm_storage_{atomic}(device uint* words, int index, uint before, uint total, {operand})");
                 output.AppendLine("{");
                 output.AppendLine("    if (as_type<uint>(index) + before >= total) return 0u;");
-                output.AppendLine($"    return atomic_fetch_{atomic}_explicit((device atomic_uint*)&words[index], value, memory_order_relaxed);");
+                output.AppendLine($"    return {(signed ? "as_type<uint>(" : "")}atomic_fetch_{atomic[..3]}_explicit((device {word}*)&words[index], value, memory_order_relaxed){(signed ? ")" : "")};");
                 output.AppendLine("}");
             }
             if (_nativeFloatAdd)
@@ -1983,7 +1985,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.Call:
                     Line(depth, $"{Call(op).Item1};");
                     break;
-                case Instruction.AtomicAdd or Instruction.AtomicOr or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32 or Instruction.AtomicCompareAndSwap:
+                case Instruction.AtomicAdd or Instruction.AtomicOr or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32 or
+                    Instruction.AtomicMinS32 or Instruction.AtomicMaxS32 or Instruction.AtomicCompareAndSwap:
                     Line(depth, $"{StorageAtomic(op)};");
                     break;
                 case Instruction.ImageStore:
@@ -2118,7 +2121,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 return (value, type);
             }
             if (inst == Instruction.Call) return Call(op);
-            if (inst is Instruction.AtomicAdd or Instruction.AtomicOr or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32 or Instruction.AtomicCompareAndSwap)
+            if (inst is Instruction.AtomicAdd or Instruction.AtomicOr or Instruction.AtomicMinU32 or Instruction.AtomicMaxU32 or
+                Instruction.AtomicMinS32 or Instruction.AtomicMaxS32 or Instruction.AtomicCompareAndSwap)
             {
                 return (StorageAtomic(op), AggregateType.U32);
             }
@@ -3141,22 +3145,30 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 string call = $"dm_storage_cas({target}, {value}, {replacement})";
                 return guard != null ? $"({guard} ? {call} : 0u)" : call;
             }
+            // A signed reduction is a Metal atomic of its own type: atomic_fetch_min/max take atomic_int as well as
+            // atomic_uint, so a game's ATOMG/ATOMS.SMIN/SMAX needs no compare-and-swap loop (GlobalToStorage keeps the
+            // loop for a target that has no signed atomic of the word).
             string atomic = op.Inst switch
             {
                 Instruction.AtomicAdd => "add",
                 Instruction.AtomicOr => "or",
                 Instruction.AtomicMinU32 => "min",
                 Instruction.AtomicMaxU32 => "max",
+                Instruction.AtomicMinS32 => "min_s32",
+                Instruction.AtomicMaxS32 => "max_s32",
                 _ => throw Unsupported(op.Inst),
             };
+            bool signed = op.Inst is Instruction.AtomicMinS32 or Instruction.AtomicMaxS32;
+            string operand = signed ? $"as_type<int>({As(op.GetSource(firstValue), AggregateType.S32)})" : value;
             if (guard != null)
             {
                 var (buffer, index, slot) = Storage(op, 4);
                 var bounds = StorageBounds(slot).Value;
                 _boundedAtomics.Add(atomic);
-                return $"dm_storage_{atomic}({buffer}, {index}, {bounds.Before}, {bounds.Total}, {value})";
+                return $"dm_storage_{atomic}({buffer}, {index}, {bounds.Before}, {bounds.Total}, {operand})";
             }
-            return $"atomic_fetch_{atomic}_explicit(({space} atomic_uint*)({target}), {value}, memory_order_relaxed)";
+            string reduction = $"atomic_fetch_{atomic[..3]}_explicit(({space} atomic_{(signed ? "int" : "uint")}*)({target}), {operand}, memory_order_relaxed)";
+            return signed ? $"as_type<uint>({reduction})" : reduction;
         }
 
         private (string, string, int) Storage(AstOperation op, int count)

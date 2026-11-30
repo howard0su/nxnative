@@ -607,8 +607,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return false;
             }
 
+            // A signed min or max needs an inline form only where the backend has a signed atomic of the word: SPIR-V has
+            // OpAtomicSMin/SMax and Metal has atomic_fetch_min/max on atomic_int, so neither needs the compare-and-swap
+            // loop the raw storage operation writes (MetalGenerator.cs's StorageAtomic).
             return (operation.Inst != Instruction.AtomicMaxS32 &&
-                    operation.Inst != Instruction.AtomicMinS32) || targetLanguage == TargetLanguage.Spirv;
+                    operation.Inst != Instruction.AtomicMinS32) ||
+                targetLanguage is TargetLanguage.Spirv or TargetLanguage.Metal;
         }
 
         private static LinkedListNode<INode> GenerateInlineStorageOp(
