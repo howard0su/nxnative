@@ -669,7 +669,7 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
                 self.assertIn(expected, loop)
                 self.assertEqual(guard in loop, how == 'ballot', loop)
                 if how == 'ballot':
-                    self.assertIn('simd_ballot(', loop)
+                    self.assertIn('dm_mwa_ballot(', loop)
                     self.assertEqual(loop.count('break;'), 1, loop)   # the guard is what that one break became
                 if sys.platform == 'darwin' and shutil.which('xcrun'):
                     import dmsh_chain
@@ -677,6 +677,69 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
                     compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(root / 'metal.metal'),
                                                '-o', str(root / 'out.air')], capture_output=True, text=True)
                     self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+    @staticmethod
+    def ballot_mask_program():
+        """VOTEU.ALL UR4; MOV R12, UR4; STG the mask word: the ballot's first word, kept."""
+        voteu = (0x000fe400038e0000, 0x0000000000047886)   # VOTEU.ALL UR4, UPT, PT
+        move = (0x000fe20008000f00, 0x00000004000c7c02)    # MOV R12, UR4
+        store = (0x000fe20000000900, 0x0000000c08ff7986 | 8 << 40)   # STG.E.32 [R8.64 + 8], R12
+        return (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, voteu, move, ampere.waiting(store), ampere.EXIT)
+
+    def test_a_direct_ballot_holds_both_forms_behind_the_function_constant(self):
+        # KK_WORKAROUND_3 (shader_rewrite_audit.md 19a, dmsh_metalwa.py): Apple's GPU back end answers a ballot reached
+        # under divergent control flow with every active lane of the SIMD group, not the lanes of the branch
+        # (FB20113490; macOS 15.4-26, repaired in macOS 27). The generator emits KosmicKrisp's lane-bit reduction beside
+        # simd_ballot and DMSH_MWA_FC (dmsh_abi.h, dm_mwa3_fc) chooses: off or undefined, the branch folds away and only
+        # simd_ballot is compiled. The lane comes from the entry point as a by-value uint, never a reference (#2825).
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', self.ballot_mask_program())
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            self.assertIn('constant bool dm_mwa3_fc [[function_constant(220)]]', source)
+            self.assertIn('__attribute__((always_inline)) uint dm_mwa_ballot(bool value, uint lane)', source)
+            self.assertIn('dm_mwa_ballot(true, ctx.lane)', source)
+            self.assertIn('uint lane [[thread_index_in_simdgroup]]', source)
+            self.assertEqual(source.count('simd_ballot('), 1, source)   # inside the helper alone: no ballot is left unguarded
+
+    def test_a_vertex_ballot_stays_one_lane(self):
+        # A vertex function has no SIMD group to ballot over (dmsh_build answers its subgroups one lane at a time), so it
+        # keeps the one-lane form and the shader declares no rewrite and asks for no lane.
+        header = struct.pack('<32I', 0x000c444a, *([0] * 31))
+        def store(component, reg):   # AST position[component] <- Rreg, so the mask is kept
+            return (0x000fe20000000000, 0x7322 | 255 << 24 | reg << 32 | (0x70 + 4 * component) << 40)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (*self.ballot_mask_program()[3:5],
+                                                         *(store(i, 12) for i in range(4)), ampere.EXIT),
+                                         header=header, stage='vs')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            self.assertIn('v0 = uint(true);', source)
+            for text in ('dm_mwa_ballot', 'dm_mwa3_fc', 'thread_index_in_simdgroup', 'simd_'):
+                self.assertNotIn(text, source)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'needs Metal')
+    def test_both_ballot_forms_answer_the_lanes_that_voted(self):
+        # Run the emitted helper over one SIMD group of 32 lanes: with dm_mwa3_fc undefined (what the host leaves it
+        # unless DM_NVN_METALWA=1) and with the rewrite forced, both forms must give the mask of the voting lanes.
+        import metal_kernel
+
+        for predicate, expected in (('(lane & 3u) == 0u', 0x11111111), ('(lane < 5u)', 0x1f), ('false', 0)):
+            with self.subTest(predicate=predicate), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                self.assertEqual(self.translate_code(root, 'metal', self.ballot_mask_program()).returncode, 0)
+                emitted = (root / 'metal.metal').read_text()
+                helper = re.search(r'constant bool dm_mwa3_fc[\s\S]*?\n\}\n', emitted).group(0)
+                probe = ('#include <metal_stdlib>\nusing namespace metal;\n' + helper +
+                         '\nkernel void probe(device uint* w, uint lane [[thread_index_in_simdgroup]])\n'
+                         f'{{ w[lane] = dm_mwa_ballot({predicate}, lane); }}\n')
+                for gate in ('default', 'forced'):
+                    with self.subTest(gate=gate):
+                        source = probe if gate == 'default' else probe.replace(
+                            'is_function_constant_defined(dm_mwa3_fc) && dm_mwa3_fc', 'true')
+                        self.assertEqual(metal_kernel.run(source, 'probe', [0] * 32, 32), [expected] * 32)
 
     def test_subgroup_helpers_are_out_of_line_only_for_mesh(self):
         from test_dmsh_control_flow import branch

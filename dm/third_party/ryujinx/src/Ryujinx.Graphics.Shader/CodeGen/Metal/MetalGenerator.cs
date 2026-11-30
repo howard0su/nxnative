@@ -58,6 +58,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _groupId;
         private bool _laneId;
         private bool _swizzleAdd;
+        private bool _mwaBallot;
         private bool _boundedRead;
         private bool _boundedRead4;
         private readonly SortedSet<string> _boundedAtomics = new();
@@ -308,6 +309,21 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (meshPayload)
             {
                 output.AppendLine("struct DmMeshPayload { const device uint* words; uint group; uint operator[](int i) const { return i ? words[i] : group; } };");
+            }
+            if (_mwaBallot)
+            {
+                // KK_WORKAROUND_3 (KosmicKrisp's lower_ballot, docs/shader_rewrite_audit.md 19a): Apple's GPU back end answers a
+                // simd_ballot reached under divergent control flow with every active lane of the SIMD group, not the lanes of the branch
+                // (FB20113490; macOS 15.4-26, repaired in macOS 27). The lane-bit reduction is exact either way, so DMSH_MWA_FC
+                // (dmsh_abi.h, default off: issue #3405) decides which form runs; an undefined constant folds the branch away and the
+                // emitted code is simd_ballot alone. always_inline keeps the compiler from outlining the wrapper in a large shader, and the
+                // lane comes by value because Apple's #2825 reads a by-reference scalar as one value for the whole group.
+                output.AppendLine("constant bool dm_mwa3_fc [[function_constant(220)]];   // DMSH_MWA_FC: DM_NVN_METALWA=1 turns the ballot rewrite on");
+                output.AppendLine("static inline __attribute__((always_inline)) uint dm_mwa_ballot(bool value, uint lane)");
+                output.AppendLine("{");
+                output.AppendLine("    if (is_function_constant_defined(dm_mwa3_fc) && dm_mwa3_fc) return simd_or(uint(value) << lane);");
+                output.AppendLine("    return uint((simd_vote::vote_t)simd_ballot(value));");
+                output.AppendLine("}");
             }
             if (_swizzleAdd)
             {
@@ -1485,6 +1501,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
         }
 
+        // The ballot word of the SIMD group lanes. Rewritten as a lane-bit reduction behind DMSH_MWA_FC when that constant is on (KK_WORKAROUND_3, see the header).
+        private string MwaBallot(string value)
+        {
+            _laneId = _mwaBallot = true;
+            return $"dm_mwa_ballot({value}, ctx.lane)";
+        }
+
         private static bool IsSubgroupOperation(AstOperation op) => (op.Inst & Instruction.Mask) is Instruction.Ballot or
             Instruction.Shuffle or Instruction.ShuffleDown or Instruction.ShuffleUp or Instruction.ShuffleXor or
             Instruction.VoteAll or Instruction.VoteAny or Instruction.VoteAllEqual or Instruction.SubgroupBarrier;
@@ -2204,7 +2227,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.ShuffleUp => $"simd_shuffle_up({Arg(0)}, ushort({Arg(1)}))",
                 Instruction.ShuffleXor => $"simd_shuffle_xor({Arg(0)}, ushort({Arg(1)}))",
                 Instruction.Ballot when Stage == ShaderStage.Vertex && op.Index == 0 => $"uint({Arg(0)})",
-                Instruction.Ballot when op.Index == 0 => $"uint((simd_vote::vote_t)simd_ballot({Arg(0)}))",
+                Instruction.Ballot when op.Index == 0 => MwaBallot(Arg(0)),
                 Instruction.Ballot when op.Index is > 0 and < 4 => "0u",
                 Instruction.VoteAll or Instruction.VoteAny when Stage == ShaderStage.Vertex => Arg(0),
                 Instruction.VoteAllEqual when Stage == ShaderStage.Vertex => "true",

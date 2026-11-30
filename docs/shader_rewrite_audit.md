@@ -27,7 +27,7 @@ audit and the rollout gate) and [the work plan](shader_work_plan.md).
 
 ## What to port, and in which order
 
-Of section B's 46 policies: 31 `done`, 6 `port` (one of them only once geometry lands), 2
+Of section B's 46 policies: 32 `done`, 5 `port` (one of them only once geometry lands), 2
 `partly`, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
 `done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
 C are 3 `done`, 1 `partly` and 1 `port`. The order below is what each unblocks on the only profile that
@@ -41,26 +41,22 @@ for which of them a shipped Direct library actually holds, see [Evidence](#evide
    PSO cache, its uniform copies and its compute dispatch on them. Blocking for a game, not for a
    fixture. The far-plane half of `raster_facts` is the generator's own since (`far`): it puts a
    depth bias and depth clamping behind those draws, so it changes pixels, not only time.
-2. **`dmsh_metalwa` KK3** (19). The Metal compiler mis-schedules a ballot used as a function
-   constant; Direct still emits the bare `simd_ballot`, with no function-constant alternative, so
-   on an affected OS the shader is wrong, not slow. Its other half, KK9 (a ballot before the only
-   `break` of a loop), is now the generator's own: `FindSubgroupFunctions` and the guarded
-   `LoopBreak` (`MetalGenerator.cs`), measured on `test_dmsh_metal_codegen.py`.
-3. **`bit0_mask`** (3), **`uniform_tests`** (15). The first is a
+2. **`bit0_mask`** (3), **`uniform_tests`** (15). The first is a
    compiler defect (PRAGMATA's `LLVM ERROR: Failed to encode`) that the generator's own MSL can
    reach; the second is a compile-time blow-up (Switch Sports Resort's 42-switch pixel shader)
    whose exposure on Direct is unmeasured but whose shape the structurizer shares.
-4. **Coverage gaps where Direct does part of the job**: `gather_offsets` (7), `frag_z_snap`
+3. **Coverage gaps where Direct does part of the job**: `gather_offsets` (7), `frag_z_snap`
    (17), `vs_pad` (33), `vs_viewport_mask` (34). A shape Direct misses falls back to nothing -
    the shader compiles and draws wrong - so each needs the missing shape in the generator plus
    the legacy fixture's cases.
-5. **`raw_noinline`** (26) and `max_threads` under 384 (25): measure on a real build before
+4. **`raw_noinline`** (26) and `max_threads` under 384 (25): measure on a real build before
    porting; both may be SPIRV-Cross artifacts that Direct does not have.
 
-Nothing is open in `dmsh_atomic` (1) or `float_add_msl` (6): the reflection now refuses a 64-bit
-image atomic whose image slot carries another view, and the float atomic add is the generator's
-own (`FindFloatAtomicAdds` and `FloatAtomicAdd`, `MetalGenerator.cs`), which also drops that
-loop's containment site. The half-pair add and a threadgroup float word stay loops (entry 6).
+Nothing is open in `dmsh_atomic` (1), `float_add_msl` (6) or `dmsh_metalwa` (19): the reflection
+now refuses a 64-bit image atomic whose image slot carries another view, the float atomic add is
+the generator's own (`FindFloatAtomicAdds` and `FloatAtomicAdd`, `MetalGenerator.cs`), which also
+drops that loop's containment site, and both Metal compiler workarounds are emitted by the
+generator, KK3's ballot form behind the same `dm_mwa3_fc` the host already knows (entry 19).
 
 `done` rows still need the fixture, not the code: the legacy suite for each (the test named in
 its section) should be pointed at a Direct build of the same program, so a later generator
@@ -121,7 +117,7 @@ Stage-only and later ones follow the same table.
 | 16 | `per_vertex` | `dmsh_rewrite.py:20` | pixel | done | done |
 | 17 | `frag_z_snap` | `dmsh_rewrite.py:904` | pixel | done, narrower | `port` (coverage) |
 | 18 | `blend_zero` | `dmsh_rewrite.py:1008` | pixel | done | done |
-| 19 | `dmsh_metalwa` KK3, KK9 | `dmsh_metalwa.py:183` | not `vs` / `ds` | KK9 in the generator | 19b done, 19a `port` |
+| 19 | `dmsh_metalwa` KK3, KK9 | `dmsh_metalwa.py:183` | not `vs` / `ds` | KK3 and KK9 in the generator | done |
 | 20 | `dmsh_tess.hull`, `domain` | `dmsh_tess.py:257,323` | hull, domain | refused | `moot` |
 | 21 | `dmsh_meshstage.to_stage` | `dmsh_meshstage.py:228` | task / mesh | `direct_stage` | done, check |
 | 22 | `first_store` | `dmsh_rewrite.py:610` | compute | absent | `host` |
@@ -576,19 +572,24 @@ removed their subgroups.
   with a `Ballot`, `Shuffle*`, `Vote*` or `SubgroupBarrier`, plus every caller of such a function),
   and `Statement`'s `LoopBreak` emits the guarded form in those functions, not in a vertex stage,
   which answers subgroups one lane at a time and has no simd function to guard.
-- **Direct:** the KK9 half is now the generator's. For KK3 the gap stands: the generator emits `simd_ballot` directly
-  (`MetalGenerator.cs:1930`), with no function-constant alternative; `finish_direct` never calls `dmsh_metalwa`, and the text rules would not match
-  Direct MSL anyway (`functions()` walks SPIRV-Cross's one-line signatures and column-0 braces).
-  The generator's `_subgroupFunctions` set is the nearest thing: it marks those functions
-  `__attribute__((noinline))` only for mesh (`MetalGenerator.cs:1189`) and passes the shuffle
-  value by `thread const&` through nested mesh calls (`MetalGenerator.cs:1181-1187`), which is
-  the #2825 half, not KK3 or KK9.
-- **Verdict:** 19b done. `port` 19a: emit the KK3 lowering behind the same function constant (the
-  host and `pso_offline.py` already know the key), on the structured IR rather than on text.
-  `test_dmsh_metal_codegen.py` `test_a_loop_break_after_a_ballot_waits_for_the_lanes_the_branch_left`
-  is KK9's Direct fixture (PRAGMATA's warp-aggregated atomic, both with and without the ballot);
-  `test_dmsh_metalwa.py`'s shapes and `test_dmsh_subgroup.py` / `t_subgroup` stay the ones to carry
-  for KK3.
+- **Direct:** both halves are the generator's, on the structured IR rather than on text (the text
+  rules would not match Direct MSL anyway: `functions()` walks SPIRV-Cross's one-line signatures
+  and column-0 braces). KK9: `FindSubgroupFunctions` takes the closure over the IR and
+  `Statement`'s `LoopBreak` emits the guarded form. KK3: `MwaBallot` (`MetalGenerator.cs:1505`)
+  sends a ballot's first word to `dm_mwa_ballot(value, ctx.lane)` in every stage but the vertex
+  one, with one `always_inline` helper and the `dm_mwa3_fc` constant per shader
+  (`MetalGenerator.cs:313-327`), and words 1..3 stay `0u`. The lane needs no plumbing: the entry
+  point already takes `uint lane [[thread_index_in_simdgroup]]` into `DmContext`, by value, which
+  is exactly what the legacy pass had to fight for against SPIRV-Cross's by-reference lane
+  (#2825). Undefined or false, `is_function_constant_defined` folds the branch away and the emitted
+  code is `simd_ballot` alone, so an unaffected OS gets the code it had.
+- **Verdict:** 19 done. Direct's fixtures are `test_dmsh_metal_codegen.py`'s
+  `test_a_direct_ballot_holds_both_forms_behind_the_function_constant` (helper, constant, call and
+  lane parameter), `test_a_vertex_ballot_stays_one_lane` (no simd call at all there) and
+  `test_both_ballot_forms_answer_the_lanes_that_voted` (the emitted helper run over a SIMD group of
+  32 lanes with the constant undefined and with the rewrite forced);
+  `test_a_loop_break_after_a_ballot_waits_for_the_lanes_the_branch_left` is KK9's, and
+  `test_dmsh_metalwa.py`'s shapes and `test_dmsh_subgroup.py` / `t_subgroup` stay the legacy ones.
 
 ### 20. `dmsh_tess.hull` and `dmsh_tess.domain` - tessellation as a kernel and a vertex function
 
@@ -1075,13 +1076,12 @@ What backs the Direct column above. Reproduce with the pinned tools
   chain `09d219d8e81c`: one `dm_atomic_add_f32` call, no loop site); `SIMD Ballot` / `VOTE` /
   `ACTIVEMASK` / `MATCH_ANY` / `REDUX` give plain `simd_ballot` / `simd_any` / `simd_all` /
   `simd_shuffle` in the Direct MSL. Measured there (chain `2adf08816745`), neither the KK3
-  function-constant alternative nor the KK9 loop-break guard was present (entry 19); the KK9
-  guard is emitted now, the KK3 form is not, and `volatile` uniform reads (entry 15) are still
-  absent. The same probe found no `const device` storage buffer (entry 12), which the generator
+  function-constant alternative nor the KK9 loop-break guard was present (entry 19); both are
+  emitted now, and `volatile` uniform reads (entry 15) are still absent. The same probe found no `const device` storage buffer (entry 12), which the generator
   now emits.
-- **Which ports the shipped Direct libraries actually reach.** Tears of the Kingdom 1.4.3, the profile that runs the backend end to end, holds 28,669 cached shaders and every one of them is Direct output (no legacy-shaped source among them). Counted over that library image by text, not by re-translating: 6,114 shaders carry storage slots, 8,206 slots with 4,896 never written through their binding (entry 12); 21 hold a `simd_*` call and none has a `break` inside a loop, so the KK9 guard (19b) changes nothing on it; 1 holds a compare-and-swap float-add loop, now one native atomic add (entry 6); 70 store one value into position z and w, and the 47 of them with no branch in the body are the far-plane draws the generator now marks (section C: rebuilt 110 of the library's own shaders with the new rule, and it marked exactly those 47, no other of the 110); 607 gather, 663 of their files on `texture2d` and the 8 on `texture2d_array` all with a zero offset; none reads a texture pool (no `dm_pool_mark`, so `pool_early_variant` and its early entry never apply there) and none snaps a fragment depth (17). Refused shapes fail closed - the generator throws `Unsupported` - and no shader of this library was refused, which is why the coverage rows (7, 17, 33, 34) show nothing on it.
+- **Which ports the shipped Direct libraries actually reach.** Tears of the Kingdom 1.4.3, the profile that runs the backend end to end, holds 28,669 cached shaders and every one of them is Direct output (no legacy-shaped source among them). Counted over that library image by text, not by re-translating: 6,114 shaders carry storage slots, 8,206 slots with 4,896 never written through their binding (entry 12); 21 hold a `simd_*` call and none has a `break` inside a loop, so the KK9 guard (19b) changes nothing on it; 8 of them hold a `simd_ballot` (5 pixel, 3 compute) with 17 ballot calls between them, and those 8 are the only shaders that gain the KK3 helper (19a): rebuilt with the new rule each calls `dm_mwa_ballot` once per ballot with one helper and the `dm_mwa3_fc` constant, and 104 ballot-free controls (705 products, 15 s) gained neither; 1 holds a compare-and-swap float-add loop, now one native atomic add (entry 6); 70 store one value into position z and w, and the 47 of them with no branch in the body are the far-plane draws the generator now marks (section C: rebuilt 110 of the library's own shaders with the new rule, and it marked exactly those 47, no other of the 110); 607 gather, 663 of their files on `texture2d` and the 8 on `texture2d_array` all with a zero offset; none reads a texture pool (no `dm_pool_mark`, so `pool_early_variant` and its early entry never apply there) and none snaps a fragment depth (17). Refused shapes fail closed - the generator throws `Unsupported` - and no shader of this library was refused, which is why the coverage rows (7, 17, 33, 34) show nothing on it.
 - **Direct's own suite.** `DMSH_TEST_XLATE=dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate
-  PYTHONPATH=dm/ios/tools:. python3 -m unittest dm.gfx.tests.test_dmsh_metal_codegen`: 58 tests,
+  PYTHONPATH=dm/ios/tools:. python3 -m unittest dm.gfx.tests.test_dmsh_metal_codegen`: 61 tests,
   all pass in about two minutes. Two things the command above carries: the file has no `__main__`
   block, so it only runs through `unittest`, and one test
   (`test_fragment_ldtram_reads_all_three_vertices_at_the_linked_location`) imports `ios_metal`,
