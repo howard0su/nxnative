@@ -885,6 +885,38 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
             for arg in metal['arguments']:
                 self.assertIn(f"{arg['msl_type']} {arg['msl_name']} [[id({arg['arg_id']})]];", source)
 
+    def test_a_storage_slot_the_shader_never_writes_is_const(self):
+        # dmsh_wide.constant_reads on the legacy route (shader_rewrite_audit.md 12): the compiler may keep
+        # the reads of a slot nothing writes in registers, so Direct declares that slot const.
+        hi, lo = ampere.HalfRed.LDG_R6
+        read = (hi, (lo & ~(0xffffff << 40)) | 4 << 40)   # LDG.E R6, [R8.64 + 4]
+        store = (0x000fe20000000900, 0x0000000608ff7986 | 8 << 40)   # STG.E.32 [R8.64 + 8], R6
+        from test_dmsh_nvn2_buffers import ULDC64_C0_10
+        from test_dmsh_storage_bounds import LDG_R8_R5_UR4, MOV_R20_UR4, MOV_R21_UR5, S2R_R5, ATOMG_ADD, waiting
+        atomic = (ULDC64_C0_10, S2R_R5, waiting(LDG_R8_R5_UR4), MOV_R20_UR4, MOV_R21_UR5, waiting(ATOMG_ADD))
+        # the read alone would be dead: ampere.STORE keeps it in a threadgroup word
+        shapes = (('read', (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, read, ampere.waiting(ampere.STORE)), {}, 'const device uint*'),
+                  ('store', (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, read, ampere.waiting(store)),
+                   {}, 'device uint*'),
+                  ('atomic', atomic, {'nvn2_cs': [1, 0, 0, 0x40, 0, 0, 0, 0x10]}, 'device uint*'))
+        for how, ops, overrides, expected in shapes:
+            with self.subTest(shape=how), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                result = self.translate_code(root, 'metal', (*ops, ampere.EXIT), **overrides)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                metal = json.loads((root / 'metal.res.json').read_text())['metal']
+                slot = next(a for a in metal['arguments'] if a['binding'] == 2)
+                self.assertEqual(slot['msl_type'], expected)
+                source = (root / 'metal.metal').read_text()
+                self.assertIn(f"{expected} {slot['msl_name']} [[id({slot['arg_id']})]];", source)
+                if how == 'read':
+                    self.assertIn(f'dm_storage_read(ctx.resources->{slot["msl_name"]},', source)
+                if sys.platform == 'darwin' and shutil.which('xcrun'):
+                    import dmsh_chain
+
+                    compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(root / 'metal.metal'),
+                                               '-o', str(root / 'out.air')], capture_output=True, text=True)
+                    self.assertEqual(compiled.returncode, 0, compiled.stderr)
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_stage_subword_stores_preserve_neighbouring_bytes(self):
         import metal_kernel

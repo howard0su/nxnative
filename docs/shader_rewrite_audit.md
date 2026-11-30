@@ -27,7 +27,7 @@ audit and the rollout gate) and [the work plan](shader_work_plan.md).
 
 ## What to port, and in which order
 
-Of section B's 46 policies: 28 `done`, 10 `port` (one of them only once geometry lands), 1
+Of section B's 46 policies: 29 `done`, 9 `port` (one of them only once geometry lands), 1
 `partly`, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
 `done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
 C are 3 `done` and 2 `port`. The order below is what each unblocks on the only profile that
@@ -46,12 +46,10 @@ runs Direct today, Wonder (`dm/games/010015100B514000`, the title brought up on 
 3. **`float_add_msl`** (6) and the `dmsh_atomic` 64-bit form (1). Correct in both, so a
    correctness-only port would be enough; the Ocarina of Time numbers and the AGX3 "cannot
    select" crash make the fast form worth having in the generator.
-4. **`bit0_mask`** (3), **`uniform_tests`** (15), **`constant_reads`** (12). The first is a
+4. **`bit0_mask`** (3), **`uniform_tests`** (15). The first is a
    compiler defect (PRAGMATA's `LLVM ERROR: Failed to encode`) that the generator's own MSL can
    reach; the second is a compile-time blow-up (Switch Sports Resort's 42-switch pixel shader)
-   whose exposure on Direct is unmeasured but whose shape the structurizer shares; the third is
-   a plain speedup (`const device` on a storage slot the shader never writes) that Direct has
-   no form of.
+   whose exposure on Direct is unmeasured but whose shape the structurizer shares.
 5. **Coverage gaps where Direct does part of the job**: `gather_offsets` (7), `frag_z_snap`
    (17), `vs_pad` (33), `vs_viewport_mask` (34). A shape Direct misses falls back to nothing -
    the shader compiles and draws wrong - so each needs the missing shape in the generator plus
@@ -111,7 +109,7 @@ Stage-only and later ones follow the same table.
 | 9 | `shared_store_msl` | `dmsh_rewrite.py:669` | every stage | done | done |
 | 10 | `dmsh_reflect.pool_arrays` | `dmsh_reflect.py:423` | every stage | done | done |
 | 11 | `dmsh_wide.wide_loads` | `dmsh_wide.py:57` | every stage | done | done |
-| 12 | `dmsh_wide.constant_reads` | `dmsh_wide.py:132` | every stage | absent | `port` |
+| 12 | `dmsh_wide.constant_reads` | `dmsh_wide.py:132` | every stage | `const device` | done |
 | 13 | `tg_fence` | `dmsh_rewrite.py:80` | every stage | done | done |
 | 14 | `border_emu` | `dmsh_rewrite.py:862` | every stage | done | done |
 | 15 | `uniform_tests` | `dmsh_rewrite.py:254` | every stage | absent | `port` |
@@ -385,14 +383,13 @@ Stage-only and later ones follow the same table.
   device reference, the declaration and the read casts become `constant`.
 - **Why:** it tells the compiler the bytes cannot change under it, which lets it keep loads in
   registers. The escapes are checked because a borrowed reference would be a correctness bug.
-- **Direct:** nothing equivalent. The generator declares storage buffers as `device uint*` inside
-  `spvDescriptorSetBuffer0` and reads them through `ctx.resources-><buf>[…]`
-  (seen in the Direct MSL of the `RED.F32` probe), with no read-only marking - the generator's
-  only `const device` is the mesh payload's own word pointer (`MetalGenerator.cs:300`) - even
-  though the build knows which NVN storage slots carry no write flag and the build knows which NVN slots carry no write flag.
-- **Verdict:** `port` as metadata plus one generator decision: mark a buffer the shader never
-  writes through its own binding as `const device`, keeping the escaping-reference refusal. Keep
-  `test_dmsh_wide.py`'s refusal cases.
+- **Direct:** the generator answers it. `_storageWrites` records the binding of every `Store` and
+  every atomic with `StorageKind.StorageBuffer`, the two ways the member can be written, and the
+  member is declared `const device uint*` when its binding is not in that set. The escaping
+  reference the Python pass refuses has no Direct shape: what `Storage()` returns is used only as
+  `X[i]`, as `&X[i]` inside an atomic, and as a `dm_storage_read` / `dm_storage_read4` argument.
+- **Verdict:** done. Counts on a Direct library, and what is still unmeasured:
+  [A storage slot a Direct Metal shader never writes is declared const](reference/shaders.md#a-storage-slot-a-direct-metal-shader-never-writes-is-declared-const).
 
 ### 13. `tg_fence` — the shared-memory fence at simdgroup scope
 

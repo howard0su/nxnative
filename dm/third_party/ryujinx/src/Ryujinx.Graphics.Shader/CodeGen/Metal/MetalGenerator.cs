@@ -27,6 +27,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly Dictionary<string, string> _handleTableElements = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _poolKinds = new(StringComparer.Ordinal);
         private readonly Dictionary<int, (bool Read, bool Write)> _imageAccess = new();
+        private readonly HashSet<int> _storageWrites = new();
         private readonly SortedDictionary<int, MemoryDefinition> _shared = new();
         private readonly SortedDictionary<int, MemoryDefinition> _private = new();
         private readonly SortedDictionary<string, (AggregateType Type, string Attribute)> _stageInputs = new(StringComparer.Ordinal);
@@ -486,7 +487,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("struct spvDescriptorSetBuffer0\n{");
                 foreach (BufferDefinition buffer in _buffers.Values.OrderBy(b => !_parameters.Properties.ConstantBuffers.ContainsKey(b.Binding)).ThenBy(b => b.Binding))
                 {
-                    string pointer = _parameters.Properties.ConstantBuffers.ContainsKey(buffer.Binding) ? "constant uint4*" : "device uint*";
+                    // A storage slot the shader never writes is const: the compiler may keep its reads in registers (shader_rewrite_audit.md 12).
+                    string pointer = _parameters.Properties.ConstantBuffers.ContainsKey(buffer.Binding) ? "constant uint4*" :
+                        _storageWrites.Contains(buffer.Binding) ? "device uint*" : "const device uint*";
                     resources.Add(new(resources.Count, buffer.Binding, buffer.Name, pointer, false));
                 }
                 foreach (var ((binding, part), (type, name)) in _images)
@@ -1762,6 +1765,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.Store when op.StorageKind == StorageKind.StorageBuffer:
                     _writesDevice = true;
                     (string buffer, string index, int binding) = Storage(op, 4);
+                    _storageWrites.Add(binding);
                     string value = As(op.GetSource(3), AggregateType.U32);
                     if (StorageBounds(binding) is { } bounds)
                     {
@@ -2822,6 +2826,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case StorageKind.StorageBuffer when firstValue == 3:
                     _writesDevice = true;
                     var (words, offset, binding) = Storage(op, 3 + operands);
+                    _storageWrites.Add(binding);
                     target = $"&{words}[{offset}]";
                     if (StorageBounds(binding) is { } limits)
                     {
