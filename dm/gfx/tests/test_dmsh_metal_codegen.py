@@ -692,6 +692,51 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
                     self.assertEqual(compiled.returncode, 0, compiled.stderr)
 
     @staticmethod
+    def bit0_mask_program(branch):
+        """The mask of a tested bit 0 next to the test it comes from, in the games' own encodings: LOP3.LUT R6, R7, 1, RZ, 0xc0
+        (R6 = R7 & 1) and ISETP.NE.U32.AND P1, PT, R6, RZ, PT (its predicate destination P1 at bits 81..84), both from
+        test_dmsh_nvn2_buffers.py, and SEL R5, RZ, -0x1, !P1 (R5 = P1 ? -1 : 0), whose encoding is test_dmsh_ampere_alu.py's SEL with its
+        predicate operand (bits 87..89, bit 90 its negation) taken to P1. R7 is the
+        storage word at 4 and R5 goes to storage word 0; with branch, a store of R6 under P1 is the compare's other user: its branch."""
+        from test_dmsh_nvn2_buffers import ISETP_NE_P0_R5, LOP3_R6_OR_SAMPLER
+        sel_r = (0x000fc200040000ff, 0x00000001ff067807)                   # SEL R6, RZ, 0x1, !P0 (test_dmsh_ampere_alu.py)
+
+        hi, lo = ampere.HalfRed.LDG_R6      # LDG.E R6, [R8.64 + 4], its destination moved to R7
+        read = (hi, (lo & ~(0xff << 16)) | 7 << 16)
+        lop = (LOP3_R6_OR_SAMPLER[0] & ~(0xff << 8) | 0xc0 << 8, 0x812 | 7 << 12 | 6 << 16 | 7 << 24 | 1 << 32)
+        isetp = (ISETP_NE_P0_R5[0] & ~(0xf << 17) | 1 << 17, ISETP_NE_P0_R5[1] & ~(0xff << 24) | 6 << 24)
+        sel = (sel_r[0] & ~(7 << 23) | 1 << 23, 0x807 | 7 << 12 | 5 << 16 | 0xff << 24 | 0xffffffff << 32)
+        guard = (0x000fe20000000900, (0x0000000608ff7986 & ~(7 << 12)) | 1 << 12 | 8 << 40)   # @P1 STG.E.32 [R8.64 + 8], R6
+        sink = (0x000fe20000000900, 0x0000000508ff7986)                                       # STG.E.32 [R8.64], R5
+        body = (guard,) if branch else ()
+        return (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, read,
+                *(ampere.waiting(i) for i in (lop, isetp, *body)), ampere.waiting(sel), ampere.waiting(sink), ampere.EXIT)
+
+    def mask_of_the_tested_bit_on_gpu(self, source):
+        """The translator's own kernel: bit 0 of storage word 1 gives storage word 0, all ones for a set bit and 0 for a clear one"""
+        import metal_kernel
+
+        for word, mask in ((4, 0), (5, 0xffffffff)):
+            with self.subTest(word=word):
+                self.assertEqual(metal_kernel.run(source, 'main0', [0, word, 0], 1, argument_buffer=True, runtime=True)[0], mask)
+
+    def test_the_mask_of_a_tested_bit_0_is_taken_from_the_bit_under_its_branch(self):
+        # The Direct form of dmsh_rewrite.bit0_mask (docs/reference/shaders.md, shader_rewrite_audit.md entry 3): the 0 / -1 mask of a
+        # tested bit, written from the bit so the compare keeps one user, its branch. Apple's GPU compiler for applegpu_g15 and up can
+        # otherwise pick a bit-test jump it has no encoding for (LLVM ERROR: Failed to encode., PRAGMATA's pixel shader c4ac3ca598cea32e),
+        # which ends the compiler service while a pipeline with the shader is built. Only under that branch: with none, the compare has
+        # the mask alone for a user and the choice stays the choice.
+        for branch, masked in ((True, True), (False, False)):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                result = self.translate_code(root, 'metal', self.bit0_mask_program(branch))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / 'metal.metal').read_text()
+                self.assertEqual(bool(re.search(r'-\(as_type<int>\(v\d+\) & 1\)', source)), masked, source)
+                self.assertEqual('? 0 : -1' in source, not masked, source)
+                self.mask_of_the_tested_bit_on_gpu(source)
+
+    @staticmethod
     def ballot_mask_program():
         """VOTEU.ALL UR4; MOV R12, UR4; STG the mask word: the ballot's first word, kept."""
         voteu = (0x000fe400038e0000, 0x0000000000047886)   # VOTEU.ALL UR4, UPT, PT

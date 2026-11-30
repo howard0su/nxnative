@@ -73,9 +73,9 @@ change cannot silently drop the behaviour. `moot` rows are gated on the stage th
 
 | Policy | Where | Trigger | Why | Direct | Verdict |
 |---|---|---|---|---|---|
-| One-lane subgroups in vertex and domain shaders | `dmsh_build.py:778` `spv_single_lane`, called for `stage in ('vs','ds')` at `dmsh_build.py:927,937` | SPIR-V binary: `OpGroupNonUniform*` (a fixed list), `OpGroupNonUniformBallot`/`OpSubgroupBallotKHR`, and the subgroup builtins (`SubgroupSize`, `SubgroupLocalInvocationId`, the five Eq/Ge/Gt/Le/Lt mask vectors), including a mask component read through an access chain | Metal has no simd functions in a vertex function and SPIRV-Cross emulates only `OpGroupNotUnUniformElect`. A subgroup of one lane is exact for these: the ballot is the lane's own bit, a shuffle returns the lane's own value, all/any are the predicate, the lane id is 0 and the size 1. Monster Hunter Rise's vertex shaders (about 4%) scalarize uniform loads exactly this way | The generator answers the same builtins and operations in IR: `Instruction.Ballot` is the predicate itself in a vertex stage (`MetalGenerator.cs:1929`), `SubgroupLaneId` is `0u` and the mask vectors are constants (`MetalGenerator.cs:2094-2100`) | done for the vertex stage; `port` for a domain shader, which Direct refuses today (`Program.cs:269`). Check the mask-component-through-a-pointer form (Xenoblade 3's prefix ballot) and the operations `spv_single_lane` refuses (`dmsh_build.py:786`), which Direct answers with real simd calls |
+| One-lane subgroups in vertex and domain shaders | `dmsh_build.py:778` `spv_single_lane`, called for `stage in ('vs','ds')` at `dmsh_build.py:927,937` | SPIR-V binary: `OpGroupNonUniform*` (a fixed list), `OpGroupNonUniformBallot`/`OpSubgroupBallotKHR`, and the subgroup builtins (`SubgroupSize`, `SubgroupLocalInvocationId`, the five Eq/Ge/Gt/Le/Lt mask vectors), including a mask component read through an access chain | Metal has no simd functions in a vertex function and SPIRV-Cross emulates only `OpGroupNotUnUniformElect`. A subgroup of one lane is exact for these: the ballot is the lane's own bit, a shuffle returns the lane's own value, all/any are the predicate, the lane id is 0 and the size 1. Monster Hunter Rise's vertex shaders (about 4%) scalarize uniform loads exactly this way | The generator answers the same builtins and operations in IR: `Instruction.Ballot` is the predicate itself in a vertex stage (`MetalGenerator.cs:2015`), `SubgroupLaneId` is `0u` and the mask vectors are constants (`MetalGenerator.cs:2180-2186`) | done for the vertex stage; `port` for a domain shader, which Direct refuses today (`Program.cs:269`). Check the mask-component-through-a-pointer form (Xenoblade 3's prefix ballot) and the operations `spv_single_lane` refuses (`dmsh_build.py:786`), which Direct answers with real simd calls |
 | Auxiliary descriptor sets folded into set 0 | `dmsh_geometry.py:152` `flatten_sets`, called on the geometry kernel's and the reader's `.spv` at `dmsh_build.py:855,887` | SPIR-V binary: `OpDecorate ... DescriptorSet` 1 or 2 on a variable that also has a `Binding`; the binding moves to `+10000` / `+11000` and the set to 0 | The replay ABI gives one descriptor set; sets 1 and 2 are the geometry path's topology table and its stage-in/out records | Geometry shaders are refused by Direct (`Program.cs:269`), so nothing runs. The binding identities must survive when geometry lands: the reader and the five topology variants all depend on them | `moot` until geometry is ported; then `done` only if the typed reflection names the same bindings |
-| Signed integer arithmetic on unsigned bit patterns | `dmsh_wrap.py:15` `wrap_signed_integers`, called from `cross_msl` only under `SOURCE_ONLY` (`dmsh_build.py:905`) | SPIR-V binary: `IAdd`/`ISub`/`IMul`/negate on a signed scalar or vector type, rewritten to the unsigned type and bitcast back | Metal's runtime compiler takes no `-fwrapv`, so a signed overflow can be treated as poisoned; the shift count keeps its original type | Direct emits unsigned-bit arithmetic itself: `UnsignedBinary` (`MetalGenerator.cs:2988`) for the arithmetic and unsigned types in the emitter, checked on the M1 through the runtime compiler by `test_dmsh_metal_codegen.py` `test_runtime_integer_arithmetic_wraps_without_offline_flags` | done |
+| Signed integer arithmetic on unsigned bit patterns | `dmsh_wrap.py:15` `wrap_signed_integers`, called from `cross_msl` only under `SOURCE_ONLY` (`dmsh_build.py:905`) | SPIR-V binary: `IAdd`/`ISub`/`IMul`/negate on a signed scalar or vector type, rewritten to the unsigned type and bitcast back | Metal's runtime compiler takes no `-fwrapv`, so a signed overflow can be treated as poisoned; the shift count keeps its original type | Direct emits unsigned-bit arithmetic itself: `UnsignedBinary` (`MetalGenerator.cs:3102`) for the arithmetic and unsigned types in the emitter, checked on the M1 through the runtime compiler by `test_dmsh_metal_codegen.py` `test_runtime_integer_arithmetic_wraps_without_offline_flags` | done |
 
 ### Adjacent, and not a byte rewrite
 
@@ -84,8 +84,8 @@ them out because a Direct port must answer them in typed IR instead.
 
 | Item | Where | What it does | Direct | Verdict |
 |---|---|---|---|---|
-| Vertex visibility-counter lowering | `dmsh_xlate/Program.cs:303` `VertexCounterLowering.Apply`, only for the SPIR-V backend (the `else` of `Program.cs:297`) | One hash-pinned Tears of the Kingdom 1.4.3 vertex shader: its `OpGroupNonUniformBallot` of a constant true and its lane id become singletons, so each passing vertex contributes one atomic add | Not applied at all: the guard is `target == TargetLanguage.Spirv`. The generator's own one-lane vertex answers (`MetalGenerator.cs:1929,2094`) do the same job for the same program | `moot`, and do not copy the hash patch: the fixture proves the lowering, not the draw |
-| FP64 detection and retranslation | `Program.cs:285-289` | The SPIR-V is scanned for FP64; found, the job is retranslated with `softfloat64` (DoubleToFloat), because the Metal compiler refuses double | The generator refuses any FP64 operation instead (`MetalGenerator.cs:1805-1808`, the message from `MetalGenerator.cs:3014`), and the SPIR-V scan is behind the SPIR-V branch, so Direct rejects the shader outright | `port`: move the decision before emission, on the typed IR, so the same second pass happens; `test_dmsh_metal_codegen.py` `test_double_reciprocal_lowers_before_direct_metal_emission` already checks a double reciprocal lowered before emission |
+| Vertex visibility-counter lowering | `dmsh_xlate/Program.cs:303` `VertexCounterLowering.Apply`, only for the SPIR-V backend (the `else` of `Program.cs:297`) | One hash-pinned Tears of the Kingdom 1.4.3 vertex shader: its `OpGroupNonUniformBallot` of a constant true and its lane id become singletons, so each passing vertex contributes one atomic add | Not applied at all: the guard is `target == TargetLanguage.Spirv`. The generator's own one-lane vertex answers (`MetalGenerator.cs:2015,2094`) do the same job for the same program | `moot`, and do not copy the hash patch: the fixture proves the lowering, not the draw |
+| FP64 detection and retranslation | `Program.cs:285-289` | The SPIR-V is scanned for FP64; found, the job is retranslated with `softfloat64` (DoubleToFloat), because the Metal compiler refuses double | The generator refuses any FP64 operation instead (`MetalGenerator.cs:1891-1894`, the message from `MetalGenerator.cs:3128`), and the SPIR-V scan is behind the SPIR-V branch, so Direct rejects the shader outright | `port`: move the decision before emission, on the typed IR, so the same second pass happens; `test_dmsh_metal_codegen.py` `test_double_reciprocal_lowers_before_direct_metal_emission` already checks a double reciprocal lowered before emission |
 | Texture and image type retranslation | `Program.cs:277-283` | A handle whose type was guessed re-runs the translation with the types the shader's own instructions imply | The same code runs for both backends (it is not SPIR-V-specific) | done |
 | Geometry vertex passthrough | `Program.cs:295` `GenerateVertexPassthroughForCompute` | A second translation of the geometry kernel as a vertex function (the reader) | refused with geometry | `moot` until geometry is ported |
 | Tessellation patch decorations | `dmsh_tess.py:190` `spirv_io` reads the `.spv` a hull or domain shader was translated to | `{variable id: storage / location / patch / builtin}`, feeding the MSL rewrite below | Nothing: hull and domain are refused | `moot` until tessellation is ported |
@@ -202,9 +202,9 @@ Stage-only and later ones follow the same table.
   from light directions left at zero, and Mario's fill-lit half came out white on an A20 Pro
   while an M4 Pro agreed by luck (`vk_shaders.py PRECISE`, GitHub issue 72).
 - **Direct:** the generator never writes a fast form for FP32: `precise::min`, `precise::max`,
-  `precise::clamp` at `MetalGenerator.cs:1908-1910`, and also `precise::divide`
-  (`MetalGenerator.cs:1880`) and `precise::divide` inside `dm_mod`
-  (`MetalGenerator.cs:1862,1048`), which the legacy route leaves fast.
+  `precise::clamp` at `MetalGenerator.cs:1994-1996`, and also `precise::divide`
+  (`MetalGenerator.cs:1966`) and `precise::divide` inside `dm_mod`
+  (`MetalGenerator.cs:1948,1048`), which the legacy route leaves fast.
 - **Verdict:** done, and wider. Measured: `fmin`, `fmax`, `fmin_nan`, `fmax_nan` agree between
   the backends and with the recorded Orin results ([Evidence](#evidence)).
 
@@ -219,12 +219,16 @@ Stage-only and later ones follow the same table.
   bit-test jump it has no encoding for: `LLVM ERROR: Failed to encode.` in
   `llvm::MCObjectStreamer::emitInstruction`, which kills the compiler service while a pipeline
   is built. Found on PRAGMATA's pixel shader `c4ac3ca598cea32e`.
-- **Direct:** nothing. The generator's FP16/integer paths do not build that idiom on purpose,
-  and no Direct test mentions it.
-- **Verdict:** `port`, but as a lowering rule, not a text rule: emit the mask from the bit
-  (`-int(x & 1)`) when the predicate's other use is a branch, in `MetalGenerator`. Until then
-  the defect can reach a Direct pipeline, since the AIR the generator's MSL produces holds the
-  same two users. Keep `test_dmsh_bit0_mask.py`'s shapes as the fixture set.
+- **Direct:** `MetalGenerator.TestedBitMask` (same chain `4093151f4415`): the mask of a
+  predicate that one of the function's conditions still reads is emitted from the bit it tests
+  (`-(x & 1)`, `(x & 1) - 1` for the choice the other way round, and a negated condition's
+  swapped values), in the `ConditionalSelect` case and where a `Bool` is cast to an integer.
+  Predicate locals are followed to their one definition, so the rule works with and without
+  expression propagation. A predicate with no branch keeps its choice: nothing to give it back.
+- **Verdict:** done. Fixture: `test_dmsh_metal_codegen.py`
+  `test_the_mask_of_a_tested_bit_0_is_taken_from_the_bit_under_its_branch` (the idiom from
+  Ampere encodings, both halves, the values taken through the Mac GPU); the legacy route keeps
+  `test_dmsh_bit0_mask.py` and its `applegpu-nt` check.
 
 ### 4. `select_guards` — a bounded read is a load and a `select`, not a branch
 
@@ -239,12 +243,16 @@ Stage-only and later ones follow the same table.
   miscompiled: OCTOPATH TRAVELER's tree material (`040208cd98c2ac2f`) wrote a wrong volumetric
   lightmap word and the dither faded into blue, green and white blocks (PR #2127).
 - **Direct:** the generator bounds reads in IR: `dm_uniform_read` / the row read
-  (`MetalGenerator.cs:1532`), `TryBoundedRead4` for four adjacent words with one bounds test
-  (`MetalGenerator.cs:1594`), the `dm_storage_read` / `dm_storage_*` helpers with
-  `before` / `total` (`MetalGenerator.cs:354`), and `_boundedAtomics`. There is no branch and
+  (`MetalGenerator.cs:1618`), `TryBoundedRead4` for four adjacent words with one bounds test
+  (`MetalGenerator.cs:1680`), the `dm_storage_read` / `dm_storage_*` helpers with
+  `before` / `total` (`MetalGenerator.cs:357`), and `_boundedAtomics`. There is no branch and
   no phi to fix.
-- **Verdict:** done. Keep the contract half: Direct should refuse (or at least record) a bounded
-  read it could not write as one load and a choice, as this pass does.
+- **Verdict:** done, contract included (chain `4093151f4415`): `MetalGenerator` refuses
+  (`Unsupported("a select of a memory access or a call")`) a `ConditionalSelect` whose two
+  values hold a load, a store, a call, an atomic, a texture read or a barrier, and
+  (`Unsupported("a select with a vector condition")`) one whose condition is a vector, which
+  MSL has no form for. Expression propagation already keeps both out of a choice
+  (`AstOptimizer.CanPropagateExpression`); these say so when it stops doing that.
 
 ### 5. `mul_extended` — an extended product without `optnone`
 
@@ -256,7 +264,7 @@ Stage-only and later ones follow the same table.
   the high word of a product: Ocarina of Time has 348,587 such calls, all scalar `uint` by a
   literal.
 - **Direct:** `Instruction.MultiplyHighS32 / MultiplyHighU32` map to a plain `mulhi(...)`
-  (`MetalGenerator.cs:1875`) with no wrapper at all.
+  (`MetalGenerator.cs:1961`) with no wrapper at all.
 - **Verdict:** done. Measured: `imul_hi_u32` and `imul_wide_u32` agree between the backends and
   with the Orin recording ([Evidence](#evidence)).
 
@@ -315,9 +323,9 @@ Stage-only and later ones follow the same table.
   [Runtime per-texel gathers wrap wide offsets on Metal](reference/shaders.md) records.
 - **Direct:** the generator writes the four gathers itself: `TextureFlags.Offsets` with
   `Gather` emits `float4(gather(...)…, gather(...)…)` with `OffsetAt` per corner
-  (`MetalGenerator.cs:2655-2658`). It is narrower: only `SamplerType.Texture2D` gathers are
+  (`MetalGenerator.cs:2769-2772`). It is narrower: only `SamplerType.Texture2D` gathers are
   allowed at all, and an `Offsets` flag without `Gather`, or with a separate `Offset`, is
-  refused (`MetalGenerator.cs:2455-2461`).
+  refused (`MetalGenerator.cs:2569-2575`).
 - **Verdict:** done for the shape the legacy pass handles. `port` the coverage: 2D-array and 3D
   gathers, and a gather with a component that is not a constant. Add the legacy pass's offset
   forms to `test_dmsh_gather_offsets.py` and run them Direct.
@@ -335,7 +343,7 @@ Stage-only and later ones follow the same table.
   each eight products, not after all sixteen) is what makes the result match
   ([reference](reference/shaders.md)).
 - **Direct:** the generator lowers the matrix chain itself: `NativeHmma` / `EmitHmmaBody`
-  (`MetalGenerator.cs:116,161`) with `simdgroup_half8x8` matrices staged in threadgroup scratch,
+  (`MetalGenerator.cs:117,161`) with `simdgroup_half8x8` matrices staged in threadgroup scratch,
   the accumulator / A-reuse / zero-C flags, and the half rounding after each block in
   `HelperFunctionManager.GenerateHmma16816F16`. `test_dmsh_metal_codegen.py` runs the decoded
   two-HMMA chain and the rounding case on the GPU.
@@ -354,7 +362,7 @@ Stage-only and later ones follow the same table.
   frame on an M3 Pro.
 - **Direct:** the generator emits the narrow store directly from the IR:
   `Instruction.Store` with `StorageKind.SharedMemory8 / SharedMemory16`
-  (`MetalGenerator.cs:1726-1735`), and `SharedSpace` (`MetalGenerator.cs:2291`) keeps the store
+  (`MetalGenerator.cs:1812-1821`), and `SharedSpace` (`MetalGenerator.cs:2405`) keeps the store
   correct when the array spilled to device.
 - **Verdict:** done. Keep `test_dmsh_shared_store.py`'s neighbouring-byte case as a Direct GPU
   case (`test_dmsh_metal_codegen.py` `test_stage_subword_stores_preserve_neighbouring_bytes`
@@ -377,9 +385,9 @@ Stage-only and later ones follow the same table.
   (`htab_gpu`), unmarked (Fire Emblem Fortune's Weave's lighting pass took 197 ms a frame marked,
   PR #1738). Argument ids are renumbered in member order to match the host's layout.
 - **Direct:** the generator emits the pool types itself: `DmHandleTable_<name>` with the same
-  one-element array and `seen` (`MetalGenerator.cs:484`), the marking helper `dm_pool_mark` under
-  the `dm_pool_mark_off` function constant (`MetalGenerator.cs:468-474`, applied only to
-  `kind == "texture"` at `MetalGenerator.cs:2493`), and each argument's `pool_kind` /
+  one-element array and `seen` (`MetalGenerator.cs:487`), the marking helper `dm_pool_mark` under
+  the `dm_pool_mark_off` function constant (`MetalGenerator.cs:471-477`, applied only to
+  `kind == "texture"` at `MetalGenerator.cs:2607`), and each argument's `pool_kind` /
   `table_element` in the typed reflection, which `dmsh_reflect.reflect` maps to the replay ABI
   without parsing text. `dmsh_reflect.direct_tile_fetch` (`dmsh_reflect.py:507`) takes the same
   metadata for the tile reads.
@@ -404,8 +412,8 @@ Stage-only and later ones follow the same table.
   light in a loop: the opening dialogue scene's lit pass took 70 ms on an M1, 16 ms with the
   words read whole.
 - **Direct:** the shapes come from the IR, so no re-fusion is needed: a wide raw read is
-  `dm_raw_load<width>` with a `uint<width>` aligned to 4 (`MetalGenerator.cs:369-382`,
-  `_rawVectorWidths`), and `TryBoundedRead4` (`MetalGenerator.cs:1594`) reads four adjacent
+  `dm_raw_load<width>` with a `uint<width>` aligned to 4 (`MetalGenerator.cs:372-385`,
+  `_rawVectorWidths`), and `TryBoundedRead4` (`MetalGenerator.cs:1680`) reads four adjacent
   bounded storage words with one bounds test - `test_dmsh_metal_codegen.py`
   `test_raw_vector_load_preserves_word_alignment` and
   `test_bounded_four_word_load_shares_bounds_without_a_branch` (the latter compares the Direct
@@ -449,7 +457,7 @@ Stage-only and later ones follow the same table.
 - **Direct:** done in the translator: `GenerateSharedFence` emits
   `Instruction.SubgroupMemoryBarrier` for `TargetLanguage.Metal`
   (`HelperFunctionManager.cs:299`), and the generator writes it as the simdgroup fence, with the
-  device flags added when the arrays spilled (`MetalGenerator.cs:1676-1679`).
+  device flags added when the arrays spilled (`MetalGenerator.cs:1762-1765`).
 - **Verdict:** done. `test_dmsh_tg_fence.py` remains the placement fixture for the shared pass;
   add the spilled-array case as a Direct GPU case.
 
@@ -488,7 +496,7 @@ Stage-only and later ones follow the same table.
   them.
 - **Direct:** nothing. Direct writes the same nested tests (the structurizer runs before code
   generation, so the shape is shared) and its uniform reads are plain - `UniformWord`
-  (`MetalGenerator.cs:2884`) emits `buffer[row].comp`, and `grep volatile` over the generator
+  (`MetalGenerator.cs:2998`) emits `buffer[row].comp`, and `grep volatile` over the generator
   finds none. Measured on the same Ampere program set, no op in that set has the idiom, so the
   exposure is unmeasured rather than ruled out.
 - **Verdict:** `port`, and reproduce it first: translate `692008b305ce264f` with
@@ -528,7 +536,7 @@ Stage-only and later ones follow the same table.
   `dm_zw = fwidth(gl_FragCoord.z)`.
 - **Why:** a shader that reads back the surface it is drawing and compares its own depth to it
   loses pixels where the two differ by an ulp, on an `EQUAL` draw.
-- **Direct:** done: `FindDepthSnap` / `_depthSnap` (`MetalGenerator.cs:1330,1815-1818`) with
+- **Direct:** done: `FindDepthSnap` / `_depthSnap` (`MetalGenerator.cs:1333,1815-1818`) with
   `dm_depth_snap` and `dm_depth_width`, snapping only against a scalar non-shadow texture read in
   scope, with the width computed before a branch.
   `test_dmsh_metal_codegen.py` `test_fragment_depth_snaps_only_against_an_available_texture_read`
@@ -548,7 +556,7 @@ Stage-only and later ones follow the same table.
 - **Why:** NVIDIA's blender turns a colour times a zero weight into 0 whatever the colour is;
   Metal keeps NaN, so a NaN colour spreading through a zero-weighted blend shows up
   (Sonic Frontiers' ROP rounding is the other measurement in the reference).
-- **Direct:** done: `EmitBlendFixup` (`MetalGenerator.cs:1024`) with `dm_blend_color` and
+- **Direct:** done: `EmitBlendFixup` (`MetalGenerator.cs:1027`) with `dm_blend_color` and
   `dm_blend_off`, and `BlendFixup` in the typed reflection, which `finish_direct` records as the
   same `blend_zero` key the host already reads
   (`dm/gfx/nvn/nvn_mtl.m`, `nvn_refl.m`).
@@ -587,10 +595,10 @@ removed their subgroups.
 - **Direct:** both halves are the generator's, on the structured IR rather than on text (the text
   rules would not match Direct MSL anyway: `functions()` walks SPIRV-Cross's one-line signatures
   and column-0 braces). KK9: `FindSubgroupFunctions` takes the closure over the IR and
-  `Statement`'s `LoopBreak` emits the guarded form. KK3: `MwaBallot` (`MetalGenerator.cs:1505`)
+  `Statement`'s `LoopBreak` emits the guarded form. KK3: `MwaBallot` (`MetalGenerator.cs:1508`)
   sends a ballot's first word to `dm_mwa_ballot(value, ctx.lane)` in every stage but the vertex
   one, with one `always_inline` helper and the `dm_mwa3_fc` constant per shader
-  (`MetalGenerator.cs:313-327`), and words 1..3 stay `0u`. The lane needs no plumbing: the entry
+  (`MetalGenerator.cs:316-330`), and words 1..3 stay `0u`. The lane needs no plumbing: the entry
   point already takes `uint lane [[thread_index_in_simdgroup]]` into `DmContext`, by value, which
   is exactly what the legacy pass had to fight for against SPIRV-Cross's by-reference lane
   (#2825). Undefined or false, `is_function_constant_defined` folds the branch away and the emitted
@@ -661,7 +669,7 @@ removed their subgroups.
 - **Trigger:** a threadgroup array whose bytes take the kernel past Apple's
   `maxThreadgroupMemoryLength`; the array moves to a device slice (`tg_spill` in the reflection
   names the size, and the host binds the scratch buffer), with the fence scope widened.
-- **Direct:** done: `_spillShared` / `SharedSpace` (`MetalGenerator.cs:2291`) and
+- **Direct:** done: `_spillShared` / `SharedSpace` (`MetalGenerator.cs:2405`) and
   `ThreadgroupSpillBytes` in the reflection, which `finish_direct` records as the same `tg_spill`
   key. `test_dmsh_metal_codegen.py`
   `test_compute_threadgroup_spill_keeps_full_grid_slices` reads back slices written by two
@@ -679,7 +687,7 @@ removed their subgroups.
   submission and report the site. The legacy pass reads SPIRV-Cross's function text to find the
   loops and the sites.
 - **Direct:** done on the IR: `FindLoopSites` / `_loopSites` / `_barrierFunctions` /
-  `_loopBudgetFunctions` (`MetalGenerator.cs:1229-1272`), the `dm_loop` / `dm_lg_*` state, and
+  `_loopBudgetFunctions` (`MetalGenerator.cs:1232-1275`), the `dm_loop` / `dm_lg_*` state, and
   `loop_sites` in the reflection with the site number and function name
   (`dm/gfx/nvn/nvn_rec.h` reads the same key). Verified in the Direct MSL of the `RED.F32` probe:
   `while ((v1) && dm_lg_go(dm_lg, *ctx.loop, 1u))`. `test_dmsh_metal_codegen.py`
@@ -701,7 +709,7 @@ removed their subgroups.
   zero on M2s and the forest haze was gone (issue #2425).
 - **Direct:** the attribute is there but the rule is wider: the generator writes
   `[[max_total_threads_per_threadgroup(threads)]]` for every compute shader
-  (`MetalGenerator.cs:725-729`), with no 384-thread floor. The legacy pass leaves small kernels
+  (`MetalGenerator.cs:728-732`), with no 384-thread floor. The legacy pass leaves small kernels
   alone on purpose, because on `g13` / `g14` the attribute changes the code of kernels that
   already fit (a 64-thread kernel's registers and spill go down a little).
 - **Verdict:** `done` for correctness - the dispatch always fits, which is the bug the pass
@@ -725,8 +733,8 @@ removed their subgroups.
   only the search moves out of line.
 - **Direct:** nothing decides it. The generator emits helper functions as `dm_func<N>` with no
   inline attribute at all, and adds `__attribute__((noinline))` only to functions that read
-  subgroup values in a mesh stage (`MetalGenerator.cs:1189`). The raw lookup's words are passed
-  to `dm_raw_load<width>` as `thread uint*` (`MetalGenerator.cs:373`), which keeps the search in
+  subgroup values in a mesh stage (`MetalGenerator.cs:1192`). The raw lookup's words are passed
+  to `dm_raw_load<width>` as `thread uint*` (`MetalGenerator.cs:376`), which keeps the search in
   the caller. So the front end decides whether the search is duplicated; `GlobalToStorage.cs:1091`
   already describes the intent ("noinline outside mesh stages") that nothing enforces for this
   target.
@@ -746,9 +754,9 @@ removed their subgroups.
   helpers then gave every lane the same exclusive prefix sum, its mesh shaders wrote out of their
   groups, and the GPU hung or faulted after loading a save.
 - **Direct:** handled differently, on the IR: `_subgroupFunctions` marks such functions
-  `__attribute__((noinline))` when `_meshStage` (`MetalGenerator.cs:1961,1969`), and the shuffle
+  `__attribute__((noinline))` when `_meshStage` (`MetalGenerator.cs:2047,1969`), and the shuffle
   data word is passed as `thread const T&` rather than a mutable reference
-  (`MetalGenerator.cs:1181-1187`). `test_dmsh_metal_codegen.py`
+  (`MetalGenerator.cs:1184-1190`). `test_dmsh_metal_codegen.py`
   `test_subgroup_helpers_are_out_of_line_only_for_mesh` and
   `test_mesh_shuffle_passes_only_the_data_word_by_reference` are the Direct cases, and
   `test_dmsh_metal_codegen.py` / `test_dmsh_meshstage.py` cover the mesh shuffle values.
@@ -766,7 +774,7 @@ removed their subgroups.
   value. (Ryujinx initializes the components the next stage reads when it links stages; the
   offline route must do it itself.)
 - **Direct:** the context is built with `stageOut = {}` and every `user(locn…)` member gets
-  `.w = 1.0f` before the body (`MetalGenerator.cs:663,871-879`).
+  `.w = 1.0f` before the body (`MetalGenerator.cs:666,871-879`).
 - **Verdict:** done.
 
 ### 29. `dmsh_entry.int_inputs` - inputs only used as integers, retranslated as `uint`
@@ -792,7 +800,7 @@ removed their subgroups.
 - **Why:** the host writes that word from the draw command, but an indirect draw's base instance
   is not known then, so the word would be wrong for indirect paths.
 - **Direct:** `UniformWord` recognizes the fixed offset and answers `ctx.base_instance`
-  (`MetalGenerator.cs:2891-2896`), adding the builtin to the entry (`MetalGenerator.cs:2894`).
+  (`MetalGenerator.cs:3005-3010`), adding the builtin to the entry (`MetalGenerator.cs:3008`).
   `test_dmsh_metal_codegen.py` `test_vertex_base_instance_replaces_only_the_fixed_driver_word` is
   the Direct case.
 - **Verdict:** done. Note the coupling the legacy route has and Direct does not:
@@ -807,8 +815,8 @@ removed their subgroups.
   size does not have one); a body that takes the point size by reference gets a local float.
 - **Why:** the translator writes `gl_PointSize = 1.0` in every vertex shader.
 - **Direct:** `vertexLayer` is derived from the stage's own output set
-  (`MetalGenerator.cs:108-113`), the point-size store becomes a private float
-  (`MetalGenerator.cs:2074-2076,992`), and the raster interface excludes it.
+  (`MetalGenerator.cs:109-114`), the point-size store becomes a private float
+  (`MetalGenerator.cs:2160-2162,992`), and the raster interface excludes it.
   `test_dmsh_metal_codegen.py` `test_vertex_layer_excludes_point_size_from_raster_interface`.
 - **Verdict:** done.
 
@@ -837,7 +845,7 @@ removed their subgroups.
   pixel shader (0,0,0,1).
 - **Direct:** done through metadata instead of reading the partner's MSL: the build collects the
   partners' typed input locations into a mask (`dmsh_build.py:1312-1325`) and the generator adds
-  those varyings (`MetalGenerator.cs:253-263`).
+  those varyings (`MetalGenerator.cs:256-266`).
 - **Verdict:** done, narrower: the mask is 32 bits (`uint requiredVaryings`,
   `TranslatorContext.cs:444`), so a location 32 or above is silently dropped, where the legacy
   pass pads it. `port` the coverage (widen the mask or pass a set) and add a pair with a high
@@ -853,7 +861,7 @@ removed their subgroups.
 - **Why:** Metal has no viewport-mask output; the final VTG stage's bit 0 is what Horizon means
   (`NV_viewport_array2`, 11.4).
 - **Direct:** `writesViewportMask` / `ViewportMask`
-  (`MetalGenerator.cs:111,938,2183`).
+  (`MetalGenerator.cs:112,938,2183`).
 - **Verdict:** done, narrower: the Direct proof accepts only unconditional uniform stores
   (`test_dmsh_metal_codegen.py`
   `test_vertex_viewport_mask_accepts_only_unconditional_uniform_stores`), where the Python proof
@@ -868,11 +876,11 @@ removed their subgroups.
   convention's `z' = z/2 + w/2` before every `return out`; `main0_z` keeps the translator's z.
 - **Why:** Metal's depth range is [0,1] on Apple GPUs but the game's z follows the convention the
   pipeline was built with; the host picks the entry point per pipeline.
-- **Direct:** the generator emits both (`EntryZeroDepth` / `main0_z`, `MetalGenerator.cs:930`) and
+- **Direct:** the generator emits both (`EntryZeroDepth` / `main0_z`, `MetalGenerator.cs:933`) and
   the pixel-side counterpart through the job's `metal_output_remap`
   (`dmsh_build.py:1310-1313`).
 - **Verdict:** done. What to check per entry variant, not once: the pulled (`main0_z_p`) and
-  shadow (`main0_z_v`) entries exist (`MetalGenerator.cs:952,958`), and the typed / alpha / early
+  shadow (`main0_z_v`) entries exist (`MetalGenerator.cs:955,958`), and the typed / alpha / early
   entries were measured against their depth choice - the legacy route had a separate
   "pool early depth" variant, which Direct answers with `main0_early` and `entry_early`.
 
@@ -885,7 +893,7 @@ removed their subgroups.
   Xenoblade Chronicles 3's vertex-only skinning, Metroid Prime Remastered's volumetric fog image
   stores (`1cbc19f806a08166`).
 - **Direct:** `_writesDevice` (set by every device store and atomic) and `EntryDiscard`
-  (`MetalGenerator.cs:936`); `test_dmsh_metal_codegen.py`
+  (`MetalGenerator.cs:939`); `test_dmsh_metal_codegen.py`
   `test_vertex_discard_preserves_storage_writes`.
 - **Verdict:** done.
 
@@ -900,8 +908,8 @@ removed their subgroups.
   what they are; with no PC version the translator declares every colour output float, so a
   pipeline whose attachment takes another class needs the typed entry.
 - **Direct:** done in the generator: `EntryTyped` with the dual and logic flags
-  (`MetalGenerator.cs:935`) and the typed colour interface
-  (`EmitTypedFragmentInterface`, `MetalGenerator.cs:1088`). `finish_direct` records
+  (`MetalGenerator.cs:938`) and the typed colour interface
+  (`EmitTypedFragmentInterface`, `MetalGenerator.cs:1091`). `finish_direct` records
   `entry_u`, `entry_u_side`, `entry_u_alpha`, `entry_u_dual`, `entry_u_logic`
   (`dmsh_build.py:1183-1185`).
 - **Verdict:** done. `test_dmsh_metal_codegen.py`
@@ -929,8 +937,8 @@ removed their subgroups.
   changes each draw (a dissolve) keeps it; the shared body keeps Metal's per-entry-point module
   cost down (34-36% of three compiles, over 125 shaders of six games).
 - **Direct:** the generator emits the variants itself: `main0_a`
-  (`MetalGenerator.cs:934`), the typed entry's logic and dual function constants
-  (`MetalGenerator.cs:935`), `main0_early` (`MetalGenerator.cs:756,934`), and one source per
+  (`MetalGenerator.cs:937`), the typed entry's logic and dual function constants
+  (`MetalGenerator.cs:938`), `main0_early` (`MetalGenerator.cs:759,934`), and one source per
   shader holding every entry, which `dmsh_build.py:1136` compiles with `compile_split` and cuts
   into the separate libraries. So the Python text synthesis is not needed.
 - **Verdict:** done for the entries; one mechanism is open and worth a decision. The legacy route
@@ -955,7 +963,7 @@ removed their subgroups.
   thread in battle). The host sends each attribute to the index of its format's class
   (`dm/gfx/nvn/nvn_mtl.m vin_ct`).
 - **Direct:** the generator emits `main0_v` / `main0_z_v` with the shadow inputs from the IR
-  (`MetalGenerator.cs:957-958`, `metal["vertex_shadows"]` in the reflection, consumed at
+  (`MetalGenerator.cs:960-961`, `metal["vertex_shadows"]` in the reflection, consumed at
   `dmsh_build.py:1115-1116,1160`).
 - **Verdict:** done. `test_dmsh_metal_codegen.py`
   `test_vertex_pulling_and_shadow_share_the_typed_body` covers the pair; keep
@@ -970,7 +978,7 @@ removed their subgroups.
 - **Why:** a pipeline that changes its attribute layout per draw otherwise rebuilds its Metal
   pipeline; the pulled entry keeps one.
 - **Direct:** the generator emits `main0_p` / `main0_z_p` and reflects `vertex_pull`
-  (`MetalGenerator.cs:952-953,524`); `dmsh_build.py:1113-1114` keeps only the slot constant from
+  (`MetalGenerator.cs:955-956,524`); `dmsh_build.py:1113-1114` keeps only the slot constant from
   `dmsh_pull.py`.
 - **Verdict:** done. `test_dmsh_pull.py` and `test_dmsh_vsunit.py` stay the host-side fixtures.
 
@@ -983,11 +991,11 @@ removed their subgroups.
 - **Why:** a draw that samples the attachment of its own pass otherwise forces a pass end and a
   full-size copy (`dm/gfx/nvn/nvn_mtl.m fb_tile_plan`; Breath of the Wild's post chain).
 - **Direct:** the generator emits `main0_f` with its own tile reads
-  (`MetalGenerator.cs:949`, `_tileReads`, `dm_safe_coord`, `dm_buffer_image_load`) and
+  (`MetalGenerator.cs:952`, `_tileReads`, `dm_safe_coord`, `dm_buffer_image_load`) and
   `dmsh_reflect.direct_tile_fetch` (`dmsh_reflect.py:507`) turns the typed reads into the host's
   fetch plan (`dmsh_build.py:1111,1186`).
 - **Verdict:** done. The generator's tile path needs a scalar, non-shadow, non-lod sample
-  (`MetalGenerator.cs:2460-2466`), so the shapes the Python fold accepts must each get a case in
+  (`MetalGenerator.cs:2574-2580`), so the shapes the Python fold accepts must each get a case in
   `test_dmsh_fetch.py` run Direct before the `_bf` variant can be considered equivalent.
 
 ### 43. `dmsh_side.cut` - entry points out of one metallib

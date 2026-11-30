@@ -49,6 +49,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _nativeFloatAdd;
         private readonly HashSet<int> _barrierFunctions = new();
         private readonly HashSet<StructuredFunction> _loopBudgetFunctions = new();
+        private readonly HashSet<IAstNode> _branchConditions = new();   // every node an if or loop condition of the function being emitted reads
         private bool _mayHaveReturned;
         private bool _mayDiscard;
         private readonly SortedDictionary<string, int> _fixedUniformBytes = new(StringComparer.Ordinal);
@@ -139,6 +140,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _function = function;
             _mayHaveReturned = false;
             _locals.Clear();
+            _branchConditions.Clear();
+            CollectBranchConditions(function.MainBlock);
             _viewportUniforms.Clear();
             if (_loopBudgetFunctions.Contains(function))
                 Line(1, "uint dm_lg = 0u;");
@@ -1520,6 +1523,89 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             Instruction.Shuffle or Instruction.ShuffleDown or Instruction.ShuffleUp or Instruction.ShuffleXor or
             Instruction.VoteAll or Instruction.VoteAny or Instruction.VoteAllEqual or Instruction.SubgroupBarrier;
 
+        // Every node an if or loop condition of this function reads, so that a predicate can be asked whether one of its users is still a branch.
+        private void CollectBranchConditions(AstBlock block)
+        {
+            AddConditionUses(block.Condition);
+
+            foreach (IAstNode node in block)
+                if (node is AstBlock nested)
+                    CollectBranchConditions(nested);
+        }
+
+        private void AddConditionUses(IAstNode node)
+        {
+            if (node == null) return;
+
+            _branchConditions.Add(node);
+
+            if (node is AstOperation operation)
+                for (int index = 0; index < operation.SourcesCount; index++)
+                    AddConditionUses(operation.GetSource(index));
+        }
+
+        // Whether a predicate is read by one of this function's conditions, as the condition itself or inside one.
+        private bool BranchTested(IAstNode node) => node != null && (_branchConditions.Contains(node) ||
+            node is AstOperand operand && operand.Uses.Any(use => _branchConditions.Contains(use)));
+
+        // The one assignment that gives a local its value, when it has one (AstHelper.IsIntegerToFloat follows a definition the same way).
+        private static IAstNode SingleDefinition(IAstNode node) =>
+            node is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } local &&
+            local.Defs.Count == 1 && local.Defs.First() is AstAssignment assignment ? assignment.Source : node;
+
+        private static bool IsZero(IAstNode node) => node is AstOperand { Type: OperandType.Constant, Value: 0 };
+        private static bool IsOne(IAstNode node) => node is AstOperand { Type: OperandType.Constant, Value: 1 };
+        private static bool IsMinusOne(IAstNode node) => node is AstOperand { Type: OperandType.Constant } c && c.Value == -1;
+
+        // The 0 / -1 mask of a value tested against zero, written from the bit it tests and not from its compare. Where the compare has two users, a mask and a
+        // branch, Apple's GPU compiler for applegpu_g15 and up can pick a bit-test jump it has no encoding for ("LLVM ERROR: Failed to encode.", which ends the
+        // compiler service while a pipeline with the shader is built; PRAGMATA's pixel shader c4ac3ca598cea32e). The legacy route rewrites that shape in text
+        // (dmsh_rewrite.bit0_mask); here it is a lowering rule, with the same value. Only bit 0, the bit the mask is taken of, and only while the compare still has
+        // its branch, which is what the rule leaves it one user of.
+        private string TestedBitMask(IAstNode predicate, bool inverted = false)
+        {
+            if (predicate == null || !BranchTested(predicate) && !BranchTested(SingleDefinition(predicate))) return null;
+
+            if (SingleDefinition(predicate) is not AstOperation { Inst: Instruction.CompareNotEqual, SourcesCount: 2 } compare ||
+                !(IsZero(compare.GetSource(0)) || IsZero(compare.GetSource(1))))
+            {
+                return null;
+            }
+
+            IAstNode value = SingleDefinition(IsZero(compare.GetSource(1)) ? compare.GetSource(0) : compare.GetSource(1));
+            if (value is not AstOperation { Inst: Instruction.BitwiseAnd, SourcesCount: 2 } mask ||
+                !(IsOne(mask.GetSource(0)) || IsOne(mask.GetSource(1))))
+            {
+                return null;
+            }
+
+            string bit = $"({As(IsOne(mask.GetSource(1)) ? mask.GetSource(0) : mask.GetSource(1), AggregateType.S32)} & 1)";
+            return inverted ? $"({bit} - 1)" : $"(-{bit})";
+        }
+
+        // A select's two values must be values: a load, a call or an atomic inside the choice is a branch in the AIR, the shape the bounded reads are written as
+        // selects to avoid (dmsh_rewrite.select_guards, docs/shader_rewrite_audit.md entry 4). Expression propagation already keeps them out of a choice
+        // (AstOptimizer.CanPropagateExpression); this says so out loud when it stops doing that.
+        private static bool MergeHasSideEffects(IAstNode node) => node switch
+        {
+            AstTextureOperation => true,
+            AstOperation operation => operation.Inst.IsAtomic() || (operation.Inst & Instruction.Mask) is
+                Instruction.Load or Instruction.Store or Instruction.Call or Instruction.ImageLoad or Instruction.ImageStore or
+                Instruction.ImageAtomic or Instruction.Barrier or Instruction.SubgroupBarrier or Instruction.MemoryBarrier or
+                Instruction.GroupMemoryBarrier or Instruction.Discard ||
+                Enumerable.Range(0, operation.SourcesCount).Any(index => MergeHasSideEffects(operation.GetSource(index))),
+            _ => false,
+        };
+
+        // A condition's type without building its expression: a vector condition has no MSL ternary form (the compiler wants both operands a vector of the same
+        // element size), and casting one to a scalar bool is not what the choice means.
+        private static AggregateType ConditionType(IAstNode node) => node switch
+        {
+            AstOperand operand => operand.VarType,
+            AstOperation operation => InstructionInfo.GetDestVarType(operation.Inst),
+            _ => AggregateType.Scalar,
+        };
+
         private void FindLoopSites()
         {
             bool HasBarrier(IAstNode node, bool followCalls) => node switch
@@ -2176,6 +2262,34 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 _laneId = _swizzleAdd = true;
                 return ($"dm_swizzle_add({Arg(0)}, {Arg(1)}, {Unsigned(2)}, ctx.lane)", AggregateType.FP32);
+            }
+            if (inst == Instruction.ConditionalSelect)
+            {
+                if ((ConditionType(op.GetSource(0)) & AggregateType.ElementCountMask) != 0)
+                    throw Unsupported("a select with a vector condition");
+
+                if (MergeHasSideEffects(op.GetSource(1)) || MergeHasSideEffects(op.GetSource(2)))
+                    throw Unsupported("a select of a memory access or a call");
+
+                // The game's own 0 / -1 mask of a tested bit 0, from the bit and not from its compare (see TestedBitMask). A predicate taken negated keeps its
+                // branch and swaps the two values, so `!c ? 0 : -1` is the mask of c.
+                IAstNode test = op.GetSource(0);
+                bool inverted = false;
+
+                if (test is AstOperation { Inst: Instruction.LogicalNot, SourcesCount: 1 } negate)
+                {
+                    test = negate.GetSource(0);
+                    inverted = true;
+                }
+
+                IAstNode whenTrue = inverted ? op.GetSource(2) : op.GetSource(1);
+                IAstNode whenFalse = inverted ? op.GetSource(1) : op.GetSource(2);
+
+                if (IsMinusOne(whenTrue) && IsZero(whenFalse) && TestedBitMask(test) is string mask)
+                    return (mask, InstructionInfo.GetDestVarType(op.Inst));
+
+                if (IsZero(whenTrue) && IsMinusOne(whenFalse) && TestedBitMask(test, true) is string inverse)
+                    return (inverse, InstructionInfo.GetDestVarType(op.Inst));
             }
             string expr = inst switch
             {
@@ -3302,6 +3416,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
 
             (string expr, AggregateType type) = Expression(node);
+            // A predicate whose compare still has its branch becomes an integer mask as the bit it tests, not as the compare (see TestedBitMask).
+            if (type == AggregateType.Bool && (target & AggregateType.ElementTypeMask) is AggregateType.S32 or AggregateType.U32 &&
+                TestedBitMask(node) is string mask)
+            {
+                return Cast(mask, AggregateType.S32, target);
+            }
             return Cast(expr, type, target);
         }
 
