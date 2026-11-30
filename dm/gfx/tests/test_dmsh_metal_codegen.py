@@ -1485,3 +1485,71 @@ kernel void probe(device uint* words [[buffer(0)]], uint i [[thread_position_in_
                                        check=True, capture_output=True, text=True)
                 for source in ((root / 'metal.metal').read_text(), cross.stdout):
                     self.assertEqual(metal_kernel.run(source, 'main0', [7, 11, 13, 19], 1, argument_buffer=True), expected)
+
+    def red_e(self, offset):   # unpredicated RED.E.F32.FTZ.RN [R8.64 + offset], R6, as agl's analysis shaders write it
+        hi, lo = ampere.FloatRed.RED_E
+        return (hi, (lo & ~(0xffffff << 40) & ~(7 << 12) | 7 << 12) | (offset & 0xffffff) << 40)
+
+    def test_a_float_add_to_storage_is_one_native_atomic(self):
+        # dmsh_rewrite.float_add_msl on the Direct route (shader_rewrite_audit.md 6): the translator's compare-and-swap
+        # retry loop for a float add (InstEmitMemory.cs EmitAtomicAddF32) becomes Metal's own float atomic, kept in a
+        # noinline leaf because AGX3 aborts on an inlined one (GitHub issue #2825).
+        ops = (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.s2r_tid(6),
+               ampere.waiting(self.red_e(0)), ampere.waiting(self.red_e(4)), ampere.waiting(self.red_e(8)))
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (*ops, ampere.EXIT))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            for word in (0, 1, 2):
+                self.assertIn(f'dm_atomic_add_f32((device atomic_float*)&ctx.resources->cp_s0[{word}], ', source)
+            self.assertIn('static __attribute__((noinline)) uint dm_atomic_add_f32(device atomic_float* word, float value)', source)
+            self.assertNotIn('atomic_compare_exchange', source)
+            self.assertNotIn('DmLoopState', source)   # with the loop gone there is nothing to contain
+            self.assertEqual(json.loads((root / 'metal.res.json').read_text())['metal']['loop_sites'], [])
+            if sys.platform == 'darwin' and shutil.which('xcrun'):
+                import dmsh_chain
+
+                compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(root / 'metal.metal'),
+                                           '-o', str(root / 'out.air')], capture_output=True, text=True)
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_a_float_add_to_storage_sums_on_gpu(self):
+        # 1,024 threads each add the half (0x3fc00000 = 1.5f) that storage word 1 holds: 1536.0, exact in float32, on this
+        # Mac's GPU. Direct's one atomic and the translator's retry loop through spirv-cross reach the same word, as
+        # test_dmsh_float_add.py checks the rewrite on its own kernel.
+        import dmsh_chain
+        import metal_kernel
+        import struct
+
+        ops = (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.HalfRed.LDG_R6, ampere.waiting(self.red_e(0)))
+        expected = struct.unpack('<I', struct.pack('<f', 1024 * 1.5))[0]
+        for backend in ('metal', 'spirv'):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                result = self.translate_code(root, backend, (*ops, ampere.EXIT))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if backend == 'metal':
+                    source = (root / 'metal.metal').read_text()
+                    self.assertIn('dm_atomic_add_f32(', source)
+                else:
+                    cross = subprocess.run([dmsh_chain.SPIRV_CROSS, *dmsh_chain.CROSS_MSL, str(root / 'spirv.spv')],
+                                           check=True, capture_output=True, text=True)
+                    source = cross.stdout
+                    self.assertIn('atomic_compare_exchange_weak_explicit', source)   # the loop dmsh_rewrite replaces
+                self.assertEqual(metal_kernel.run(source, 'main0', [0, 0x3fc00000, 0, 0], 1024, argument_buffer=True)[0],
+                                 expected)
+
+    def test_a_half_pair_add_keeps_its_swap_loop(self):
+        # Open in shader_rewrite_audit.md 6: RED.ADD.F16x2 (EmitAtomicAddF16x2) adds each half of the word, which is not
+        # one atomic of a whole word, so Direct leaves the loop. Donkey Kong Bananza's muck normal pass is that shape.
+        ops = (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.HalfRed.LDG_R6,
+               ampere.waiting(ampere.HalfRed.RED_E_PT))
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (*ops, ampere.EXIT))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            self.assertIn('atomic_compare_exchange_weak_explicit', source)
+            self.assertNotIn('dm_atomic_add_f32', source)

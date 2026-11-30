@@ -45,6 +45,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly HashSet<StructuredFunction> _subgroupReach = new();
         private readonly HashSet<StructuredFunction> _subgroupFunctions = new();
         private readonly Dictionary<AstBlock, MetalLoopSite> _loopSites = new();
+        private readonly Dictionary<AstBlock, (AstAssignment Result, AstOperation Swap, IAstNode Value, AstAssignment Retry)> _floatAddLoops = new();
+        private bool _nativeFloatAdd;
         private readonly HashSet<int> _barrierFunctions = new();
         private readonly HashSet<StructuredFunction> _loopBudgetFunctions = new();
         private bool _mayHaveReturned;
@@ -241,6 +243,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private string Generate(out MetalReflection reflection, uint requiredVaryings,
             (int Location, int Components)[][] transformFeedback, bool outputRemap)
         {
+            FindFloatAtomicAdds();
             if (Stage == ShaderStage.Compute && !_meshMemoryId.HasValue)
                 FindLoopSites();
             if (Stage != ShaderStage.Vertex) // Metal has no simd function in a vertex function, and a vertex stage answers subgroups one lane at a time
@@ -360,6 +363,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine("    if (as_type<uint>(index) + before >= total) return 0u;");
                 output.AppendLine($"    return atomic_fetch_{atomic}_explicit((device atomic_uint*)&words[index], value, memory_order_relaxed);");
                 output.AppendLine("}");
+            }
+            if (_nativeFloatAdd)
+            {
+                // The leaf is kept out of line on purpose: AGX3's GlobalISel aborts on an inlined float atomic add
+                // ("cannot select"), which is why the legacy route's helper is noinline too (GitHub issue #2825).
+                output.AppendLine("#ifndef DM_ATOMIC_ADD_F32\n#define DM_ATOMIC_ADD_F32\n" +
+                    "static __attribute__((noinline)) uint dm_atomic_add_f32(device atomic_float* word, float value)\n" +
+                    "{\n    return as_type<uint>(atomic_fetch_add_explicit(word, value, memory_order_relaxed));\n}\n#endif\n");
             }
             foreach (string space in _casSpaces)
             {
@@ -1232,6 +1243,128 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _ => throw Unsupported("assignment destination"),
         };
 
+        // The translator writes a float atomic add as a retry loop (InstEmitMemory.cs EmitAtomicAddF32): read the word, add in
+        // float32 and swap the sum back until the word was unchanged, because neither SPIR-V as the chain uses it nor Metal's
+        // texture atomics answer it. Metal does have a float atomic for device memory, so the loop is one call. This is
+        // dmsh_rewrite.py's float_add_msl on the Direct route (shader_rewrite_audit.md 6), and the reason is not only the
+        // iteration count of a loop every thread spins on the same word (agl's scene analysis sums the probes' luminance that
+        // way) but an AGX3 defect that aborts the compiler service on an inlined float atomic add (GitHub issue #2825), and the
+        // loop-cap containment a compute loop costs. A threadgroup word keeps the loop: Apple's atomic_float is not offered for
+        // every threadgroup shape, and no game adds a float there; a half-pair add (EmitAtomicAddF16x2) keeps it too, whose
+        // per-half sum is not one atomic of a whole word.
+        private void FindFloatAtomicAdds()
+        {
+            void Visit(AstBlock block)
+            {
+                if (FloatAddLoop(block) is (AstAssignment result, AstOperation swap, IAstNode value, AstAssignment retry))
+                    _floatAddLoops[block] = (result, swap, value, retry);
+                foreach (AstBlock nested in block.OfType<AstBlock>())
+                    Visit(nested);
+            }
+            foreach (StructuredFunction function in _functions)
+                Visit(function.MainBlock);
+        }
+
+        // The loop's shape as EmitAtomicAddF32 writes it, and the word it adds into; null for any other loop, so only a loop
+        // known to make one unchanged pass keeps the native atomic. The optimizer folds the sum and often the compare into
+        // their users, so the steps are found by what they do rather than by where they stand.
+        private static (AstAssignment Result, AstOperation Swap, IAstNode Value, AstAssignment Retry)? FloatAddLoop(AstBlock block)
+        {
+            if (block.Type != AstBlockType.DoWhile) return null;
+            AstAssignment read = null, found = null, retry = null, summed = null;
+            foreach (IAstNode node in block.Where(node => node is not AstComment))
+            {
+                if (node is not AstAssignment { Source: AstOperation source } assignment) return null;
+                if (source.Inst == Instruction.Load && read == null) read = assignment;
+                else if (source.Inst == Instruction.AtomicCompareAndSwap && found == null) found = assignment;
+                else if ((source.Inst & (Instruction.Mask | Instruction.FP32)) == (Instruction.Add | Instruction.FP32) && summed == null) summed = assignment;
+                else if (source.Inst == Instruction.CompareNotEqual && retry == null) retry = assignment;
+                else return null;
+            }
+            if (read == null || found == null) return null;
+            AstOperation swap = (AstOperation)found.Source, load = (AstOperation)read.Source;
+            int words = swap.SourcesCount - 2;   // the word's address, then the word expected and the word to leave
+            if (load.StorageKind != swap.StorageKind ||
+                load.StorageKind is not (StorageKind.GlobalMemory or StorageKind.StorageBuffer) ||
+                load.SourcesCount != words || words is not 2 and not 3)
+            {
+                return null;
+            }
+            IAstNode added = summed?.Source ?? swap.GetSource(words + 1);
+            if (added is not AstOperation sum || (sum.Inst & (Instruction.Mask | Instruction.FP32)) != (Instruction.Add | Instruction.FP32) ||
+                sum.SourcesCount != 2)
+            {
+                return null;
+            }
+            // The compare that repeats the loop is its condition, usually written as a statement of its own whose local the
+            // condition names; that is how the loop reads in Metal's output.
+            if ((retry?.Source ?? block.Condition) is not AstOperation { Inst: Instruction.CompareNotEqual } again ||
+                again.SourcesCount != 2 ||
+                !SameWord(again.GetSource(0), found.Destination, swap) ||
+                !SameWord(again.GetSource(1), read.Destination, load))
+            {
+                return null;
+            }
+            IAstNode replacement = swap.GetSource(words + 1);
+            if (!SameWord(read.Destination, swap.GetSource(words), load) ||
+                !(ReferenceEquals(replacement, sum) || summed != null && SameWord(replacement, summed.Destination, sum)))
+            {
+                return null;
+            }
+            for (int index = 0; index < words; index++)
+            {
+                if (!SameWord(load.GetSource(index), swap.GetSource(index))) return null;
+            }
+            if (sum.GetSource(0) != read.Destination && sum.GetSource(1) != read.Destination) return null;
+            if (read.Destination is not AstOperand word) return null;
+            foreach (IAstNode use in word.Uses)
+            {
+                // The loop's own statements and its condition are all the read word is used for; a use after the loop would
+                // be left without a value, since only the swap's result is still assigned.
+                if (!ReferenceEquals(use, sum) && !ReferenceEquals(use, swap) && !ReferenceEquals(use, again) &&
+                    !ReferenceEquals(use, found) && !ReferenceEquals(use, retry) && !ReferenceEquals(use, summed))
+                {
+                    return null;
+                }
+            }
+            IAstNode value = sum.GetSource(0) == read.Destination ? sum.GetSource(1) : sum.GetSource(0);
+            return (found, swap, value, retry);
+        }
+
+        // One native float atomic add for the folded loop: the word before the add, as the compare-and-swap returned it.
+        private string FloatAtomicAdd(AstOperation swap, IAstNode value)
+        {
+            int firstValue = swap.SourcesCount - 2;
+            string target;
+            string guard = null;
+            switch (swap.StorageKind)
+            {
+                case StorageKind.GlobalMemory when firstValue == 2:
+                    _writesDevice = true;
+                    target = $"reinterpret_cast<device atomic_float*>({GlobalAddress(swap)})";
+                    break;
+                case StorageKind.StorageBuffer when firstValue == 3:
+                    _writesDevice = true;
+                    var (words, offset, binding) = Storage(swap, 3 + 2);
+                    _storageWrites.Add(binding);
+                    target = $"(device atomic_float*)&{words}[{offset}]";
+                    if (StorageBounds(binding) is { } limits)
+                        guard = $"as_type<uint>({offset}) + {limits.Before} < {limits.Total}";
+                    break;
+                default:
+                    throw Unsupported($"float atomic add ({swap.StorageKind})");
+            }
+            _nativeFloatAdd = true;
+            string call = $"dm_atomic_add_f32({target}, {As(value, AggregateType.FP32)})";
+            return guard != null ? $"({guard} ? {call} : 0u)" : call;
+        }
+
+        // A copy-propagated use names the node that defines the value instead of the local it was written to.
+        private static bool SameWord(IAstNode a, IAstNode b, IAstNode definition = null) =>
+            ReferenceEquals(a, b) || ReferenceEquals(a, definition) || ReferenceEquals(b, definition) ||
+            a is AstOperand { Type: OperandType.Constant } first && b is AstOperand { Type: OperandType.Constant } second &&
+            first.Value == second.Value;
+
         private void FindSubgroupFunctions()
         {
             // A function that reaches a subgroup operation, itself or through a callee: the Metal GPU compiler lets a
@@ -1293,7 +1426,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 foreach (AstBlock nested in block.OfType<AstBlock>())
                 {
-                    if (nested.Type is AstBlockType.While or AstBlockType.DoWhile)
+                    if (nested.Type is AstBlockType.While or AstBlockType.DoWhile && !_floatAddLoops.ContainsKey(nested))
                     {
                         bool barrier = HasBarrier(nested, true);
                         _loopSites.Add(nested, new(_loopSites.Count + 1, index == 0 ? "main0" : $"dm_func{index}", barrier));
@@ -1528,6 +1661,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         }
                         break;
                     case AstBlock nested:
+                        if (_floatAddLoops.TryGetValue(nested, out (AstAssignment Result, AstOperation Swap, IAstNode Value, AstAssignment Retry) fold))
+                        {
+                            var (word, _) = LValue(fold.Result.Destination);
+                            Line(depth, $"{word} = {FloatAtomicAdd(fold.Swap, fold.Value)};");
+                            if (fold.Retry != null)
+                            {
+                                // One pass, so the retry test that ended the loop is false: a later read of it still gets that.
+                                var (flag, _) = LValue(fold.Retry.Destination);
+                                Line(depth, $"{flag} = false;");
+                            }
+                            break;
+                        }
                         if (_loopSites.TryGetValue(nested, out MetalLoopSite site))
                         {
                             int loopDepth = depth;

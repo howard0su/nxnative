@@ -27,7 +27,7 @@ audit and the rollout gate) and [the work plan](shader_work_plan.md).
 
 ## What to port, and in which order
 
-Of section B's 46 policies: 29 `done`, 8 `port` (one of them only once geometry lands), 2
+Of section B's 46 policies: 30 `done`, 7 `port` (one of them only once geometry lands), 2
 `partly`, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
 `done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
 C are 3 `done` and 2 `port`. The order below is what each unblocks on the only profile that
@@ -45,9 +45,10 @@ for which of them a shipped Direct library actually holds, see [Evidence](#evide
    on an affected OS the shader is wrong, not slow. Its other half, KK9 (a ballot before the only
    `break` of a loop), is now the generator's own: `FindSubgroupFunctions` and the guarded
    `LoopBreak` (`MetalGenerator.cs`), measured on `test_dmsh_metal_codegen.py`.
-3. **`float_add_msl`** (6) and the `dmsh_atomic` 64-bit form (1). Correct in both, so a
-   correctness-only port would be enough; the Ocarina of Time numbers and the AGX3 "cannot
-   select" crash make the fast form worth having in the generator.
+3. **The `dmsh_atomic` 64-bit form** (1). Correct in both, so a correctness-only port would be
+   enough. `float_add_msl` (6) is the generator's own since: `FindFloatAtomicAdds` and
+   `FloatAtomicAdd` (`MetalGenerator.cs`) recognise the translator's retry loop and emit the
+   noinline float atomic instead, which also drops that loop's containment site.
 4. **`bit0_mask`** (3), **`uniform_tests`** (15). The first is a
    compiler defect (PRAGMATA's `LLVM ERROR: Failed to encode`) that the generator's own MSL can
    reach; the second is a compile-time blow-up (Switch Sports Resort's 42-switch pixel shader)
@@ -105,7 +106,7 @@ Stage-only and later ones follow the same table.
 | 3 | `bit0_mask` | `dmsh_rewrite.py:52` | every stage | absent | `port` |
 | 4 | `select_guards` | `dmsh_rewrite.py:221` | every stage | done | done |
 | 5 | `mul_extended` | `dmsh_rewrite.py:154` | every stage | done | done |
-| 6 | `float_add_msl` | `dmsh_rewrite.py:131` | every stage | absent | `port` |
+| 6 | `float_add_msl` | `dmsh_rewrite.py:131` | every stage | done in the generator | done, F16x2 open |
 | 7 | `gather_offsets` | `dmsh_rewrite.py:805` | every stage | done, narrower | `port` (coverage) |
 | 8 | `hmma_msl` | `dmsh_rewrite.py:545` | compute and mesh | done | done |
 | 9 | `shared_store_msl` | `dmsh_rewrite.py:669` | every stage | done | done |
@@ -255,16 +256,28 @@ Stage-only and later ones follow the same table.
   `agc.main.constant_program`, where GlobalISel aborts `MTLCompilerService` with "cannot select"
   on M5 / M5 Pro and the iPhone 17 parts (AIR-NT 32023.922, GitHub issue #2825) — hence the
   `noinline` leaf helper.
-- **Direct:** measured gap. Translating the same Ampere `RED.E.F32` program both ways, the
-  legacy MSL is the compare-and-swap loop the rewrite recognises; Direct emits
-  `dm_storage_cas(...)` in a retry loop (`MetalGenerator.cs:2802`, helper emitted at
-  `MetalGenerator.cs:360-367`, always `inline`). So Direct is correct but keeps the loop: none
-  of the speedup, and the AGX3 helper is not there either. Both backends wrap the retry
-  loops in their loop containment, so a fix there also removes guarded sites.
-- **Verdict:** `port`, in the translator rather than in Python: give `Instruction.AtomicAdd` an
-  F32 form (and the `F16x2` form of `InstEmitMemory.cs:256` the same look) that emits
-  `atomic_fetch_add` on a `device atomic_float`, through the noinline helper. Keep
-  `test_dmsh_float_add.py`'s GPU sums and its `metal-tt` arch checks as the fixture.
+- **Direct:** done in the generator since 2026-11-30. `FindFloatAtomicAdds` / `FloatAddLoop`
+  (`MetalGenerator.cs`) match the loop where the generator sees it, in the structured IR rather
+  than in text: a `do {} while` whose statements are a `Load`, an `AtomicCompareAndSwap` whose
+  expected word is what the `Load` read and whose replacement is an `Add | FP32` of it, and the
+  `CompareNotEqual` of the swap's result against the word (the sum and the compare are usually
+  copy-propagated into their users, so the three steps are matched by what they do, not by where
+  they stand). The same address operands are required on both sides. `FloatAtomicAdd` emits the
+  one call - `(guard ? dm_atomic_add_f32((device atomic_float*)&words[off], value) : 0u)`, the
+  guard being the `StorageBounds` one `StorageAtomic` uses, and the helper (also `noinline`, for
+  the same AGX3 reason) is emitted only for a shader that folded. What comes with it: the loop is
+  no longer a loop site, so its `dm_lg` containment counter, the `DmLoopState` argument and its
+  reflection entry go too, and the retry flag the loop leaves behind is written `false`, as the
+  rewrite does. Fixture: `test_dmsh_metal_codegen.py`
+  `test_a_float_add_to_storage_is_one_native_atomic` (shape, the helper, no compare-and-swap,
+  compiled) and `test_a_float_add_to_storage_sums_on_gpu` (1,024 threads on this Mac's GPU, the
+  same word through Direct's atomic and the translator's loop through spirv-cross).
+- **Verdict:** done for `GlobalMemory` and `StorageBuffer`. Open, both left as the loop on
+  purpose: the `F16x2` form of `InstEmitMemory.cs:256` (Donkey Kong Bananza's muck normal pass,
+  `test_a_half_pair_add_keeps_its_swap_loop` pins it), whose two half sums are not one atomic of
+  a whole word, and a threadgroup word, where Metal's `atomic_float` is not offered for every
+  shape and no game adds a float there. The memory-pool form (`RED.F32` without `.E`, whose
+  address comes from a helper) keeps the loop as well: the swap is behind a `Call` there.
 
 ### 7. `gather_offsets` — four gathers instead of a loop over the offsets
 
@@ -1040,15 +1053,16 @@ What backs the Direct column above. Reproduce with the pinned tools
   ([requirements](shader_work_requirements.md)).
 - **Rewrite-by-rewrite probes.** The same Ampere instruction sequence translated twice:
   `RED.E.F32` on a storage buffer gives the compare-and-swap loop in the legacy MSL (which
-  `float_add_msl` recognises and, when applied, turns into `dm_atomic_add_f32`) and
-  `dm_storage_cas` in a retry loop in the Direct MSL (entry 6); `SIMD Ballot` / `VOTE` /
+  `float_add_msl` recognises and, when applied, turns into `dm_atomic_add_f32`) and gave
+  `dm_storage_cas` in a retry loop in the Direct MSL until the generator folded it (entry 6,
+  chain `09d219d8e81c`: one `dm_atomic_add_f32` call, no loop site); `SIMD Ballot` / `VOTE` /
   `ACTIVEMASK` / `MATCH_ANY` / `REDUX` give plain `simd_ballot` / `simd_any` / `simd_all` /
   `simd_shuffle` in the Direct MSL. Measured there (chain `2adf08816745`), neither the KK3
   function-constant alternative nor the KK9 loop-break guard was present (entry 19); the KK9
   guard is emitted now, the KK3 form is not, and `volatile` uniform reads (entry 15) are still
   absent. The same probe found no `const device` storage buffer (entry 12), which the generator
   now emits.
-- **Which ports the shipped Direct libraries actually reach.** Tears of the Kingdom 1.4.3, the profile that runs the backend end to end, holds 28,669 cached shaders and every one of them is Direct output (no legacy-shaped source among them). Counted over that library image by text, not by re-translating: 6,114 shaders carry storage slots, 8,206 slots with 4,896 never written through their binding (entry 12); 21 hold a `simd_*` call and none has a `break` inside a loop, so the KK9 guard (19b) changes nothing on it; 1 holds a compare-and-swap float-add loop (entry 6); 607 gather, 663 of their files on `texture2d` and the 8 on `texture2d_array` all with a zero offset; none reads a texture pool (no `dm_pool_mark`, so `pool_early_variant` and its early entry never apply there) and none snaps a fragment depth (17). Refused shapes fail closed - the generator throws `Unsupported` - and no shader of this library was refused, which is why the coverage rows (7, 17, 33, 34) show nothing on it.
+- **Which ports the shipped Direct libraries actually reach.** Tears of the Kingdom 1.4.3, the profile that runs the backend end to end, holds 28,669 cached shaders and every one of them is Direct output (no legacy-shaped source among them). Counted over that library image by text, not by re-translating: 6,114 shaders carry storage slots, 8,206 slots with 4,896 never written through their binding (entry 12); 21 hold a `simd_*` call and none has a `break` inside a loop, so the KK9 guard (19b) changes nothing on it; 1 holds a compare-and-swap float-add loop, now one native atomic add (entry 6); 607 gather, 663 of their files on `texture2d` and the 8 on `texture2d_array` all with a zero offset; none reads a texture pool (no `dm_pool_mark`, so `pool_early_variant` and its early entry never apply there) and none snaps a fragment depth (17). Refused shapes fail closed - the generator throws `Unsupported` - and no shader of this library was refused, which is why the coverage rows (7, 17, 33, 34) show nothing on it.
 - **Direct's own suite.** `DMSH_TEST_XLATE=dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate
   PYTHONPATH=dm/ios/tools:. python3 -m unittest dm.gfx.tests.test_dmsh_metal_codegen`: 53 tests,
   all pass in about two minutes. Two things the command above carries: the file has no `__main__`
