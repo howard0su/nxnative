@@ -785,9 +785,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             // Pool tracking is a host side effect. Its early entry is selected only when
             // the draw does not use alpha testing, alpha-to-coverage or another variant.
+            // A shader that may discard takes the entry as well, marked read-only: early tests
+            // can count a discarded fragment or update its attachments before the discard, so
+            // the host uses this entry only where a read-only depth comparison can reject the
+            // fragment, stencil is off and no occlusion report can see what was discarded.
             bool poolEarly = Stage == ShaderStage.Fragment && !def.EarlyZForce &&
-                _poolKinds.ContainsValue("texture") && !_mayDiscard && !_writesDevice &&
+                _poolKinds.ContainsValue("texture") && !_writesDevice &&
                 !_stageOutputs.ContainsKey("depth") && !_stageOutputs.ContainsKey("sampleMask");
+            bool poolEarlyReadOnly = poolEarly && _mayDiscard;
             void EmitEntry(string name, bool remapDepth, bool typed = false, bool alpha = false, bool discard = false, bool capture = false,
                 bool feedback = false, bool tile = false, bool pull = false, bool shadow = false)
             {
@@ -970,6 +975,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 MayDiscard: _mayDiscard, FixedUniformBytes: _fixedUniformBytes, DriverReads: DriverReads(),
                 ThreadgroupSpillBytes: _spillShared ? sharedBytes : 0, LoopSites: _loopSites.Values.ToArray(),
                 EntryAlpha: alphaOutput != null ? "main0_a" : null, EntryEarly: poolEarly ? "main0_early" : null,
+                EarlyReadOnly: poolEarlyReadOnly,
                 EntryTypedDual: dualOutput, EntryTypedLogic: typedOutput,
                 EntryDiscard: Stage == ShaderStage.Vertex && _writesDevice ? "main0_discard" : null,
                 EntryGeometryCapture: captureVertex ? "main0_gs" : null,

@@ -24,6 +24,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         MetalLoopSite[] LoopSites = null,
         string EntryAlpha = null,
         string EntryEarly = null,
+        bool EarlyReadOnly = false,
         bool EntryTypedDual = false,
         bool EntryTypedLogic = false,
         string EntryDiscard = null,

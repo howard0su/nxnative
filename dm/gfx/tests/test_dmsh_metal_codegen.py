@@ -15,6 +15,19 @@ import test_dmsh_ampere_alu as ampere
 
 
 class DirectReflection(unittest.TestCase):
+    def test_the_direct_build_carries_the_read_only_flag_with_the_early_entry(self):
+        # The host reads early_read_only only inside the entry_early branch (nvn_mtl.m): a
+        # discarding fragment's early entry is usable only under a read-only depth compare,
+        # so the flag must reach the reflection together with the entry name.
+        import ast
+
+        path = Path(__file__).resolve().parents[1] / 'tools' / 'dmsh_build.py'
+        text = path.read_text()
+        fn = next(n for n in ast.walk(ast.parse(text)) if isinstance(n, ast.FunctionDef) and n.name == 'finish_direct')
+        entry = next(d for d in ast.walk(fn) if isinstance(d, ast.Dict)
+                     and any(k is not None and k.value == 'entry_early' for k in d.keys))
+        self.assertIn('early_read_only', ast.get_source_segment(text, entry))
+
     def test_sampler_border_uses_the_bit_emitted_by_codegen(self):
         import dmsh_reflect
 
@@ -1124,9 +1137,17 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                 entries = re.findall(r'(?m)^fragment \w+ (main0\w*)\(', src)
                 self.assertTrue(entries)
                 early = re.findall(r'(?m)^\[\[early_fragment_tests\]\]\nfragment \w+ (main0\w*)\(', src)
-                self.assertEqual(early, entries if case == 'guest_early' else ['main0_early'] if case == 'pool' else [])
+                keeps_late = case in ('sample_mask', 'depth', 'store')
+                early_entry = pool and not keeps_late and case != 'guest_early'
+                self.assertEqual(early, entries if case == 'guest_early' else ['main0_early'] if early_entry else [])
                 facts = json.loads((root / 'metal.res.json').read_text())['metal']
-                self.assertEqual(facts['entry_early'], 'main0_early' if case == 'pool' else None)
+                self.assertEqual(facts['entry_early'], 'main0_early' if early_entry else None)
+                # A discard can be rejected by an early read-only depth comparison before it runs;
+                # the entry is then usable only under that state, which is what the flag says.
+                self.assertIs(facts['early_read_only'], early_entry and case == 'discard')
+                if case == 'discard':
+                    body = src.split('inline void dm_stage_body')[1].split('\nfragment ')[0]
+                    self.assertIn('discard_fragment();', body)   # the shared body keeps the discard
 
     def test_bound_float_sample_emits_a_reflected_border_twin(self):
         import dmsh_reflect
