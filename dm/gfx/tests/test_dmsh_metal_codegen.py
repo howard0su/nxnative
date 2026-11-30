@@ -1,4 +1,5 @@
-"""Direct StructuredIR-to-Metal checks using decoded Switch compute instructions."""
+"""Direct StructuredIR-to-Metal checks using decoded Switch compute instructions.
+Maxwell (Switch 1) programs come from test_dmsh_maxwell_ftz.py's encoders."""
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_dmsh_ampere_alu as ampere
+import test_dmsh_maxwell_ftz as maxwell
 
 
 class DirectReflection(unittest.TestCase):
@@ -1846,3 +1848,48 @@ kernel void probe(device uint* words [[buffer(0)]], uint i [[thread_position_in_
             source = (root / 'metal.metal').read_text()
             self.assertIn('atomic_compare_exchange_weak_explicit', source)
             self.assertNotIn('dm_atomic_add_f32', source)
+
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'needs offline translator')
+class MaxwellSelectOfARead(unittest.TestCase):
+    """A choice of a read, as a Maxwell (Switch 1) program writes one.
+
+    SEL takes a constant-bank operand of its own (InstTable.cs SelC: SEL Rd, Ra, c[slot][off], P), and a pixel
+    shader chooses between two texture reads with a predicate, so the read lies inside the ConditionalSelect in the
+    game's own code. The Direct backend must emit the choice with the read inside it, which is what it did until
+    the refusal of entry 4 of docs/shader_rewrite_audit.md was added, and must not refuse it: of a 1,437-shader
+    sample of Tears of the Kingdom, 772 are that shape (dmsh_dryrun.py, 2026-11-30)."""
+
+    def selc(self, rd, a, slot, off, pred=0):
+        # SEL Rd, Ra, c[slot][off], P<pred> (the fields of Decoders/InstDecoders.cs InstSelC)
+        return 0x4ca << 52 | rd | a << 8 | maxwell.PT << 16 | slot << 34 | off << 20 | pred << 39
+
+    def metal(self, body, **job):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / 'k.bin').write_bytes(maxwell.code(*body))
+            entry = dict(key='k', backend='metal', stage='cs', code=str(root / 'k.bin'), tex={}, img={}, attr={},
+                         fout={}, local=[32, 1, 1], debug=True, reduced=True, shared=0x1000)
+            entry.update(job)
+            (root / 'jobs.json').write_text(json.dumps([entry]))
+            result = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(root / 'jobs.json'), work],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return (root / 'k.metal').read_text()
+
+    def test_a_choice_of_a_uniform_read_keeps_the_read_inside_the_choice(self):
+        # R3 = (R1 != R2 as floats) ? R1 : c[0x3][0x14], then STS [RZ + 8], R3
+        msl = self.metal((maxwell.s2r_tid(1), maxwell.s2r_tid(2), maxwell.fsetp(1, 2),
+                          self.selc(3, 1, 3, 5), maxwell.sts(3, 8), maxwell.EXIT))
+        [choice] = [ln for ln in msl.splitlines() if 'cp_c3' in ln and '?' in ln]
+        self.assertIn('shared0[2] = ', msl)   # STS [RZ + 8] is shared0[2]: the store takes the choice, not a value read before it
+        self.assertIn(') ? as_type<int>(v0) : as_type<int>(ctx.resources->cp_c3[1].y)', choice, msl)
+        if sys.platform == 'darwin' and shutil.which('xcrun'):
+            import dmsh_chain
+
+            with tempfile.TemporaryDirectory() as work:
+                source = Path(work, 'k.metal')
+                source.write_text(msl)
+                compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(source), '-o', str(Path(work, 'k.air'))],
+                                          capture_output=True, text=True)
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)

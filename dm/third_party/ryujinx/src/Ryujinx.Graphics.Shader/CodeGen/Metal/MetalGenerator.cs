@@ -1604,17 +1604,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return inverted ? $"({bit} - 1)" : $"(-{bit})";
         }
 
-        // A select's two values must be values: a load, a call or an atomic inside the choice is a branch in the AIR, the shape the bounded reads are written as
-        // selects to avoid (dmsh_rewrite.select_guards, docs/shader_rewrite_audit.md entry 4). Expression propagation already keeps them out of a choice
-        // (AstOptimizer.CanPropagateExpression); this says so out loud when it stops doing that.
-        private static bool MergeHasSideEffects(IAstNode node) => node switch
+        // A choice's two values must be values. A store, an atomic, a barrier, a discard or a call inside one is not: MSL's ternary runs one arm, so the effect would be
+        // skipped or run twice, and an arm with no value at all does not compile. A read is not one of these. The game's own code puts reads there: SEL takes a
+        // constant-bank operand of its own (Decoders/InstTable.cs SelC) and a pixel shader chooses between two texture reads with a predicate, so the read already lies
+        // inside the ConditionalSelect - of a 1,437-shader sample of Tears of the Kingdom, 772 are that shape (dmsh_dryrun.py, 2026-11-30), every one of which this route
+        // built until the check was widened to reads. Reading the arm the predicate chooses is what the translator means.
+        private static bool MergeHasEffect(IAstNode node) => node switch
         {
-            AstTextureOperation => true,
             AstOperation operation => operation.Inst.IsAtomic() || (operation.Inst & Instruction.Mask) is
-                Instruction.Load or Instruction.Store or Instruction.Call or Instruction.ImageLoad or Instruction.ImageStore or
-                Instruction.ImageAtomic or Instruction.Barrier or Instruction.SubgroupBarrier or Instruction.MemoryBarrier or
+                Instruction.Store or Instruction.Call or Instruction.ImageStore or Instruction.ImageAtomic or
+                Instruction.Barrier or Instruction.SubgroupBarrier or Instruction.MemoryBarrier or
                 Instruction.GroupMemoryBarrier or Instruction.Discard ||
-                Enumerable.Range(0, operation.SourcesCount).Any(index => MergeHasSideEffects(operation.GetSource(index))),
+                Enumerable.Range(0, operation.SourcesCount).Any(index => MergeHasEffect(operation.GetSource(index))),
             _ => false,
         };
 
@@ -2289,8 +2290,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 if ((ConditionType(op.GetSource(0)) & AggregateType.ElementCountMask) != 0)
                     throw Unsupported("a select with a vector condition");
 
-                if (MergeHasSideEffects(op.GetSource(1)) || MergeHasSideEffects(op.GetSource(2)))
-                    throw Unsupported("a select of a memory access or a call");
+                if (MergeHasEffect(op.GetSource(1)) || MergeHasEffect(op.GetSource(2)))
+                    throw Unsupported("a select of a store, an atomic, a barrier or a call");
 
                 // The game's own 0 / -1 mask of a tested bit 0, from the bit and not from its compare (see TestedBitMask). A predicate taken negated keeps its
                 // branch and swaps the two values, so `!c ? 0 : -1` is the mask of c.
