@@ -813,6 +813,30 @@ class DirectAgainstAmpere(unittest.TestCase):
                     self.assertEqual(stage, 'ok', got if stage != 'ok' else None)
                     self.assertEqual(got, o['rows_gpu'])
 
+    def test_warp_reductions_take_the_simd_intrinsics(self):
+        # REDUX's six reductions are Metal's own SIMD-group reductions in the Direct backend (InstEmitAmpereTensor.ARedux,
+        # Instruction.WarpReduce): one call over the active lanes of the group, where the per-lane lowering is a ballot of the
+        # active lanes plus 32 shuffles and a 32-step select chain (measured 2.9 times the cost on an M1). and, or, xor, sum,
+        # min and max are associative and commutative, so the order cannot change a bit: the words are the Orin's own.
+        names = {'redux_add', 'redux_min_s32', 'redux_or'}
+        want = {'redux_add': 'simd_sum(', 'redux_min_s32': 'simd_min(as_type<int>(', 'redux_or': 'simd_or('}
+        ops = [o for o in load_fixture()['ops'] if o['name'] in names]
+        self.assertEqual({o['name'] for o in ops}, names)
+        with tempfile.TemporaryDirectory(prefix='ampere_redux_') as tmp:
+            work = Path(tmp)
+            (work / 'run.m').write_text(RUNNER)
+            runner = work / 'run'
+            subprocess.run(['clang', '-fobjc-arc', '-O1', str(work / 'run.m'),
+                            '-framework', 'Metal', '-framework', 'Foundation', '-o', str(runner)], check=True)
+            for o in ops:
+                with self.subTest(op=o['name']):
+                    stage, got = run_op(o, work, runner, (), (), os.environ, direct=True)
+                    self.assertEqual(stage, 'ok', got if stage != 'ok' else None)
+                    self.assertEqual(got, o['rows_gpu'])
+                    source = (work / o['name'] / 'k.metal').read_text()
+                    self.assertIn(want[o['name']], source, source)
+                    self.assertNotIn('simd_shuffle(', source, source)   # no per-lane chain left behind
+
     def test_reciprocal_special_values_and_accuracy(self):
         names = {'mufu_rcp', 'mufu_rcp_ftz', 'mufu_rsqrt', 'mufu_rsqrt_ftz'}
         ops = [o for o in load_fixture()['ops'] if o['name'] in names]

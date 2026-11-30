@@ -37,6 +37,26 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             Operand src = AGpr(x.Ra);
+
+            // nxnative: the Metal back end has every REDUX operation as one SIMD-group reduction (simd_and / simd_or / simd_xor / simd_sum /
+            // simd_min / simd_max) over the active lanes of a 32-lane group, as the warp is. The chain below is 32 shuffles and a 32-step
+            // select chain per lane, measured 2.9 times the intrinsic's cost on an M1; and, or, xor, sum, min and max are all associative
+            // and commutative, so the order the reduction runs in cannot change a bit of it. Checked against the Jetson Orin's own outputs by
+            // test_dmsh_ampere_orin.py, and on this Mac against the chain over a SIMD group of 32 lanes, converged and under a divergent branch.
+            // The SPIR-V route keeps the chain: what it emits goes through SPIRV-Cross, whose subgroup support is narrower, and the chain is
+            // what that route is validated with.
+            if (context.TranslatorContext.Options.TargetLanguage == TargetLanguage.Metal)
+            {
+                Operand reduced = context.WarpReduce(src, signed && op >= 4 ? op | 8 : op);
+
+                if (x.Rd != RegisterConsts.UniformZeroIndex)
+                {
+                    context.Copy(Register(x.Rd, RegisterType.Uniform), reduced);
+                }
+
+                return;
+            }
+
             Operand active = context.Ballot(Const(IrConsts.True), 0);
             Operand acc = null;
 

@@ -144,6 +144,9 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         Ram,
 
         SubgroupMemoryBarrier,
+        // nxnative: one word of the subgroup's lanes reduced to every lane (Ampere REDUX, InstEmitAmpereTensor.ARedux).
+        // Index: 0 and, 1 or, 2 xor, 3 sum, 4 min, 5 max; bit 8 set for the signed min / max.
+        WarpReduce,
         Count,
 
         FP32 = 1 << 16,

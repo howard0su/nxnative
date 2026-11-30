@@ -132,6 +132,16 @@ namespace Ryujinx.Graphics.Shader.Translation
             return context.Add(Instruction.SubgroupBarrier);
         }
 
+        // nxnative: one word of the subgroup's lanes reduced to every lane; see Instruction.WarpReduce for the index
+        public static Operand WarpReduce(this EmitterContext context, Operand a, int index)
+        {
+            Operand dest = Local();
+
+            context.Add(new Operation(Instruction.WarpReduce, index, dest, a));
+
+            return dest;
+        }
+
         public static Operand BitCount(this EmitterContext context, Operand a)
         {
             return context.Add(Instruction.BitCount, Local(), a);

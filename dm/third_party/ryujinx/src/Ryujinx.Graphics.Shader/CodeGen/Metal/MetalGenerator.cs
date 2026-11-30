@@ -1519,9 +1519,30 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return $"dm_mwa_ballot({value}, ctx.lane)";
         }
 
+        // One word of the SIMD group reduced to every lane (Ampere REDUX, see InstEmitAmpereTensor.ARedux): Metal's own reduction
+        // instructions, which take the active lanes of the group as the warp's. Bit 8 of the index asks for the signed min or max, the same
+        // intrinsic on a signed type; and, or, xor and sum are taken unsigned, as they are there for their bits only.
+        private string WarpReduce(AstOperation op)
+        {
+            int kind = op.Index & ~8;
+            bool signed = (op.Index & 8) != 0 && kind is 4 or 5;
+            string name = kind switch
+            {
+                0 => "simd_and",
+                1 => "simd_or",
+                2 => "simd_xor",
+                3 => "simd_sum",
+                4 => "simd_min",
+                5 => "simd_max",
+                _ => throw Unsupported($"warp reduction {op.Index}"),
+            };
+            string value = As(op.GetSource(0), signed ? AggregateType.S32 : AggregateType.U32);
+            return signed ? $"as_type<uint>({name}({value}))" : $"{name}({value})";
+        }
+
         private static bool IsSubgroupOperation(AstOperation op) => (op.Inst & Instruction.Mask) is Instruction.Ballot or
             Instruction.Shuffle or Instruction.ShuffleDown or Instruction.ShuffleUp or Instruction.ShuffleXor or
-            Instruction.VoteAll or Instruction.VoteAny or Instruction.VoteAllEqual or Instruction.SubgroupBarrier;
+            Instruction.VoteAll or Instruction.VoteAny or Instruction.VoteAllEqual or Instruction.SubgroupBarrier or Instruction.WarpReduce;
 
         // Every node an if or loop condition of this function reads, so that a predicate can be asked whether one of its users is still a branch.
         private void CollectBranchConditions(AstBlock block)
@@ -2192,7 +2213,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             Instruction inst = op.Inst & Instruction.Mask;
             if (_meshStage && inst is Instruction.Shuffle or Instruction.ShuffleDown or
                 Instruction.ShuffleUp or Instruction.ShuffleXor or Instruction.Ballot or
-                Instruction.VoteAll or Instruction.VoteAny or Instruction.VoteAllEqual)
+                Instruction.VoteAll or Instruction.VoteAny or Instruction.VoteAllEqual or Instruction.WarpReduce)
             {
                 _subgroupFunctions.Add(_function);
             }
@@ -2358,6 +2379,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 Instruction.VoteAll when Stage != ShaderStage.Vertex => $"simd_all({Arg(0)})",
                 Instruction.VoteAny when Stage != ShaderStage.Vertex => $"simd_any({Arg(0)})",
                 Instruction.VoteAllEqual when Stage != ShaderStage.Vertex => $"(simd_all({Arg(0)}) || !simd_any({Arg(0)}))",
+                // A vertex function has no SIMD group to reduce over, so the reduction is the lane's own value (the one-lane answers above)
+                Instruction.WarpReduce when Stage == ShaderStage.Vertex => Arg(0),
+                Instruction.WarpReduce => WarpReduce(op),
                 Instruction.ShiftLeft => Wrap("<<"),
                 Instruction.ShiftRightS32 or Instruction.ShiftRightU32 => Binary(">>"),
                 Instruction.CompareEqual => Compare("=="),
