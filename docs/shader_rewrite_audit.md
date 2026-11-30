@@ -31,7 +31,8 @@ Of section B's 46 policies: 29 `done`, 8 `port` (one of them only once geometry 
 `partly`, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
 `done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
 C are 3 `done` and 2 `port`. The order below is what each unblocks on the only profile that
-runs Direct today, Wonder (`dm/games/010015100B514000`, the title brought up on the backend):
+runs Direct today, Wonder (`dm/games/010015100B514000`, the title brought up on the backend);
+for which of them a shipped Direct library actually holds, see [Evidence](#evidence):
 
 1. **The host-facing reads** - `raster_facts`, `first_store`, `early_read_only` (section C, and
    entry 22). The bindings, the driver-segment reads and the `c1` / `cb` extent tables are typed
@@ -1047,6 +1048,7 @@ What backs the Direct column above. Reproduce with the pinned tools
   guard is emitted now, the KK3 form is not, and `volatile` uniform reads (entry 15) are still
   absent. The same probe found no `const device` storage buffer (entry 12), which the generator
   now emits.
+- **Which ports the shipped Direct libraries actually reach.** Tears of the Kingdom 1.4.3, the profile that runs the backend end to end, holds 28,669 cached shaders and every one of them is Direct output (no legacy-shaped source among them). Counted over that library image by text, not by re-translating: 6,114 shaders carry storage slots, 8,206 slots with 4,896 never written through their binding (entry 12); 21 hold a `simd_*` call and none has a `break` inside a loop, so the KK9 guard (19b) changes nothing on it; 1 holds a compare-and-swap float-add loop (entry 6); 607 gather, 663 of their files on `texture2d` and the 8 on `texture2d_array` all with a zero offset; none reads a texture pool (no `dm_pool_mark`, so `pool_early_variant` and its early entry never apply there) and none snaps a fragment depth (17). Refused shapes fail closed - the generator throws `Unsupported` - and no shader of this library was refused, which is why the coverage rows (7, 17, 33, 34) show nothing on it.
 - **Direct's own suite.** `DMSH_TEST_XLATE=dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate
   PYTHONPATH=dm/ios/tools:. python3 -m unittest dm.gfx.tests.test_dmsh_metal_codegen`: 53 tests,
   all pass in about two minutes. Two things the command above carries: the file has no `__main__`
