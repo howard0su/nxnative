@@ -1732,6 +1732,41 @@ kernel void probe(device uint* words [[buffer(0)]], uint i [[thread_position_in_
                                                '-o', str(root / 'out.air')], capture_output=True, text=True)
                     self.assertEqual(compiled.returncode, 0, compiled.stderr)
 
+    def test_every_storage_reduction_keeps_its_own_name(self):
+        # The bounded helper is named after the reduction and calls Metal's intrinsic of that reduction:
+        # dm_storage_or calls atomic_fetch_or, dm_storage_min_s32 calls atomic_fetch_min. The reduction
+        # names are not all three letters long - "or" is two - so taking the intrinsic name as a fixed
+        # three-letter prefix of the helper name threw ArgumentOutOfRangeException in the translator on
+        # a game shader that reduces with ATOMG.E.OR (Tears of the Kingdom's 588e242a52f5f7aa).
+        forms = (('add', self.atomg(0, 0), 'uint'), ('or', self.atomg(6, 0), 'uint'),
+                 ('min', self.atomg(1, 0), 'uint'), ('max', self.atomg(2, 0), 'uint'),
+                 ('min_s32', self.atomg(1, 1), 'int'), ('max_s32', self.atomg(2, 1), 'int'))
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            ops = (*self.atomg_program(self.atomg(0, 0))[:-1],
+                   *(ampere.waiting(op) for _, op, _ in forms), ampere.EXIT)
+            result = self.translate_code(root, 'metal', ops)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            for reduction, _, word in forms:
+                self.assertIn(f'inline uint dm_storage_{reduction}(device uint* words', source)
+                self.assertIn(f'atomic_fetch_{reduction.removesuffix("_s32")}_explicit((device atomic_{word}*)&words[index]', source)
+            self.assertNotIn('atomic_fetch_ex', source)   # a name cut short leaves the intrinsic without its reduction
+        with tempfile.TemporaryDirectory() as work:
+            # The same intrinsic name is emitted without a helper when the word needs no bounds guard:
+            # ATOMS.OR on a threadgroup word (InstEmitMemory.cs's AtomicOr on SharedMemory).
+            root = Path(work)
+            atoms_or = (0x004e680000000000 & ~(0x1f << 23) | 6 << 23, 0x0007fc0cff0c738c)   # ATOMS.OR.U32 R12, [RZ + 0x7fc], R12
+            result = self.translate_code(root, 'metal', (atoms_or, ampere.EXIT), shared=0x800)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('atomic_fetch_or_explicit((threadgroup atomic_uint*)', (root / 'metal.metal').read_text())
+            if sys.platform == 'darwin' and shutil.which('xcrun'):
+                import dmsh_chain
+
+                compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(root / 'metal.metal'),
+                                           '-o', str(root / 'out.air')], capture_output=True, text=True)
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'needs Metal')
     def test_a_signed_min_atomic_answers_the_smallest_signed_value(self):
         # Run both emitted helpers over one SIMD group of 32 lanes writing the same word: with negative operands the

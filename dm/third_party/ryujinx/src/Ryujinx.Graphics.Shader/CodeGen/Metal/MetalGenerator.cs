@@ -382,7 +382,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 output.AppendLine($"inline uint dm_storage_{atomic}(device uint* words, int index, uint before, uint total, {operand})");
                 output.AppendLine("{");
                 output.AppendLine("    if (as_type<uint>(index) + before >= total) return 0u;");
-                output.AppendLine($"    return {(signed ? "as_type<uint>(" : "")}atomic_fetch_{atomic[..3]}_explicit((device {word}*)&words[index], value, memory_order_relaxed){(signed ? ")" : "")};");
+                output.AppendLine($"    return {(signed ? "as_type<uint>(" : "")}atomic_fetch_{FetchName(atomic)}_explicit((device {word}*)&words[index], value, memory_order_relaxed){(signed ? ")" : "")};");
                 output.AppendLine("}");
             }
             if (_nativeFloatAdd)
@@ -3109,6 +3109,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return $"as_type<ulong>(uint2({low}, {high}))";
         }
 
+        // The bounded helper is named after the reduction (dm_storage_or, dm_storage_min_s32); Metal's intrinsic keeps
+        // the reduction's own name, and only the signed pair carries a suffix. Take the part before the suffix - the
+        // unsigned names are not all three letters ("or" is two).
+        private static string FetchName(string atomic)
+        {
+            int suffix = atomic.IndexOf('_');
+            return suffix < 0 ? atomic : atomic[..suffix];
+        }
+
         private string StorageAtomic(AstOperation op)
         {
             bool cas = op.Inst == Instruction.AtomicCompareAndSwap;
@@ -3173,7 +3182,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 _boundedAtomics.Add(atomic);
                 return $"dm_storage_{atomic}({buffer}, {index}, {bounds.Before}, {bounds.Total}, {operand})";
             }
-            string reduction = $"atomic_fetch_{atomic[..3]}_explicit(({space} atomic_{(signed ? "int" : "uint")}*)({target}), {operand}, memory_order_relaxed)";
+            string reduction = $"atomic_fetch_{FetchName(atomic)}_explicit(({space} atomic_{(signed ? "int" : "uint")}*)({target}), {operand}, memory_order_relaxed)";
             return signed ? $"as_type<uint>({reduction})" : reduction;
         }
 
