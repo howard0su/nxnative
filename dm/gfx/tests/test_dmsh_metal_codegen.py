@@ -934,6 +934,20 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
                         words[i] = 0
                     self.assertEqual(result, words)
 
+    def test_the_threadgroup_size_is_named_only_where_a_pipeline_can_refuse_it(self):
+        # dmsh_rewrite.max_threads' rule, on the IR: a threadgroup of up to 384 threads fits even a kernel that
+        # takes the most registers a thread can have, so the attribute would only change that kernel's code
+        # (Tears of the Kingdom: 257 kernels of 1 to 256 threads, whose pipelines allow 384 to 1,024 without it)
+        for local, named in (([32, 1, 1], False), ([384, 1, 1], False), ([7, 8, 8], True), ([32, 32, 1], True),
+                             ([8, 8, 8], True), ([64, 32, 1], False)):   # 512 as in issue #2425; past Metal's 1,024, no attribute either
+            threads = local[0] * local[1] * local[2]
+            with self.subTest(local=local), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                result = self.translate(root, 'metal', local=local)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / 'metal.metal').read_text()
+                self.assertEqual('[[max_total_threads_per_threadgroup(%d)]]' % threads in source, named)
+
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_swizzle_add_and_high_multiply_on_gpu(self):
         import metal_kernel

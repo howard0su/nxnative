@@ -56,8 +56,10 @@ built here, [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md), 28,6
    (17), `vs_pad` (33), `vs_viewport_mask` (34). A shape Direct misses falls back to nothing -
    the shader compiles and draws wrong - so each needs the missing shape in the generator plus
    the legacy fixture's cases. None of the four shows on this game's library.
-4. **`raw_noinline`** (26) and `max_threads` under 384 (25): measure on a real build before
-   porting; both may be SPIRV-Cross artifacts that Direct does not have.
+4. **`raw_noinline`** (26): measure on a real build before porting; it may be a SPIRV-Cross
+   artifact that Direct does not have. Its partner here, `max_threads` under 384 (25), is settled:
+   Direct leaves a kernel of 384 threads or fewer as it was, which is what rebuilding
+   [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md)'s 257 compute kernels shows.
 
 Nothing is open in `dmsh_atomic` (1), `float_add_msl` (6) or `dmsh_metalwa` (19): the reflection
 now refuses a 64-bit image atomic whose image slot carries another view, the float atomic add is
@@ -724,15 +726,21 @@ removed their subgroups.
   chooses registers without knowing the size the host will dispatch: Ocarina of Time's froxel
   light injection `9ed48d1011f1b48b` (8x8x8) took 128 registers, its 128x72x96 volumes stayed
   zero on M2s and the forest haze was gone (issue #2425).
-- **Direct:** the attribute is there but the rule is wider: the generator writes
-  `[[max_total_threads_per_threadgroup(threads)]]` for every compute shader
-  (`MetalGenerator.cs:728-732`), with no 384-thread floor. The legacy pass leaves small kernels
-  alone on purpose, because on `g13` / `g14` the attribute changes the code of kernels that
-  already fit (a 64-thread kernel's registers and spill go down a little).
-- **Verdict:** `done` for correctness - the dispatch always fits, which is the bug the pass
-  fixes. Open as performance: measure an M1 / M2 comparison of the small-kernel case (the
-  `<=384` group) before deciding whether Direct needs the floor; `test_dmsh_max_threads.py`'s
-  threshold cases (384, 1,024, a missing size) are the contract either way.
+- **Direct:** the generator names the size from the IR, and since chain `9feb19cefc7b` with the
+  same floor: `[[max_total_threads_per_threadgroup(threads)]]` only for
+  `384 < threads <= 1024` (`AlwaysFitsThreads` / `MaxThreadgroupThreads`, `MetalGenerator.cs`).
+  It used to name the size on every compute kernel, which recodes every kernel that already fits:
+  measured on this M1 (`applegpu_g13s`, Metal toolchain 32023.922) over all 257 compute kernels of
+  [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md), whose local sizes are 1, 32, 64
+  and 256. Without the attribute their pipelines allow 384 to 1,024 threads a threadgroup, every
+  one over its own size (89 kernels at 1,024, 19 in the 384 class), so no dispatch of this game is
+  ever refused, and every one of its kernels was changing code for nothing.
+- **Verdict:** `done`, with the floor. `test_dmsh_max_threads.py`'s threshold cases (384, 1,024, a
+  missing size) are the contract and `test_dmsh_metal_codegen.py`
+  `test_the_threadgroup_size_is_named_only_where_a_pipeline_can_refuse_it` the Direct case.
+  Rebuilt over those 257 kernels on the new chain, each loses exactly that line and its reflection
+  changes only in its chain fields. Whether the attribute would help or hurt a small kernel's time
+  is unmeasured: it is off the route either way, as the legacy pass left it.
 
 ### 26. `raw_noinline` - one copy of the raw-lookup search
 
@@ -1190,6 +1198,13 @@ What backs the Direct column above. Reproduce with the pinned tools
   Mario Kart World's scenery lists). None of them tests a game uniform word against a constant,
   the shape of `uniform_tests` (15), so that blow-up stays unmeasured on Direct rather than ruled
   out.
+- **Entry 25, on the game's own kernels.** Every one of the 257 compute kernels of the shipped
+  library names its local size: 10 of 1 thread, 204 of 32, 26 of 64 and 17 of 256, all at or under
+  the 384-thread floor. Compiled on this M1, the same 257 sources without the attribute get
+  pipelines allowing 384 to 1,024 threads a threadgroup (89 at 1,024, 19 in the 384 class), every
+  one over its own size: the correctness case never happens here, and the attribute only recodes
+  them. Retranslated on chain `9feb19cefc7b`, which puts the floor in the generator, all 257 lose
+  that line and nothing else in their MSL; their reflection differs only in its chain fields.
 - **Direct's own suite.** `DMSH_TEST_XLATE=dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate
   PYTHONPATH=dm/ios/tools:. python3 -m unittest dm.gfx.tests.test_dmsh_metal_codegen`: 61 tests,
   all pass in about two minutes. Two things the command above carries: the file has no `__main__`

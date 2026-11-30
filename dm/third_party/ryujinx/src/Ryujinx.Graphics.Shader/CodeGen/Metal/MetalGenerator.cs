@@ -13,6 +13,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 {
     sealed class MetalGenerator
     {
+        // A compute threadgroup of this many threads fits a pipeline that takes the most registers a thread can have
+        // (128) on every Apple GPU, so naming the size on the kernel changes its code for no reason below it
+        private const int AlwaysFitsThreads = 384;
+        private const int MaxThreadgroupThreads = 1024;   // Metal's limit for a compute threadgroup on every Apple GPU
         private readonly CodeGenParameters _parameters;
         private readonly IReadOnlyList<StructuredFunction> _functions;
         private readonly uint _integerInputs;
@@ -770,7 +774,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (Stage == ShaderStage.Compute)
             {
                 int threads = checked(def.ComputeLocalSizeX * def.ComputeLocalSizeY * def.ComputeLocalSizeZ);
-                output.AppendLine($"[[max_total_threads_per_threadgroup({threads})]]");
+                // The size goes on the kernel only where a threadgroup of it can be refused. On the GPUs without
+                // Dynamic Caching (applegpu_g13* / g14*: the M1, the M2 and their iPhone contemporaries) a pipeline
+                // allows fewer threads the more registers its kernel takes, down to 384 at the most a thread can
+                // have, so a bigger kernel must be fitted to its size. At or below 384 no register count refuses it
+                // and the attribute only changes the code of a kernel that already fits: measured on the 257 compute
+                // kernels of Tears of the Kingdom, every one of 1 to 256 threads, whose pipelines without the
+                // attribute allow 384 to 1,024 threads, all over their own size. Past Metal's limit the attribute
+                // would name a size no device allows (dmsh_rewrite.py max_threads, same rule).
+                if (threads > AlwaysFitsThreads && threads <= MaxThreadgroupThreads)
+                    output.AppendLine($"[[max_total_threads_per_threadgroup({threads})]]");
             }
             if (Stage == ShaderStage.Vertex && !_stageOutputs.ContainsKey("position")) throw Unsupported("vertex shader without position");
             string qualifier = Stage switch { ShaderStage.Vertex => "vertex", ShaderStage.Fragment => "fragment", _ => "kernel" };
