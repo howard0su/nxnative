@@ -4,17 +4,36 @@
 # Usage: dmsh_dryrun.py <Switch package dir> <route> <output dir> [limit]   Environment J=concurrency, DRYRUN_KEEP=1 keeps the work folder (its MSL is what to read for a failing shader)
 #   <route> = metal: the chain's Direct Metal route - the in-repo dmsh_xlate with backend=metal, then the Mac Metal compiler. No SPIR-V and no spirv-cross anywhere.
 #   <route> = spirv: the chain's other route - the same in-repo translator with its SPIR-V backend, the in-repo spirv-cross with dmsh_build.py's flags, then the same Mac compiler.
-#     Both routes build each job the way dmsh_build.py job_for builds it for an NVN2 (Switch 2) package: the Ampere stage and code area read from the control section
-#     (dmsh_ampere.py), its c1 segment and compute c[0] layout, early fragment tests, and a task / mesh stage sent as compute with its stage memory. So what refuses here is what
-#     that build refuses, and the two routes differ only in backend: what fails on one and not the other is the translator's doing, not the survey's.
-# Shaders are deduplicated and keyed as shader_split.py and the host key them (its key_ctl: the first 0x48 control bytes, with the shader's own id at +0x30 zeroed, then the code area), so a key
-# of dryrun.json is a key of the profile's tables. The control section alone does not separate them (Ocarina of Time's package: 42,847 records, 16,609 distinct control sections), so the older
+#     Both routes build each job the way dmsh_build.py job_for builds it: for an NVN2 (Switch 2) package from the Ampere fields of the control section (dmsh_ampere.py), its c1 segment and
+#     compute c[0] layout, early fragment tests, and a task / mesh stage sent as compute with its stage memory; for an NVN1 (Switch 1) package from the NVN driver's fields, the 0x30 code header,
+#     c1 between control +0x700 and +0x704, the compute header (magic 0x12345679, instructions at code +0x100), the pixel shader's early-fragment-test flag at +0x718 and the domain's
+#     tessellation mode at +0x738. Two NVN1 cases are reported instead of surveyed: a split Maxwell vertex program (VertexA / VertexB, control +0x748), which job_for merges in vertex_ab, and a
+#     vertex shader declaring transform feedback streams (+0x6dc), whose capture entry point no survey runs. So what refuses here is what that build refuses, and the two routes differ only in
+#     backend: what fails on one and not the other is the translator's doing, not the survey's.
+# Shaders are deduplicated and keyed as shader_split.py and the host key them (its key_ctl: an NVN2 section's first 0x48 control bytes with the shader's own id at +0x30 zeroed, an NVN1 section's
+# own length from +0x20 with the profile's shader_key_skip range zeroed, then the code area), so a key of dryrun.json is a key of the profile's tables. The control section alone does not separate them (Ocarina of Time's package: 42,847 records, 16,609 distinct control sections), so the older
 # control-only dedupe skipped 26,238 variants of that game; and the bytes past a section's own length are the next record's data, while the word at +0x30 differs between copies of one shader.
 # [limit] keeps the first N shaders of each package: how a new route gets its first look before the whole library runs.
 import os, re, sys, json, hashlib, subprocess, struct, tempfile, shutil, collections, concurrent.futures as cf
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dmsh_chain import SPIRV_CROSS, MAC_METAL, CROSS_MSL, XLATE_DIR
-import dmsh_ampere, dmsh_meshstage
+import dmsh_ampere, dmsh_meshstage, dmsh_tess
+KEY_SKIP = (0, 0)   # shader_split.py KEY_SKIP: the control range a profile's keys hash as zeros; the survey takes it when DM_GAME names a profile, and none without one
+if os.environ.get('DM_GAME'):
+    from dmsh_chain import load_game
+    _a, _b = load_game().get('shader_key_skip', '0+0').split('+')
+    KEY_SKIP = (int(_a, 0), int(_b, 0))
+
+def ctl_key(ctl):
+    """The control bytes of the key, as shader_split.py key_ctl takes them: an NVN2 section is 0x48 bytes long with +0x30 (the shader's own id, and the section length in BNSH) zeroed; an NVN1
+    section's own length is at +0x20, 0x880 for every section that does not say less (Super Mario 3D World + Bowser's Fury: 2,888 sections of 0x850), with the profile's skip range zeroed"""
+    if dmsh_ampere.is_nvn2(ctl): return ctl[:0x30] + bytes(4) + ctl[0x34:0x48]
+    if len(ctl) < 0x24: return None
+    n = struct.unpack_from('<I', ctl, 0x20)[0]
+    c = ctl[:n if 0x760 <= n < 0x880 else 0x880]
+    return c[:KEY_SKIP[0]] + bytes(KEY_SKIP[1]) + c[KEY_SKIP[0] + KEY_SKIP[1]:] if KEY_SKIP[1] and KEY_SKIP[0] + KEY_SKIP[1] <= len(c) else c
+
+NOTES = collections.Counter()   # what a job left out of the survey on purpose, counted per reason
 BATCH = 200   # shaders per dmsh_xlate call: the translator reports each shader of a batch, so a batch costs one process
 BRACKET = ['-fbracket-depth=1024']   # dmsh_build.py METAL_DEPTH
 XC = [*CROSS_MSL, '--msl-pad-fragment-output']   # dmsh_build.py XC: the legacy route's MSL, flag for flag
@@ -71,6 +90,34 @@ def translate(jobs, w):
     r = subprocess.run([XLATE, spec, w], capture_output=True, text=True)
     return {m.group(1): m.group(2)[:200] for m in (re.match(r'\[RED\] (\w+): (.*)', ln) for ln in r.stderr.splitlines()) if m}
 
+def nvn1_job(key, name, code, ctl, w, backend):
+    """The job for one package record, as dmsh_build.py job_for makes it for an NVN1 (Switch 1) package, for either backend (default queries, no shader_facts.tsv). The control section is the NVN
+    driver's own: c1 lies inside the code area between the offsets at +0x700 and +0x704, a pixel shader's early-fragment-test flag is at +0x718, transform-feedback stream strides at +0x6dc, a
+    split vertex program's two parts at +0x748 and a domain shader's tessellation mode at +0x738. Returns (job, None), else (None, why)."""
+    stage = name[:2]
+    if stage not in ('vs', 'hs', 'ds', 'gs', 'ps', 'cs'): return None, f'unknown stage {stage}'
+    if len(ctl) < 0x708: return None, f'control section is {len(ctl):#x} bytes: no c1 offsets at +0x700'
+    c1o, c1t = struct.unpack_from('<2I', ctl, 0x700)
+    if c1o > c1t or c1t > len(code): return None, f'control +0x700 / +0x704 put c1 at {c1o:#x}..{c1t:#x}, outside the {len(code):#x}-byte code area'
+    c1 = code[c1o:c1t]
+    if len(ctl) >= 0x760 and code[:4] == bytes.fromhex('78563412') and any(struct.unpack_from('<6I', ctl, 0x748)):
+        return None, 'a split Maxwell vertex program (VertexA and VertexB at control +0x748): job_for merges the two (dmsh_build.py vertex_ab), the survey does not'
+    if stage == 'vs' and any(struct.unpack_from('<4H', ctl, 0x6dc)):
+        NOTES['declares transform feedback (control +0x6dc): the survey runs no capture entry point'] += 1
+    if stage != 'cs': code = code[0x30:]   # the 0x30-byte header; the 0x50-byte SPH after it is the translator's to read (dmsh_build.py job_for)
+    elif code[:4] == bytes.fromhex('79563412'):
+        if len(code) < 0x100 or any(code[0x30:0x100]): return None, 'a compute code area with the 0x12345679 header and no zero padding up to the instructions at +0x100'
+        code = code[0x100:]
+    extra = {}
+    if stage == 'ps' and len(ctl) > 0x718 and ctl[0x718] and len(code) >= 0x50 and not struct.unpack_from('<I', code, 19 * 4)[0] & 2:
+        extra['early_fragment_tests'] = True   # dmsh_build.py early_fragment_tests: NVN1 holds the flag at control +0x718, and a shader whose SPH writes depth keeps the late test
+    if stage == 'ds' and (tm := dmsh_tess.control_mode(ctl)): extra['tess_mode'] = tm
+    cp = os.path.join(w, key + '.bin')
+    with open(cp, 'wb') as f:
+        f.write(code)
+    return {'key': key, 'stage': stage, 'code': cp, **({'backend': 'metal'} if backend == 'metal' else {}), 'tex': {}, 'img': {}, 'attr': {}, 'fout': {},
+            'c1': c1.hex(), 'debug': True, 'reduced': True, **extra}, None
+
 def cross_msl(key_w):
     """spirv-cross on one translated shader, as dmsh_build.py runs it (its XC flags)."""
     key, w = key_w
@@ -105,7 +152,11 @@ def main(dm_dir, route, out, limit=0):
                 continue
             csz = struct.unpack_from('<I', b, 0x28)[0]
             code, ctl = b[0x38:ci], b[ci:ci + csz]
-            key = hashlib.sha256(ctl[:0x30] + bytes(4) + ctl[0x34:0x48] + code).hexdigest()[:16]   # shader_split.py key_ctl of an NVN2 section (its NVN2_KEY_CTL is 0x48), which the host's keys_hash does the same way: the profile's shader_seen.tsv and cb_extent.tsv rows are found by this key
+            ck = ctl_key(ctl)   # shader_split.py key_ctl, which the host's keys_hash does the same way: the profile's shader_seen.tsv and cb_extent.tsv rows are found by this key
+            if ck is None:
+                res.append((hashlib.sha256(b).hexdigest()[:16], name, 'job', f'control section is {len(ctl):#x} bytes: too short to key'))
+                continue
+            key = hashlib.sha256(ck + code).hexdigest()[:16]
             if key in seen: continue
             seen.add(key)
             taken += 1
@@ -115,7 +166,7 @@ def main(dm_dir, route, out, limit=0):
     work = tempfile.mkdtemp(prefix='dryrun-', dir=out)
     job_of = {}
     for key, name, code, ctl in shaders:
-        j, why = nvn2_job(key, name, code, ctl, work, route)
+        j, why = (nvn2_job if dmsh_ampere.is_nvn2(ctl) else nvn1_job)(key, name, code, ctl, work, route)
         if why: res.append((key, name, 'job', why))
         else: job_of[key] = j
     refused, keys = set(), list(job_of)
@@ -149,6 +200,7 @@ def main(dm_dir, route, out, limit=0):
     levels = ('job', 'xlate', 'msl', 'metal')
     st = collections.Counter(r[2] for r in res)
     print(f'distinct shaders {len(res)}: ok {st["ok"]} ({st["ok"] / len(res):.1%})' + ''.join(f', {l} failed {st[l]}' for l in levels if st[l]))
+    for why, n in NOTES.most_common(): print(f'  left out of the survey: {n} shaders {why}')
     for lvl in levels:
         c = collections.Counter(r[3] for r in res if r[2] == lvl)
         if not c: continue
