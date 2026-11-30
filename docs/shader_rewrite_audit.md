@@ -27,7 +27,7 @@ audit and the rollout gate) and [the work plan](shader_work_plan.md).
 
 ## What to port, and in which order
 
-Of section B's 46 policies: 30 `done`, 7 `port` (one of them only once geometry lands), 2
+Of section B's 46 policies: 31 `done`, 6 `port` (one of them only once geometry lands), 2
 `partly`, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
 `done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
 C are 3 `done` and 2 `port`. The order below is what each unblocks on the only profile that
@@ -45,20 +45,21 @@ for which of them a shipped Direct library actually holds, see [Evidence](#evide
    on an affected OS the shader is wrong, not slow. Its other half, KK9 (a ballot before the only
    `break` of a loop), is now the generator's own: `FindSubgroupFunctions` and the guarded
    `LoopBreak` (`MetalGenerator.cs`), measured on `test_dmsh_metal_codegen.py`.
-3. **The `dmsh_atomic` 64-bit form** (1). Correct in both, so a correctness-only port would be
-   enough. `float_add_msl` (6) is the generator's own since: `FindFloatAtomicAdds` and
-   `FloatAtomicAdd` (`MetalGenerator.cs`) recognise the translator's retry loop and emit the
-   noinline float atomic instead, which also drops that loop's containment site.
-4. **`bit0_mask`** (3), **`uniform_tests`** (15). The first is a
+3. **`bit0_mask`** (3), **`uniform_tests`** (15). The first is a
    compiler defect (PRAGMATA's `LLVM ERROR: Failed to encode`) that the generator's own MSL can
    reach; the second is a compile-time blow-up (Switch Sports Resort's 42-switch pixel shader)
    whose exposure on Direct is unmeasured but whose shape the structurizer shares.
-5. **Coverage gaps where Direct does part of the job**: `gather_offsets` (7), `frag_z_snap`
+4. **Coverage gaps where Direct does part of the job**: `gather_offsets` (7), `frag_z_snap`
    (17), `vs_pad` (33), `vs_viewport_mask` (34). A shape Direct misses falls back to nothing -
    the shader compiles and draws wrong - so each needs the missing shape in the generator plus
    the legacy fixture's cases.
-6. **`raw_noinline`** (26) and `max_threads` under 384 (25): measure on a real build before
+5. **`raw_noinline`** (26) and `max_threads` under 384 (25): measure on a real build before
    porting; both may be SPIRV-Cross artifacts that Direct does not have.
+
+Nothing is open in `dmsh_atomic` (1) or `float_add_msl` (6): the reflection now refuses a 64-bit
+image atomic whose image slot carries another view, and the float atomic add is the generator's
+own (`FindFloatAtomicAdds` and `FloatAtomicAdd`, `MetalGenerator.cs`), which also drops that
+loop's containment site. The half-pair add and a threadgroup float word stay loops (entry 6).
 
 `done` rows still need the fixture, not the code: the legacy suite for each (the test named in
 its section) should be pointed at a Direct build of the same program, so a later generator
@@ -101,7 +102,7 @@ Stage-only and later ones follow the same table.
 
 | # | Policy | Where | Runs on | Direct | Verdict |
 |---|---|---|---|---|---|
-| 1 | `dmsh_atomic.check_msl` (guard + `wide_atomics`) | `dmsh_atomic.py:78,46` | every stage | typed | partly `port` |
+| 1 | `dmsh_atomic.check_msl` (guard + `wide_atomics`) | `dmsh_atomic.py:78,46` | every stage | typed | done |
 | 2 | `precise` | `dmsh_rewrite.py:14` | every stage | done | done |
 | 3 | `bit0_mask` | `dmsh_rewrite.py:52` | every stage | absent | `port` |
 | 4 | `select_guards` | `dmsh_rewrite.py:221` | every stage | done | done |
@@ -162,14 +163,29 @@ Stage-only and later ones follow the same table.
   nowhere, and a 3D image did not compile at all. The pair is the translator's own lowering of
   Ampere `SURED.D.2D.MAX.U64` (PRAGMATA's visibility buffer, 336 compute shaders) because
   SPIRV-Cross refuses 64-bit atomics; the merge is one `atomic_max` on a `texture2d<ulong>`.
-- **Direct:** the guard is meaningless (no SPIRV-Cross). The generator emits native texture
-  atomics itself (`MetalGenerator.cs:2719`, `_imageAtomics`, `_wideAtomicImages`) and reflects
-  each image's operation list into `res["metal"]["arguments"]`;
-  `test_dmsh_metal_codegen.py` `test_wide_image_min_max_use_one_bounded_native_reduction` and
-  `dm/gfx/tests/test_image_atomic_bounds.py` cover the bounded and wide forms.
-- **Verdict:** `done` for the native atomics. `port` the fail-closed half: Direct must reject a
-  64-bit image atomic whose image has any other access (the rewrite raised `ValueError` for
-  that), and a check that no image atomic silently falls back to a scratch buffer.
+- **Direct:** the guard is meaningless (no SPIRV-Cross), and no atomic of Direct's takes a
+  scratch buffer: the generator emits native texture atomics itself (`ImageAtomic`,
+  `_imageAtomics`, `_wideAtomicImages`) and reflects each image's operation list into
+  `res["metal"]["arguments"]`; `test_dmsh_metal_codegen.py`
+  `test_wide_image_min_max_use_one_bounded_native_reduction` and
+  `dm/gfx/tests/test_image_atomic_bounds.py` cover the bounded and wide forms. Measured with the
+  translator on the same handle, a bound 2D `SURED.MAX` and one whose handle sits in a register
+  (the image-pool form) both come out as `image.atomic_fetch_*` on the texture, so the
+  emulation the guard watches for cannot come back.
+  The wide form's fail-closed half needed a different place, because identity is not visible to
+  the generator: the translator names an image binding by the *instruction's* format, so
+  `SURED.MAX.U64` and a 32-bit `SURED` / `SUST` on one image slot become two bindings of that
+  image, `texture2d<ulong, access::read_write>` and `texture2d<uint, ...>`, and the host would
+  bind two views of different texel sizes for one image, the reduction landing where nothing
+  reads it. `dmsh_reflect.reflect` now refuses that, keyed on the binding's handle source
+  (`reg` / `off`), for the two image kinds whose binding carries it and only where one of the
+  views is the `ulong` atomic - a same-slot texture view or a buffer texture stays as it was.
+  The generator keeps its own rule for one binding: an ordinary access through a binding already
+  taken by a wide atomic throws (`ImageAtomic` and `Image`).
+- **Verdict:** done. Fixtures: `test_dmsh_reflect.py` `WideAtomicImageViews` (refused, and the
+  three shapes that must stay: the atomic alone, two 32-bit views, two slots) and
+  `test_dmsh_metal_codegen.py` `test_a_64_bit_image_atomic_another_instruction_reaches_is_refused`
+  (the Ampere pair through the translator, refused by the reflection in both orders).
 
 ### 2. `precise` — min / max / clamp with Maxwell's NaN results
 

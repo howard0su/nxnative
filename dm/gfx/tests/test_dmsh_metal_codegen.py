@@ -125,6 +125,32 @@ class MetalCodeGen(unittest.TestCase):
                                                       capture_output=True, text=True)
                             self.assertEqual(compiled.returncode, 0, compiled.stderr)
 
+    def test_a_64_bit_image_atomic_another_instruction_reaches_is_refused(self):
+        # dmsh_atomic.check_msl's fail-closed half (shader_rewrite_audit.md 1). The translator names an image binding by
+        # the instruction's own format, so SURED.MAX.U64 and a 32-bit SURED on the same image slot become two bindings,
+        # one the ulong atomic view: the host would bind two views of one image. The generator cannot see that (it sees
+        # two bindings), so the reflection refuses the shader, as wide_atomics does for one declaration.
+        import dmsh_reflect
+        from test_dmsh_ampere_mem import SURED_MAX_U64, mov
+
+        hi, lo = SURED_MAX_U64
+        sured_u32_max = (hi & ~(0xf << 9), lo)   # the size field (bits 73..76) back to U32, everything else the same
+        before = mov(0, 5) + mov(1, 2) + mov(2, 0xffffffff) + mov(3, 1)
+        wide, narrow = ampere.inst(*SURED_MAX_U64), ampere.inst(*sured_u32_max)
+        for order, ops in (('atomic first', (wide, narrow)), ('atomic last', (narrow, wide))):
+            with self.subTest(order=order), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                result = self.translate_code(root, 'metal', (ampere.EXIT,), header=before + b''.join(ops),
+                                             key='wide', nvn2_cs=[0, 0, 3, 0x40, 0])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / 'wide.metal').read_text()
+                self.assertIn('texture2d<ulong, access::read_write>', source)
+                self.assertIn('texture2d<uint, access::read_write>', source)
+                res = json.loads((root / 'wide.res.json').read_text())
+                with self.assertRaises(ValueError) as got:
+                    dmsh_reflect.reflect('wide', 'cs', '', res)
+                self.assertIn('64-bit image atomic', str(got.exception))
+
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_packed_half_fma_precision_on_gpu(self):
         import dmsh_chain

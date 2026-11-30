@@ -652,6 +652,20 @@ def reflect(key, stage, msl, res):
                 e['sbx'] = b['slot']
     if any('sbx' in e for e in binds) and not any(e['kind'] == abi.KIND_SBLEN for e in binds):
         raise ValueError(f'{key}: bounded storage buffers without their length table')
+    # A 64-bit image atomic (the translator's R32G32Uint form, dmsh_atomic.py wide_atomics and the Metal generator's
+    # dm_image_max64 / min64) is answered by binding that image slot as one RG32Uint texture with the shader-atomic
+    # usage. The translator names an image binding by the instruction's own format, so an instruction that reaches the
+    # same slot as 32 bits gives it a second binding of another format; the host would then bind two views of different
+    # texel sizes for one image, and the reduction would land where nothing reads it. Refuse the shader instead, as
+    # wide_atomics does when one declaration carries other accesses.
+    views = {}
+    for e in binds:
+        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO) and e.get('reg') is not None:
+            views.setdefault((e['kind'], e['reg'], e.get('off')), []).append(e)
+    for group in views.values():
+        if len(group) > 1 and any('<ulong' in e['msl_type'] for e in group):
+            raise ValueError(f"{key}: {' and '.join(e['msl_type'] for e in group)} on image slot {group[0]['msl_name']}: a 64-bit"
+                             ' image atomic needs that slot bound only as RG32Uint')
     return binds
 
 _GPTR_SITE = re.compile(r'translator: gptr site (\d+): c(\d+)\[(\d+)\] \+(\d+)$')

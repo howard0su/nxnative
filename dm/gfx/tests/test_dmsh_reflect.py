@@ -332,3 +332,37 @@ class DriverReads(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def image_bindings(*names):
+    """Direct reflection metadata for image bindings named as the translator names them (bank and word, then format)"""
+    res = {'metal': {'arguments': [dict(arg_id=i, binding=i, msl_name=nm, msl_type=ty, atomic='ulong' in ty or 'r32' in ty)
+                                   for i, (nm, ty) in enumerate(names)], 'entry': 'main0'}, 'sbufs': []}
+    return REFLECT('synthetic', 'cs', '', res)
+
+
+class WideAtomicImageViews(unittest.TestCase):
+    """One image slot reached both as a 64-bit atomic (R32G32Uint) and as another format: the translator names an image
+    binding by the instruction's format, so the two become two bindings, and the host would bind two views of one image
+    (dmsh_atomic.py wide_atomics refuses the same thing in the legacy text)"""
+
+    def test_a_64_bit_atomic_image_with_another_view_is_refused(self):
+        with self.assertRaises(ValueError) as got:
+            image_bindings(('cp_i_tcb_4A_rg32ui', 'texture2d<ulong, access::read_write>'),
+                           ('cp_i_tcb_4A_r32ui', 'texture2d<uint, access::read_write>'))
+        self.assertIn('64-bit image atomic', str(got.exception))
+
+    def test_a_64_bit_atomic_image_alone_is_kept(self):
+        got = image_bindings(('cp_i_tcb_4A_rg32ui', 'texture2d<ulong, access::read_write>'))
+        self.assertEqual([(b['kind'], b['msl_type'], b['atomic']) for b in got],
+                         [('img', 'texture2d<ulong, access::read_write>', True)])
+
+    def test_two_32_bit_views_of_one_slot_are_left_as_they_were(self):
+        got = image_bindings(('cp_i_tcb_4A_r32ui', 'texture2d<uint, access::read_write>'),
+                             ('cp_i_tcb_4A_r32ui_w', 'texture2d<uint, access::read_write>'))
+        self.assertEqual([b['kind'] for b in got], ['img', 'img'])
+
+    def test_64_bit_atomic_images_of_different_slots_are_kept(self):
+        got = image_bindings(('cp_i_tcb_4A_rg32ui', 'texture2d<ulong, access::read_write>'),
+                             ('cp_i_tcb_5A_rg32ui', 'texture2d<ulong, access::read_write>'))
+        self.assertEqual([b['kind'] for b in got], ['img', 'img'])
