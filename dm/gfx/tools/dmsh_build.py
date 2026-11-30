@@ -1151,7 +1151,9 @@ def finish_direct(key, w, j, c1, msl, lib):
     clone(msl, os.path.join(out, key + '_b.metal'))
     raster = {}
     if stage == 'vs':
-        raster = {'pos_attr': -1}
+        # The far-plane fact is the generator's (MetalGenerator, docs/shader_rewrite_audit.md C); the other vertex
+        # facts of the legacy raster_facts are still not proved on the typed IR, so they stay unprovable here.
+        raster = {'pos_attr': -1, **({'far': int(metal['far_plane'])} if metal['far_plane'] else {})}
     elif stage == 'ps':
         with open(j['code'], 'rb') as f: omap = ps_omap(f.read())
         colors = {int(f['attribute'][6:-1]): f['type'] for f in metal['outputs'] if f['attribute'].startswith('color(')}

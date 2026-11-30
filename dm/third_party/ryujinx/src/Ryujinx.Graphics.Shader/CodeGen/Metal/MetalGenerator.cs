@@ -78,6 +78,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly bool _writesViewportMask;
         private bool _privatePointSize;
         private bool _vertexViewportMask;
+        private bool _farPlane;
         private readonly HashSet<AstOperand> _viewportUniforms = new();
         private bool _writesDevice;
         private ShaderStage Stage => _parameters.Definitions.Stage;
@@ -244,6 +245,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             (int Location, int Components)[][] transformFeedback, bool outputRemap)
         {
             FindFloatAtomicAdds();
+            if (Stage == ShaderStage.Vertex)
+                _farPlane = StoresOneValueInPositionDepthAndW();
             if (Stage == ShaderStage.Compute && !_meshMemoryId.HasValue)
                 FindLoopSites();
             if (Stage != ShaderStage.Vertex) // Metal has no simd function in a vertex function, and a vertex stage answers subgroups one lane at a time
@@ -953,6 +956,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 EntryDiscard: Stage == ShaderStage.Vertex && _writesDevice ? "main0_discard" : null,
                 EntryGeometryCapture: captureVertex ? "main0_gs" : null,
                 EntryTransformFeedback: feedbackVertex ? "main0_tf" : null, ViewportMask: _vertexViewportMask,
+                FarPlane: _farPlane && !_vertexViewportMask,
                 TileFetch: tileFetch ? new(_tileReads.ToArray(), _otherTextureReads.Order(StringComparer.Ordinal).ToArray()) : null,
                 VertexPull: vertexPull, VertexShadows: vertexShadows);
             EmitEntry(reflection.Entry, remapDepth: reflection.EntryZeroDepth != null);
@@ -1242,6 +1246,91 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             AstOperand { Type: OperandType.Argument } arg => ($"a{arg.Value}", _function.GetArgumentType(arg.Value)),
             _ => throw Unsupported("assignment destination"),
         };
+
+        // A vertex program that stores one value into position's z and w puts every fragment of what it draws at the
+        // viewport's far value, which Apple's rasterizer fills up to one step short of it, so the host pins those draws
+        // with a constant depth bias and depth clamping (docs/reference/rendering.md, "Depth on the far plane";
+        // nvn_mtl.m draw reads the reflection's raster.far). The legacy route finds this in SPIRV-Cross's text
+        // (dmsh_reflect.py far_plane, docs/shader_rewrite_audit.md C); here it is proved on the structured AST: the
+        // last store of each of the two components of a program that cannot branch, both one constant word other than
+        // zero or one local written once. Direct stores position component by component only (StageIo refuses a
+        // whole-vector store of it), and the entry's own depth remap keeps z = w, so neither needs a special case; a
+        // component the program never stores keeps the entry's fill of 0, 0, 0, 1, which is not the far plane.
+        private bool StoresOneValueInPositionDepthAndW()
+        {
+            IAstNode depth = null, w = null;
+            foreach (IAstNode node in _functions[0].MainBlock)
+            {
+                if (node is AstBlock)
+                {
+                    return false;   // a store inside a branch is not the one that reaches the rasterizer
+                }
+                if (node is AstOperation { Inst: Instruction.Return })
+                {
+                    // What is stored by here is what draws: after a return nothing runs.
+                    return depth != null && w != null && SamePositionValue(depth, w);
+                }
+                if (node is not AstOperation { Inst: Instruction.Store, StorageKind: StorageKind.Output } store ||
+                    store.GetSource(0) is not AstOperand { Type: OperandType.Constant } io ||
+                    (IoVariable)io.Value != IoVariable.Position)
+                {
+                    continue;
+                }
+                if (store.SourcesCount != 3 || store.GetSource(1) is not AstOperand { Type: OperandType.Constant } component ||
+                    (uint)component.Value > 3)
+                {
+                    return false;   // not one fixed component: what it writes is not pinned
+                }
+                if (component.Value == 2) depth = store.GetSource(2);
+                else if (component.Value == 3) w = store.GetSource(2);
+            }
+            // A callee that writes position at all would put a store outside that order.
+            return !_functions.Skip(1).Any(function => WritesPosition(function.MainBlock)) && SamePositionValue(depth, w);
+        }
+
+        // That one value: the same constant word other than zero, one local written once, or the same read of one
+        // fixed uniform word. A uniform slot keeps its content through a draw and Direct takes no store to a game
+        // uniform, so reading one word twice gives one value. Anything else - two calls, a constant for one
+        // component and a register for the other - proves nothing about the two agreeing.
+        private static bool SamePositionValue(IAstNode depth, IAstNode w)
+        {
+            if (depth is AstOperand { Type: OperandType.Constant } first && w is AstOperand { Type: OperandType.Constant } second)
+            {
+                return first.Value == second.Value && first.Value != 0 && first.Value != unchecked((int)0x80000000);
+            }
+            if (depth is AstOperand one && w is AstOperand other)
+            {
+                return one == other && one.Type == OperandType.LocalVariable && one.Defs.Count == 1;
+            }
+            return SameUniformWord(depth, w);
+        }
+
+        private static bool SameUniformWord(IAstNode depth, IAstNode w) =>
+            UniformWordRead(depth) is int[] first && UniformWordRead(w) is int[] second && first.SequenceEqual(second);
+
+        // A constant-buffer load as (binding, row, component), or null when the read is not at fixed offsets.
+        private static int[] UniformWordRead(IAstNode node) =>
+            node is AstOperation { Inst: Instruction.Load, StorageKind: StorageKind.ConstantBuffer, SourcesCount: 4 } load &&
+            load.GetSource(1) is AstOperand { Type: OperandType.Constant, Value: 0 } &&
+            load.GetSource(0) is AstOperand { Type: OperandType.Constant } binding &&
+            load.GetSource(2) is AstOperand { Type: OperandType.Constant } row &&
+            load.GetSource(3) is AstOperand { Type: OperandType.Constant } lane
+                ? new[] { binding.Value, row.Value, lane.Value } : null;
+
+        private static IEnumerable<IAstNode> Statements(AstBlock block)
+        {
+            foreach (IAstNode node in block)
+            {
+                yield return node;
+                if (node is AstBlock nested)
+                    foreach (IAstNode inner in Statements(nested))
+                        yield return inner;
+            }
+        }
+
+        private static bool WritesPosition(AstBlock block) =>
+            Statements(block).Any(node => node is AstOperation { Inst: Instruction.Store, StorageKind: StorageKind.Output } store &&
+                store.GetSource(0) is AstOperand { Type: OperandType.Constant, Value: (int)IoVariable.Position });
 
         // The translator writes a float atomic add as a retry loop (InstEmitMemory.cs EmitAtomicAddF32): read the word, add in
         // float32 and swap the sum back until the word was unchanged, because neither SPIR-V as the chain uses it nor Metal's

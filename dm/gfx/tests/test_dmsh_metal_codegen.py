@@ -1394,6 +1394,46 @@ kernel void probe(device uint* out [[buffer(0)]]) {
                         for sdk in ('macosx', 'iphoneos'):
                             compile_lib(text, root, f'{name}_{sdk}', sdk)
 
+    def test_a_vertex_shader_that_stores_one_value_in_position_depth_and_w_is_marked_far_plane(self):
+        # Such a draw puts every fragment at the viewport's far value, which Apple's rasterizer fills one step short
+        # of, so the host pins it with a depth bias and depth clamping (docs/reference/rendering.md, "Depth on the
+        # far plane"; raster.far, nvn_refl.m). MetalGenerator proves it on the structured AST.
+        header = struct.pack('<32I', 0x000c444a, *([0] * 31))
+        half, one = 0x3f000000, 0x3f800000
+
+        def mov(value, reg):  # MOV Rreg, immediate
+            return (0x000fc20000000fff, value << 32 | reg << 16 | 0x7802)
+
+        def store(component, reg, predicated=False):  # AST position[component] <- Rreg
+            word = 0x7322 | 255 << 24 | reg << 32 | (0x70 + 4 * component) << 40
+            return (0x000fe20000000000, word & ~(0xf << 12) if predicated else word)
+
+        def uniform(reg, row):  # LDCI Rreg, [RZ.64 + c3][row].w
+            return (0x000fe20000000f00, 0x7a02 | reg << 16 | row * 16 << 38 | 3 << 54)
+
+        xy = (store(0, 0), store(1, 0))
+        cases = (
+            ('one constant', True, (mov(half, 0), *xy, store(2, 0), store(3, 0))),
+            ('two registers holding that constant', True,
+             (mov(half, 0), mov(half, 1), *xy, mov(half, 0), mov(half, 1), store(2, 0), store(3, 1))),
+            ('one uniform word', True, (uniform(0, 1), *xy, uniform(0, 1), store(2, 0), uniform(0, 1), store(3, 0))),
+            ('zero', False, (mov(0, 0), *xy, store(2, 0), store(3, 0))),
+            ('a different constant for each', False, (mov(half, 0), mov(one, 1), *xy, store(2, 0), store(3, 1))),
+            ('a uniform word and a constant', False, (uniform(0, 1), mov(one, 1), *xy, store(2, 0), store(3, 1))),
+            ('two uniform words', False, (uniform(0, 1), uniform(1, 2), *xy, store(2, 0), store(3, 1))),
+            ('w under a predicate', False, (mov(half, 0), *xy, store(2, 0), store(3, 0, True))),
+            ('no store of w', False, (mov(half, 0), *xy, store(2, 0))),
+        )
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for name, marked, instructions in cases:
+                with self.subTest(case=name):
+                    result = self.translate_code(root, 'metal', (*instructions, ampere.EXIT), header=header, stage='vs', key=name)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    metal = json.loads((root / f'{name}.res.json').read_text())['metal']
+                    self.assertIs(metal['far_plane'], marked)
+                    self.assertIn('ctx.stageOut.position[3] =', (root / f'{name}.metal').read_text())
+
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_vertex_transform_feedback_writes_interleaved_streams(self):
         header = struct.pack('<32I', 0x000c444a, *([0] * 31))

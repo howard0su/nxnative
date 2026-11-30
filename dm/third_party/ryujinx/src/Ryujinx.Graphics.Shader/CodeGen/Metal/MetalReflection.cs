@@ -32,7 +32,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         bool ViewportMask = false,
         MetalTileFetch TileFetch = null,
         bool VertexPull = false,
-        MetalVertexShadow[] VertexShadows = null);
+        MetalVertexShadow[] VertexShadows = null,
+        bool FarPlane = false);
 
     public sealed record MetalDriverRead(int[] Vec4Offsets, bool Dynamic);
 }

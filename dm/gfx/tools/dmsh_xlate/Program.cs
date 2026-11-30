@@ -331,7 +331,7 @@ static partial class SwshXlate
                     {
                         ["entry"] = metal.Entry, ["entry_z"] = metal.EntryZeroDepth, ["entry_u"] = metal.EntryTyped,
                         ["blend_fixup"] = metal.BlendFixup,
-                        ["may_discard"] = metal.MayDiscard,
+                        ["may_discard"] = metal.MayDiscard, ["far_plane"] = metal.FarPlane,
                         ["fixed_uniform_bytes"] = fixedUniformBytes,
                         ["tg_spill"] = metal.ThreadgroupSpillBytes,
                         ["entry_alpha"] = metal.EntryAlpha,
