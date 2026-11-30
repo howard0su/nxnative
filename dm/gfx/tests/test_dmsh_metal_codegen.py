@@ -615,6 +615,43 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
                 for builtin in builtins:
                     self.assertIn(f'{builtin}(', source)
 
+    def test_a_loop_break_after_a_ballot_waits_for_the_lanes_the_branch_left(self):
+        # dmsh_metalwa's KK9 (shader_rewrite_audit.md 19): Apple's GPU back end lets a ballot before the only break of a
+        # loop see the lanes the branch left out. test_dmsh_control_flow.py's warp-aggregated atomic (PRAGMATA
+        # 607ceeefb9478700) is the shape: the lanes whose key matches the leader's branch out, reduce as one cohort, break.
+        from test_dmsh_control_flow import WORK, EXIT, SIZE, PT, bits
+
+        def gbra(at, to, pred=PT):   # the game's encoding: bit 15 negates the predicate
+            hi, lo = bits((0, 12, 0x947), (12, 4, pred), (34, 48, (to - at - 1) * SIZE // 4), (87, 3, PT))
+            return hi | 0x000fea0000000000, lo
+
+        voteu = (0x000fe400038e0000, 0x0000000000047886)   # VOTEU.ALL UR4
+        iadd = (0x000fc80007ffe0ff, 0x000000010c0c7810)    # IADD3 R12, R12, 1, RZ
+        guard = 'if ((ulong)simd_active_threads_mask()) break;'
+        shapes = (('ballot', (voteu, (0x000fe20008000f00, 0x00000004000c7c02)), guard), ('plain', (iadd, iadd), 'break;'))
+        for how, target, expected in shapes:
+            with self.subTest(target=how), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                program = [(0x000e260000002100, 0x00000000000d7919), voteu,
+                           (0x001fda0003f0507f, 0x000000ff0d00720c), gbra(3, 9, pred=8), iadd,
+                           (0x000fda0003f06270, 0x000001000c00780c), gbra(6, 1, pred=8), WORK,
+                           gbra(8, 9 + len(target)), *target, WORK, EXIT]
+                result = self.translate_code(root, 'metal', program, shared=0x1000)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / 'metal.metal').read_text()
+                loop = source[source.index('do'):source.index('while')]
+                self.assertIn(expected, loop)
+                self.assertEqual(guard in loop, how == 'ballot', loop)
+                if how == 'ballot':
+                    self.assertIn('simd_ballot(', loop)
+                    self.assertEqual(loop.count('break;'), 1, loop)   # the guard is what that one break became
+                if sys.platform == 'darwin' and shutil.which('xcrun'):
+                    import dmsh_chain
+
+                    compiled = subprocess.run([*dmsh_chain.MAC_METAL, str(root / 'metal.metal'),
+                                               '-o', str(root / 'out.air')], capture_output=True, text=True)
+                    self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
     def test_subgroup_helpers_are_out_of_line_only_for_mesh(self):
         from test_dmsh_control_flow import branch
 

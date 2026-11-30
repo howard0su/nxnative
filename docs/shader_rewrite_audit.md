@@ -27,7 +27,7 @@ audit and the rollout gate) and [the work plan](shader_work_plan.md).
 
 ## What to port, and in which order
 
-Of section B's 46 policies: 29 `done`, 9 `port` (one of them only once geometry lands), 1
+Of section B's 46 policies: 29 `done`, 8 `port` (one of them only once geometry lands), 2
 `partly`, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
 `done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
 C are 3 `done` and 2 `port`. The order below is what each unblocks on the only profile that
@@ -39,10 +39,11 @@ runs Direct today, Wonder (`dm/games/010015100B514000`, the title brought up on 
    facts, `first_store` and `early_read_only` have no typed answer at all, and the host keys its
    PSO cache, its uniform copies and its compute dispatch on them. Blocking for a game, not for a
    fixture.
-2. **`dmsh_metalwa` KK3 and KK9** (19). The Metal compiler mis-schedules a ballot used as a
-   function constant or a loop bound; Direct emits the bare `simd_*` call with no guard, so on
-   an affected part the shader is wrong, not slow. Measured: no Direct output carries either
-   guard ([Evidence](#evidence)).
+2. **`dmsh_metalwa` KK3** (19). The Metal compiler mis-schedules a ballot used as a function
+   constant; Direct still emits the bare `simd_ballot`, with no function-constant alternative, so
+   on an affected OS the shader is wrong, not slow. Its other half, KK9 (a ballot before the only
+   `break` of a loop), is now the generator's own: `FindSubgroupFunctions` and the guarded
+   `LoopBreak` (`MetalGenerator.cs`), measured on `test_dmsh_metal_codegen.py`.
 3. **`float_add_msl`** (6) and the `dmsh_atomic` 64-bit form (1). Correct in both, so a
    correctness-only port would be enough; the Ocarina of Time numbers and the AGX3 "cannot
    select" crash make the fast form worth having in the generator.
@@ -116,7 +117,7 @@ Stage-only and later ones follow the same table.
 | 16 | `per_vertex` | `dmsh_rewrite.py:20` | pixel | done | done |
 | 17 | `frag_z_snap` | `dmsh_rewrite.py:904` | pixel | done, narrower | `port` (coverage) |
 | 18 | `blend_zero` | `dmsh_rewrite.py:1008` | pixel | done | done |
-| 19 | `dmsh_metalwa` KK3, KK9 | `dmsh_metalwa.py:183` | not `vs` / `ds` | absent | `port` |
+| 19 | `dmsh_metalwa` KK3, KK9 | `dmsh_metalwa.py:183` | not `vs` / `ds` | KK9 in the generator | 19b done, 19a `port` |
 | 20 | `dmsh_tess.hull`, `domain` | `dmsh_tess.py:257,323` | hull, domain | refused | `moot` |
 | 21 | `dmsh_meshstage.to_stage` | `dmsh_meshstage.py:228` | task / mesh | `direct_stage` | done, check |
 | 22 | `first_store` | `dmsh_rewrite.py:610` | compute | absent | `host` |
@@ -540,19 +541,23 @@ removed their subgroups.
   Every loop `break` (never a `switch` break) in a function that reaches a subgroup operation,
   directly or through a callee, becomes
   `if ((ulong)simd_active_threads_mask()) break;`. Written unconditionally, no function constant.
-- **Direct:** measured gap. The generator emits `simd_ballot` directly
-  (`MetalGenerator.cs:1930`), with no function-constant alternative and no guard on a loop break
-  after a ballot; `finish_direct` never calls `dmsh_metalwa`, and the text rules would not match
+  Done in the generator: `FindSubgroupFunctions` takes that closure over the structured IR (a body
+  with a `Ballot`, `Shuffle*`, `Vote*` or `SubgroupBarrier`, plus every caller of such a function),
+  and `Statement`'s `LoopBreak` emits the guarded form in those functions, not in a vertex stage,
+  which answers subgroups one lane at a time and has no simd function to guard.
+- **Direct:** the KK9 half is now the generator's. For KK3 the gap stands: the generator emits `simd_ballot` directly
+  (`MetalGenerator.cs:1930`), with no function-constant alternative; `finish_direct` never calls `dmsh_metalwa`, and the text rules would not match
   Direct MSL anyway (`functions()` walks SPIRV-Cross's one-line signatures and column-0 braces).
   The generator's `_subgroupFunctions` set is the nearest thing: it marks those functions
   `__attribute__((noinline))` only for mesh (`MetalGenerator.cs:1189`) and passes the shuffle
   value by `thread const&` through nested mesh calls (`MetalGenerator.cs:1181-1187`), which is
   the #2825 half, not KK3 or KK9.
-- **Verdict:** `port` both, in the generator: emit the KK3 lowering behind the same function
-  constant (the host and `pso_offline.py` already know the key), and the KK9 guard on a loop
-  break in a subgroup function, both found on the structured IR rather than on text. Until then
-  Direct takes the two compiler bugs silently. `test_dmsh_metalwa.py`'s shapes and
-  `test_dmsh_subgroup.py` / `t_subgroup` are the fixtures to carry over.
+- **Verdict:** 19b done. `port` 19a: emit the KK3 lowering behind the same function constant (the
+  host and `pso_offline.py` already know the key), on the structured IR rather than on text.
+  `test_dmsh_metal_codegen.py` `test_a_loop_break_after_a_ballot_waits_for_the_lanes_the_branch_left`
+  is KK9's Direct fixture (PRAGMATA's warp-aggregated atomic, both with and without the ballot);
+  `test_dmsh_metalwa.py`'s shapes and `test_dmsh_subgroup.py` / `t_subgroup` stay the ones to carry
+  for KK3.
 
 ### 20. `dmsh_tess.hull` and `dmsh_tess.domain` - tessellation as a kernel and a vertex function
 
@@ -1037,11 +1042,13 @@ What backs the Direct column above. Reproduce with the pinned tools
   `float_add_msl` recognises and, when applied, turns into `dm_atomic_add_f32`) and
   `dm_storage_cas` in a retry loop in the Direct MSL (entry 6); `SIMD Ballot` / `VOTE` /
   `ACTIVEMASK` / `MATCH_ANY` / `REDUX` give plain `simd_ballot` / `simd_any` / `simd_all` /
-  `simd_shuffle` in the Direct MSL with no function-constant alternative and no loop-break guard
-  (entry 19). The Direct MSL holds no `volatile` uniform read (entry 15) and no
-  `const device` storage buffer (entry 12).
+  `simd_shuffle` in the Direct MSL. Measured there (chain `2adf08816745`), neither the KK3
+  function-constant alternative nor the KK9 loop-break guard was present (entry 19); the KK9
+  guard is emitted now, the KK3 form is not, and `volatile` uniform reads (entry 15) are still
+  absent. The same probe found no `const device` storage buffer (entry 12), which the generator
+  now emits.
 - **Direct's own suite.** `DMSH_TEST_XLATE=dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate
-  PYTHONPATH=dm/ios/tools:. python3 -m unittest dm.gfx.tests.test_dmsh_metal_codegen`: 51 tests,
+  PYTHONPATH=dm/ios/tools:. python3 -m unittest dm.gfx.tests.test_dmsh_metal_codegen`: 53 tests,
   all pass in about two minutes. Two things the command above carries: the file has no `__main__`
   block, so it only runs through `unittest`, and one test
   (`test_fragment_ldtram_reads_all_three_vertices_at_the_linked_location`) imports `ios_metal`,

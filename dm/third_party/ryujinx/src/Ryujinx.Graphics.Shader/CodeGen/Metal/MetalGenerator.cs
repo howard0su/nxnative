@@ -42,6 +42,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly SortedSet<string> _vertexBuiltins = new(StringComparer.Ordinal);
         private StringBuilder _body;
         private StructuredFunction _function;
+        private readonly HashSet<StructuredFunction> _subgroupReach = new();
         private readonly HashSet<StructuredFunction> _subgroupFunctions = new();
         private readonly Dictionary<AstBlock, MetalLoopSite> _loopSites = new();
         private readonly HashSet<int> _barrierFunctions = new();
@@ -242,6 +243,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         {
             if (Stage == ShaderStage.Compute && !_meshMemoryId.HasValue)
                 FindLoopSites();
+            if (Stage != ShaderStage.Vertex) // Metal has no simd function in a vertex function, and a vertex stage answers subgroups one lane at a time
+                FindSubgroupFunctions();
             string[] bodies = _functions.Select(EmitBody).ToArray();
             int sharedBytes = _shared.Where(m => !_meshMemoryId.HasValue || m.Key != _meshPayloadId)
                 .Sum(m => SharedBytes(m.Value));
@@ -1229,6 +1232,41 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _ => throw Unsupported("assignment destination"),
         };
 
+        private void FindSubgroupFunctions()
+        {
+            // A function that reaches a subgroup operation, itself or through a callee: the Metal GPU compiler lets a
+            // ballot before the only break of its loop see lanes the branch left out (KosmicKrisp 9, unrepaired by Apple).
+            bool Subgroup(IAstNode node, bool followCalls) => node switch
+            {
+                AstBlock block => Subgroup(block.Condition, followCalls) || block.Any(n => Subgroup(n, followCalls)),
+                AstAssignment assignment => Subgroup(assignment.Source, followCalls),
+                AstOperation op => IsSubgroupOperation(op) ||
+                    (followCalls && op.Inst == Instruction.Call && CallReachesSubgroup(op)) ||
+                    Enumerable.Range(0, op.SourcesCount).Any(i => Subgroup(op.GetSource(i), followCalls)),
+                _ => false,
+            };
+            for (int i = 0; i < _functions.Count; i++)
+                if (Subgroup(_functions[i].MainBlock, false)) _subgroupReach.Add(_functions[i]);
+            bool changed;
+            do
+            {
+                changed = false;
+                for (int i = 0; i < _functions.Count; i++)
+                    if (!_subgroupReach.Contains(_functions[i]) && Subgroup(_functions[i].MainBlock, true))
+                        changed |= _subgroupReach.Add(_functions[i]);
+            } while (changed);
+
+            bool CallReachesSubgroup(AstOperation op)
+            {
+                if (op.SourcesCount == 0 || op.GetSource(0) is not AstOperand { Type: OperandType.Constant } target) return false;
+                return target.Value >= 0 && target.Value < _functions.Count && _subgroupReach.Contains(_functions[(int)target.Value]);
+            }
+        }
+
+        private static bool IsSubgroupOperation(AstOperation op) => (op.Inst & Instruction.Mask) is Instruction.Ballot or
+            Instruction.Shuffle or Instruction.ShuffleDown or Instruction.ShuffleUp or Instruction.ShuffleXor or
+            Instruction.VoteAll or Instruction.VoteAny or Instruction.VoteAllEqual or Instruction.SubgroupBarrier;
+
         private void FindLoopSites()
         {
             bool HasBarrier(IAstNode node, bool followCalls) => node switch
@@ -1699,7 +1737,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     Line(depth, $"{ImageAtomic((AstTextureOperation)op).Item1};");
                     break;
                 case Instruction.LoopBreak:
-                    Line(depth, "break;");
+                    // Always true, and it gives the break the convergent exit Apple's back end loses for a ballot before it (KosmicKrisp 9).
+                    Line(depth, _subgroupReach.Contains(_function) ? "if ((ulong)simd_active_threads_mask()) break;" : "break;");
                     break;
                 case Instruction.LoopContinue:
                     Line(depth, "continue;");
