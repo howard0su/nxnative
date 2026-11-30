@@ -5,6 +5,9 @@
 # and inputs stamp (shader_lib.py table_head). dmsh_build.py runs it after each full build.
 # An index is proven when interval arithmetic over the whole expression, following each variable's definition, gives 0 <= index and 16 * (index + 1) <= that span (_m0 is float4[4096]).
 # Literals, & K, % K, >> K, min, max, clamp and casts bound a value; inputs, buffer reads and anything not understood are unbounded. Every stage's c1 counts (vp_, fp_, cp_, gp_ ...).
+# Direct Metal (metal_direct) has no such text to read, so it answers typed: the generator reports the bytes each uniform binding is read through
+# in its reflection's metal.fixed_uniform_bytes (-1: an index it cannot pin to a constant), the same answer cb_extent.py takes for the uniform copies.
+# A shader whose every c1 binding is read inside the span is bounded; one read at a dynamic index keeps the whole shader its dedicated bank.
 # The first version followed only the last variable of an index and took any mask, min or clamp it met as proof: `_1 + (_2 & 3u)` with _1 read from an input passed,
 # masks wider than the data passed, and compute shaders (cp_c1) were never checked.
 import hashlib
@@ -319,11 +322,23 @@ def text_of(data):   # what romfs.open(path, encoding="utf-8") reads: UTF-8, uni
     return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def c1_span(metadata):   # the span a packed c1 gets: its data rounded up to 256 bytes, then the host's 256-byte zero gap
+    return (len(metadata.get("c1") or "") // 2 + 255) // 256 * 256 + 256
+
+
 def c1_span_of(data):   # c1_span on the reflection's bytes (None: missing)
     if data is None: return None
-    try: length = len(json.loads(text_of(data)).get("c1") or "") // 2
+    try: return c1_span(json.loads(text_of(data)))
     except ValueError: return None
-    return (length + 255) // 256 * 256 + 256
+
+
+def proven_direct(metadata):   # whether every c1 read of a Direct Metal shader stays inside its packed span
+    fixed = metadata.get("metal", {}).get("fixed_uniform_bytes") or {}
+    for binding in metadata.get("bindings") or []:
+        if binding.get("kind") != "c1": continue
+        bytes_read = fixed.get(binding.get("msl_name"), -1)
+        if not isinstance(bytes_read, int) or bytes_read < 0 or bytes_read > c1_span(metadata): return False
+    return True
 
 
 def unproven_in(source, reflection):   # whether one of the shader's c1 reads is not proven bounded: its MSL, its reflection json's bytes
@@ -331,7 +346,7 @@ def unproven_in(source, reflection):   # whether one of the shader's c1 reads is
         try: metadata = json.loads(text_of(reflection))
         except ValueError: metadata = {}
         if 'metal' in metadata:
-            return any(b['kind'] == 'c1' for b in metadata['bindings'])
+            return not proven_direct(metadata)
     accesses = set(ACCESS.findall(source))
     if not accesses: return False
     definitions, span = Definitions(source), c1_span_of(reflection)

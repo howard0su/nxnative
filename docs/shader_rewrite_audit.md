@@ -30,14 +30,15 @@ audit and the rollout gate) and [the work plan](shader_work_plan.md).
 Of section B's 46 policies: 28 `done`, 10 `port` (one of them only once geometry lands), 1
 `partly`, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
 `done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
-C are 2 `done` and 3 `port`. The order below is what each unblocks on the only profile that
+C are 3 `done` and 2 `port`. The order below is what each unblocks on the only profile that
 runs Direct today, Wonder (`dm/games/010015100B514000`, the title brought up on the backend):
 
-1. **The host-facing reads** - `raster_facts`, the `c1` guard, `cb_extent`, `first_store`,
-   `early_read_only` (section C, and entry 22). The bindings and the driver-segment reads are
-   already typed; the vertex raster facts, the `c1` / `cb` extent tables, `first_store` and
-   `early_read_only` have no typed answer at all, and the host keys its PSO cache, its uniform
-   copies and its compute dispatch on them. Blocking for a game, not for a fixture.
+1. **The host-facing reads** - `raster_facts`, `first_store`, `early_read_only` (section C, and
+   entry 22). The bindings, the driver-segment reads and the `c1` / `cb` extent tables are typed
+   (`fixed_uniform_bytes`, which `cb_extent.py` and `c1_guard.py` both read); the vertex raster
+   facts, `first_store` and `early_read_only` have no typed answer at all, and the host keys its
+   PSO cache, its uniform copies and its compute dispatch on them. Blocking for a game, not for a
+   fixture.
 2. **`dmsh_metalwa` KK3 and KK9** (19). The Metal compiler mis-schedules a ballot used as a
    function constant or a loop bound; Direct emits the bare `simd_*` call with no guard, so on
    an affected part the shader is wrong, not slow. Measured: no Direct output carries either
@@ -1008,7 +1009,7 @@ silently costs the host an optimisation rather than failing the build.
 | `dmsh_reflect.pool_early_variant` (`'standard'` / `'read_only'`) | `dmsh_reflect.py:408`, used at `dmsh_build.py:1030`, reported as `entry_early` and `early_read_only` (`dmsh_build.py:1079-1081`) | the host picks the `[[early_fragment_tests]]` entry per draw state and keys the PSO cache on it (`nvn_mtl.m:9135-9140,14090-14102`) | `poolEarly` is computed in the generator (`MetalGenerator.cs:750-752`) but is narrower: it requires `!_mayDiscard`, so a fragment shader that discards - the case the legacy `'read_only'` variant exists for - gets no `main0_early`, and `early_read_only` is never reported (`dmsh_build.py:1181`) | `port`: emit the entry for a discarding shader that writes nothing else, and report the read-only flag; see [the texture-pool entry](reference/shaders.md) for why the host needs the test at all |
 | `dmsh_reflect.reflect` (bindings, kinds, registers), `attributes`, `drv_reads`, `index_range`, `unfillable`, `gptr_sites`, the handle-name decoders | `dmsh_reflect.py:523,22,712,674,729,653,106-176` | the whole replay ABI: which argument is which NVN resource, which driver-segment words the shader reads, the raw memory-pool sites | `reflect` is called with an empty source for Direct (`dmsh_build.py:1104`) and reads `res["metal"]["arguments"]` (binding, `msl_name`, `atomic`, `table_element`, `pool_kind`, `texture_depth`, `border_bit`); driver reads come from `driver_reads`, with `unfillable(..., nvn2=…)` | done. Keep `test_dmsh_reflect.py`'s cases on the typed path, and keep the unresolved-binding refusal (`dmsh_build.py:1105-1108`) |
 | `first_store`'s metadata | see entry 22 | a pre-dispatch write instead of an invocation | absent | `port` |
-| The `c1_full.tsv` and `cb_extent.tsv` writers | `c1_guard.py:23` (`\b[a-z]+_c1\)\._m0\[index\]`) and `cb_extent.py:48,71-75` (`(*spvDescriptorSet0.<name>)._m0[…]`), run by `dmsh_build.py:1573` after every full build | how the host sizes each shader's c1 span (`nvn_mtl.m c1_store`) and how much of a uniform binding it copies (`cb_ext`, `ubp_get`), plus which storage slots the shader never writes (`sbw_note`): Breath of the Wild's 64 KiB block updated 221 times a frame is copied 544 bytes because of this table | both patterns are SPIRV-Cross's spelling. Direct's uniform reads are `ctx.resources->cp_c27[0].x` and its storage reads `ctx.resources->cp_s0[i]`, so on a Direct build the two tools prove nothing and the tables come out empty rather than wrong | `port`: read the uniform extents from the typed `fixed_uniform_bytes` and the reflection's binding list, or add the Direct read shape to the two tools. Until then a Direct profile loses the c1 bank sizing and the uniform-extent copies |
+| The `c1_full.tsv` and `cb_extent.tsv` writers | `c1_guard.py:23` (`\b[a-z]+_c1\)\._m0\[index\]`) and `cb_extent.py:48,71-75` (`(*spvDescriptorSet0.<name>)._m0[…]`), run by `dmsh_build.py:1573` after every full build | how the host sizes each shader's c1 span (`nvn_mtl.m c1_store`) and how much of a uniform binding it copies (`cb_ext`, `ubp_get`), plus which storage slots the shader never writes (`sbw_note`): Breath of the Wild's 64 KiB block updated 221 times a frame is copied 544 bytes because of this table | the two read shapes are never parsed. Both answers come from the reflection: `cb_extent.py` takes the uniform extents and the unwritten storage slots from `metal.fixed_uniform_bytes` and the binding list's `reg` / `rw`, and `c1_guard.py` proves the c1 span the same way (`proven_direct`: the binding's extent against `c1_span`, the c1 data rounded up to 256 bytes plus the host's 256-byte zero gap), keeping the guard for a binding whose extent is `-1` (an index the generator cannot pin to a constant) or missing, or past the span | done, since 2026-11-30: `test_table_scans.py` `test_direct_c1_is_packed_when_codegen_bounds_its_reads`; measured on [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md), where the Direct build had guarded 16,824 of its 28,669 shaders (each an exclusive 64 KiB: 1,103 MB) and now guards 89 (the whole library packs into 8.6 MB) |
 
 ## Evidence
 

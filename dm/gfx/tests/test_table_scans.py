@@ -57,6 +57,18 @@ class Scans(unittest.TestCase):
         reflection['bindings'] = []
         self.assertFalse(c1_guard.unproven_in(source, json.dumps(reflection).encode()))
 
+    def test_direct_c1_is_packed_when_codegen_bounds_its_reads(self):
+        def direct(extents, names=('fp_c1',), data=256):   # a Direct reflection: the generator's read extents, its c1 bytes
+            return json.dumps({'c1': '00' * data, 'metal': {'fixed_uniform_bytes': extents},
+                               'bindings': [{'kind': dmsh_abi.KIND_C1, 'msl_name': name} for name in names]}).encode()
+        self.assertFalse(c1_guard.unproven_in('', direct({'fp_c1': 128})))   # 8 words of a 256-byte c1: inside the packed span
+        self.assertFalse(c1_guard.unproven_in('', direct({'fp_c1': 512})))   # the span itself (data + the 256-byte gap) still fits
+        self.assertTrue(c1_guard.unproven_in('', direct({'fp_c1': 528})))    # one word past the gap: reads there are not known to be 0
+        self.assertTrue(c1_guard.unproven_in('', direct({'fp_c1': -1})))     # an index the generator cannot pin to a constant
+        self.assertTrue(c1_guard.unproven_in('', direct({})))                # no answer at all
+        self.assertFalse(c1_guard.unproven_in('', direct({'fp_c1': 16, 'vp_c3': -1})))   # another binding's dynamic read is not c1's
+        self.assertTrue(c1_guard.unproven_in('', direct({'fp_c1': 16, 'cp_c1': -1}, names=('fp_c1', 'cp_c1'))))
+
     def test_direct_storage_write_is_not_classified_as_read_only(self):
         source = b'ctx.resources->fp_s0[row] = value;'
         reflection = {'metal': {}, 'bindings': [{'kind': dmsh_abi.KIND_SBUF, 'reg': 0, 'msl_name': 'fp_s0'}]}
