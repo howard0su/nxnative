@@ -5,8 +5,13 @@ an early return or a uniform coefficient; a sample at gl_FragCoord.xy [/ render 
 position, scale or uniform; the readable-tile version main0_f compiles for the Mac and the iPhone, beside the other entry points calling main0's body (main0_d, a compile unit's), with
 only the body rewritten and main0 without function constants. With --fixture <dir>, writes t_feedback.m's tile-read shaders: fb_vs.metal, fb_fs.metal, the readable-tile library
 fedcba9876543210_bf.metallib (main0_f, cut from the shader's compile as the build cuts it) and facts.json (the vertex shader's screen varyings and the fragment shader's calls), the
-pixel-position shader fb_pos.metal with fedcba9876543211_bf.metallib and pos.json, and the output-mapping-only fedcba9876543212_bf.metallib with om.json"""
-import json, os, pathlib, subprocess, sys, tempfile, unittest
+pixel-position shader fb_pos.metal with fedcba9876543211_bf.metallib and pos.json, and the output-mapping-only fedcba9876543212_bf.metallib with om.json.
+With the offline translator (DMSH_TEST_XLATE), the same two proofs on the Direct route, where no text is read:
+ScreenLocations names the vertex program's outputs that carry the screen position, and TileProjective marks a pixel
+sample at an interpolated output over its own w (Tears of the Kingdom's decal pixel shader 7d1b1cac266f08f2); a store
+under a predicate, an unproven scale, a flipped y, another w, the two axes at different outputs and a flat varying are
+refused."""
+import json, os, pathlib, struct, subprocess, sys, tempfile, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'tools'))
 import dmsh_abi, dmsh_fetch, dmsh_rewrite, dmsh_side, pso_offline
 
@@ -540,6 +545,36 @@ def direct_remap(root, requested):
         res['metal'], dmsh_reflect.reflect('metal', 'ps', '', res))
 
 
+def direct_screen(root, instructions):
+    from test_dmsh_ampere_alu import EXIT, waiting
+    from test_dmsh_metal_codegen import MetalCodeGen
+
+    run = MetalCodeGen.translate_code(root, 'metal', tuple(map(waiting, (*instructions, EXIT))),
+                                      header=struct.pack('<32I', 0x000c444a, *([0] * 31)), stage='vs',
+                                      attr={'0': 'float'})
+    if run.returncode:
+        raise RuntimeError(run.stdout + run.stderr)
+    return json.loads((root / 'metal.res.json').read_text())['metal'].get('screen_locations')
+
+
+def direct_projective(root, instructions, imap6=0xaa, imap7=0xaa):
+    from test_dmsh_ampere_alu import EXIT, waiting
+    from test_dmsh_metal_codegen import MetalCodeGen
+    from test_dmsh_nvn2_buffers import PS_SPH
+    import dmsh_reflect
+
+    # The SPH's Imap byte holds one location's four PixelImap codes: 0xaa perspective, 0x55 flat.
+    words = list(struct.unpack('<32I', PS_SPH))
+    words[7] = imap6 << 16 | imap7 << 24
+    run = MetalCodeGen.translate_code(root, 'metal', tuple(map(waiting, (*instructions, EXIT))),
+                                      header=struct.pack('<32I', *words), stage='ps', stage_bank=29)
+    if run.returncode:
+        raise RuntimeError(run.stdout + run.stderr)
+    res = json.loads((root / 'metal.res.json').read_text())
+    return (root / 'metal.metal').read_text(), dmsh_reflect.direct_tile_fetch(
+        res['metal'], dmsh_reflect.reflect('metal', 'ps', '', res))
+
+
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'needs offline translator')
 class DirectPixelPosition(unittest.TestCase):
     def test_requested_output_remap_without_tile_samples(self):
@@ -574,6 +609,103 @@ class DirectPixelPosition(unittest.TestCase):
                     self.assertEqual(fetch['calls'],
                                      [{'fc': 0, 'tex_reg': 0, 'frag_pos': [[0, 6, 0], [0, 6, 1]]}])
                     self.assertEqual(fetch['mixed_regs'], [0] if mixed else [])
+
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'needs offline translator')
+class DirectScreenVaryings(unittest.TestCase):
+    # The vertex program that stores clip position and an output whose x, y and w are (P.x + P.w) * 0.5, (P.w - P.y)
+    # * 0.5 and P.w, for P what the entry stores into position: that output carries the vertex's screen position, and
+    # its location goes to the reflection as raster.screen (MetalGenerator ScreenLocations, the typed-IR twin of
+    # screen_varyings). Attribute 0's four words stand for P: the proof reads what the entry stores, not where it came from.
+    def test_the_output_that_carries_the_screen_position(self):
+        def ald(reg, offset):       # ALT Rreg, [RZ.64 + attribute offset]
+            return 0x000fe20000000000, 0x7321 | reg << 16 | 255 << 24 | offset << 40
+
+        def mov(value, reg):        # MOV Rreg, immediate
+            return 0x000fc20000000fff, value << 32 | reg << 16 | 0x7802
+
+        def fadd(dst, a, b):        # FADD Rdst, Ra, Rb
+            return 0x000fe20000400000, 0x7221 | dst << 16 | a << 24 | b << 32
+
+        def fmul(dst, a, b):        # FMUL Rdst, Ra, Rb
+            return 0x000fe20000400000, 0x7220 | dst << 16 | a << 24 | b << 32
+
+        def store(component, reg, location=-1, predicated=False):   # AST position[c] / out[location][c] <- Rreg
+            offset = 0x70 + 4 * component if location < 0 else 0x080 + 16 * location + 4 * component
+            word = 0x7322 | 255 << 24 | reg << 32 | offset << 40
+            return (0x000fe20000000000, word & ~(0xf << 12) if predicated else word)
+
+        half, neg_half, one = 0x3f000000, 0xbf000000, 0x3f800000
+        position = (ald(20, 0x080), ald(21, 0x084), ald(22, 0x088), ald(23, 0x08c),
+                    store(0, 20), store(1, 21), store(2, 22), store(3, 23))
+        form = (mov(half, 2), mov(neg_half, 3), fadd(24, 20, 23), fmul(24, 24, 2),
+                fmul(26, 21, 3), fmul(27, 23, 2), fadd(28, 27, 26))
+        out = (store(0, 24, 6), store(1, 28, 6), store(3, 23, 6))
+        cases = (
+            ('the screen form', [6], position + form + out),
+            ('the same form at two locations', [4, 6],
+             position + form + out + (store(0, 24, 4), store(1, 28, 4), store(3, 23, 4))),
+            ('no half scale', [], position + (mov(half, 2), mov(neg_half, 3), fadd(24, 20, 23),
+                                              fmul(26, 21, 3), fmul(27, 23, 2), fadd(28, 27, 26)) + out),
+            ('y added to w, not subtracted from it', [],
+             position + (mov(half, 2), fadd(24, 20, 23), fmul(24, 24, 2), fmul(26, 21, 2),
+                          fmul(27, 23, 2), fadd(28, 27, 26)) + out),
+            ('w a constant', [], position + form + (store(0, 24, 6), store(1, 28, 6), mov(one, 30), store(3, 30, 6))),
+            ('the w store predicated', [], position + form + (store(0, 24, 6), store(1, 28, 6), store(3, 23, 6, True))),
+            ('position stored under a predicate', [], position[:7] + (store(3, 23, predicated=True),) + form + out),
+            ('position w written twice', [], position + (ald(23, 0x08c),) + form + out),
+            ('no varying output', [], position),
+        )
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            for name, want, instructions in cases:
+                with self.subTest(case=name):
+                    self.assertEqual(direct_screen(root, instructions), want)
+
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'needs offline translator')
+class DirectProjectiveSample(unittest.TestCase):
+    # A pixel sample at out.m6.xy / out.m6.w reads the render-target tile of this pixel, where the vertex program
+    # proved by DirectScreenVaryings wrote that screen position and the input is interpolated with the same w
+    # (MetalGenerator TileProjective; the tile read's varying_locn, docs/reference/rendering.md "Same-pass feedback
+    # read from the tile"). The quotient needs no FDIV: MUFU.RCP's 1.0f / w times x is what the game writes.
+    def test_the_sample_at_an_interpolated_output_over_its_w(self):
+        def ald(reg, offset):       # ALT Rreg, [RZ.64 + attribute offset]
+            return 0x000fe20000000000, 0x7321 | reg << 16 | 255 << 24 | offset << 40
+
+        def rcp(dst, src):          # MUFU.RCP Rdst, Rsrc: 1.0f / src
+            return 0x000fe20000001000, 0x7308 | dst << 16 | src << 32
+
+        def fmul(dst, a, b):        # FMUL Rdst, Ra, Rb
+            return 0x000fe20000400000, 0x7220 | dst << 16 | a << 24 | b << 32
+
+        tex = (0x000fe20000000000 | 0xff | 15 << 8 | 7 << 17, 0x7b60 | 2 << 24 | 8 << 40 | 2 << 54 | 1 << 61)
+        x, y, w = ald(2, 0x0e0), ald(3, 0x0e4), ald(4, 0x0ec)      # out.m6.x, .y and .w
+        over_w = (x, y, w, rcp(5, 4), fmul(2, 2, 5), fmul(3, 3, 5), tex)
+        cases = (
+            ('xy over w', True, {}, over_w),
+            ('the reciprocal on the other side', True, {},
+             (x, y, w, rcp(5, 4), fmul(2, 5, 2), fmul(3, 5, 3), tex)),
+            ('the axes at different outputs', False, {},
+             (x, ald(3, 0x0f4), w, rcp(5, 4), fmul(2, 2, 5), fmul(3, 3, 5), tex)),
+            ('w of another output', False, {},
+             (x, y, ald(6, 0x0fc), rcp(5, 6), fmul(2, 2, 5), fmul(3, 3, 5), tex)),
+            ('no reciprocal', False, {}, (x, y, w, fmul(2, 2, 3), fmul(3, 3, 4), tex)),
+            ('a flat varying', False, {'imap6': 0x55, 'imap7': 0x55}, over_w),
+        )
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            for name, tile_read, kwargs, instructions in cases:
+                with self.subTest(case=name):
+                    source, fetch = direct_projective(root, instructions, **kwargs)
+                    self.assertEqual('ctx.tile->colors[ctx.tile->fx[0]]' in source, tile_read)
+                    self.assertEqual('main0_f(' in source, tile_read)
+                    if not tile_read:
+                        self.assertIsNone(fetch)
+                        continue
+                    self.assertEqual(fetch['calls'], [{'fc': 0, 'tex_reg': 0, 'varying_locn': 6, 'proj': 1}])
+                    self.assertEqual(fetch['mixed_regs'], [])
+                    self.assertEqual([o['color'] for o in fetch['outputs']], [0])
 
 
 def fixture_direct(out):

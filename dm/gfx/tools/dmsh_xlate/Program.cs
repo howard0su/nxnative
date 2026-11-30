@@ -332,6 +332,7 @@ static partial class SwshXlate
                         ["entry"] = metal.Entry, ["entry_z"] = metal.EntryZeroDepth, ["entry_u"] = metal.EntryTyped,
                         ["blend_fixup"] = metal.BlendFixup,
                         ["may_discard"] = metal.MayDiscard, ["far_plane"] = metal.FarPlane,
+                        ["screen_locations"] = new JsonArray((metal.ScreenLocations ?? []).Select(l => (JsonNode)JsonValue.Create(l)).ToArray()),
                         ["fixed_uniform_bytes"] = fixedUniformBytes,
                         ["tg_spill"] = metal.ThreadgroupSpillBytes,
                         ["entry_alpha"] = metal.EntryAlpha,
@@ -365,11 +366,13 @@ static partial class SwshXlate
                         }).ToArray()),
                         ["tile_fetch"] = metal.TileFetch is { } tile ? new JsonObject
                         {
-                            ["samples"] = new JsonArray(tile.Samples.Select(s => (JsonNode)new JsonObject
+                            ["samples"] = new JsonArray(tile.Samples.Select(s =>
                             {
-                                ["texture"] = s.Texture,
-                                ["frag_pos"] = new JsonArray(new JsonArray(s.X.Select(i => (JsonNode)JsonValue.Create(i)).ToArray()),
-                                    new JsonArray(s.Y.Select(i => (JsonNode)JsonValue.Create(i)).ToArray())),
+                                var sample = new JsonObject { ["texture"] = s.Texture };
+                                if (s.Locn >= 0) sample["locn"] = s.Locn;
+                                else sample["frag_pos"] = new JsonArray(new JsonArray(s.X.Select(i => (JsonNode)JsonValue.Create(i)).ToArray()),
+                                    new JsonArray(s.Y.Select(i => (JsonNode)JsonValue.Create(i)).ToArray()));
+                                return (JsonNode)sample;
                             }).ToArray()),
                             ["mixed_textures"] = new JsonArray(tile.MixedTextures.Select(s => (JsonNode)JsonValue.Create(s)).ToArray()),
                         } : null,

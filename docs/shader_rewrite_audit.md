@@ -27,49 +27,36 @@ audit and the rollout gate) and [the work plan](shader_work_plan.md).
 
 ## What to port, and in which order
 
-Of section B's 46 policies: 32 `done`, 2 `port` (one of them only once geometry lands), 5
+Of section B's 46 policies: 33 `done`, 2 `port` (one of them only once geometry lands), 4
 `port` for coverage only, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
 `done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
-C are 3 `done`, 1 `port` and 1 `partly`. `metal_direct` is the default of every profile
+C are 4 `done` and 1 `port`. `metal_direct` is the default of every profile
 (`dmsh_chain.py` `metal_direct`, 2026-11-30), so a row below reaches every game's libraries
 rather than one; the reach figures quoted below are measured on the largest Direct library
 built here, [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md), 28,669 shaders
 ([Evidence](#evidence)):
 
-1. **The readable-tile version `<key>_bf`** (42) is where a loss is measured. Direct emits it for
-   one coordinate form, a sample at this pixel's position times a uniform (`TileCoordinate`); a
-   sample whose coordinate comes from an interpolated output, or from one divided by its own `w`
-   (projective), takes no tile read. Of 2,210 of this game's pixel shaders built both ways, the
-   legacy fold finds a rewriteable sample in 1,430 (928 at interpolated outputs only, 424 at
-   interpolated outputs and projectively, 67 projectively only, 11 at this pixel's position) and
-   Direct's generator in 11 - exactly those 11. The host proves a tile read for the
-   pixel-position and projective forms only (`nvn_mtl.m fb_tile_plan`: `fpos_proof`,
-   `scr_proof`), so what to port is the projective form: the generator's sample classifier and its
-   typed fetch table, with the vertex side of that proof, the clip → screen varyings of section C
-   (146 of the 1,000 sampled vertex shaders hold one).
-2. **The host-facing reads the host still reads** - the clip → screen varyings (section C) and
-   `first_store` (entry 22). The bindings, the driver-segment reads and the `c1` / `cb` extent
-   tables are typed (`fixed_uniform_bytes`, which `cb_extent.py` and `c1_guard.py` both read),
-   and the pool early depth entry is the generator's own since (`EntryEarly` / `EarlyReadOnly`).
-   The other vertex facts of `raster_facts` - `pos_attr`, `pos_w`, `uv_from_attr`, `uv_affine` -
-   answer proofs the host no longer runs: the full-coverage first-draw load elision and the
-   interpolated-output tile-addressing proof went with the tile memory mode (2026-11-15,
-   `first_draw_covers`), and `nvn_refl.m` still fills fields nothing reads; the legacy route
-   proved `pos_attr` for none of the 1,000 sampled vertex shaders. `first_store` is live and
-   unported, and none of this game's 257 compute shaders has the store its pattern names, so it
-   stays measured on the games it was found on (Splatoon Raiders, Mario Kart World). The
-   far-plane half of `raster_facts` is the generator's own since (`far`): it puts a depth bias and
-   depth clamping behind those draws, so it changes pixels, not only time.
-3. **`uniform_tests`** (15): a compile-time blow-up (Switch Sports Resort's 42-switch pixel
+1. **`first_store`'s metadata** (entry 22, section C), the one host-facing read left. The
+   bindings, the driver-segment reads and the `c1` / `cb` extent tables are typed
+   (`fixed_uniform_bytes`, which `cb_extent.py` and `c1_guard.py` both read), and the pool early
+   depth entry, the far-plane fact (`far`) and the clip → screen varyings of the projective tile
+   read (`screen`, chain `c9af2799eea0`) are the generator's own. The other vertex facts of
+   `raster_facts` - `pos_attr`, `pos_w`, `uv_from_attr`, `uv_affine` - answer proofs the host no
+   longer runs: the full-coverage first-draw load elision and the interpolated-output
+   tile-addressing proof went with the tile memory mode (2026-11-15, `first_draw_covers`), and
+   `nvn_refl.m` still fills fields nothing reads; the legacy route proved `pos_attr` for none of
+   the 1,000 sampled vertex shaders. `first_store` is live and unported, and none of this game's
+   257 compute shaders has the store its pattern names, so it stays measured on the games it was
+   found on (Splatoon Raiders, Mario Kart World).
+2. **`uniform_tests`** (15): a compile-time blow-up (Switch Sports Resort's 42-switch pixel
    shader) whose exposure on Direct is unmeasured but whose shape the structurizer shares; none of
    this game's compute shaders tests a game uniform word against a constant. Its partner in the
    old list, `bit0_mask` (3), is the generator's own since (`TestedBitMask`).
-4. **Coverage gaps where Direct does part of the job**: `gather_offsets` (7), `frag_z_snap`
+3. **Coverage gaps where Direct does part of the job**: `gather_offsets` (7), `frag_z_snap`
    (17), `vs_pad` (33), `vs_viewport_mask` (34). A shape Direct misses falls back to nothing -
    the shader compiles and draws wrong - so each needs the missing shape in the generator plus
-   the legacy fixture's cases. None of the four shows on this game's library, which is why they
-   come after the tile read.
-5. **`raw_noinline`** (26) and `max_threads` under 384 (25): measure on a real build before
+   the legacy fixture's cases. None of the four shows on this game's library.
+4. **`raw_noinline`** (26) and `max_threads` under 384 (25): measure on a real build before
    porting; both may be SPIRV-Cross artifacts that Direct does not have.
 
 Nothing is open in `dmsh_atomic` (1), `float_add_msl` (6) or `dmsh_metalwa` (19): the reflection
@@ -165,7 +152,7 @@ Stage-only and later ones follow the same table.
 | 39 | side entry points `dmsh_alpha.entry`, `dmsh_logic.entry`, `dmsh_side.entry` / `calling` / `shared_body` / `unit` / `vs_unit` | `dmsh_alpha.py:55`, `dmsh_logic.py:80`, `dmsh_side.py` | pixel, vertex | done in the generator | done, one mechanism open |
 | 40 | `dmsh_vin.variant` (shadow inputs) | `dmsh_vin.py:13` | vertex | done | done |
 | 41 | `dmsh_pull.variant` (pulled vertex inputs) | `dmsh_pull.py:126` | vertex | done | done |
-| 42 | `dmsh_fetch.fold` (readable-tile `main0_f`) | `dmsh_fetch.py:188` | pixel | one coordinate form | `port` (coverage) |
+| 42 | `dmsh_fetch.fold` (readable-tile `main0_f`) | `dmsh_fetch.py:188` | pixel, vertex | the two forms the host proves | done |
 | 43 | `dmsh_side.cut` (cut entry points out of one metallib) | `dmsh_side.py:244` | vertex, pixel | still used | keep |
 | 44 | `dmsh_geometry.capture`, `reader`, `lean`, `topology_pointer`, `capture_input` | `dmsh_geometry.py:80,39,228,177,199` | geometry | refused | `moot` |
 | 45 | `dmsh_mesh.compose` (passthrough geometry as a mesh shader) | `dmsh_mesh.py:82` | vertex + geometry pairs | not built (`dmsh_build.py:1513`) | `moot` |
@@ -1026,23 +1013,32 @@ removed their subgroups.
   fetch plan (`dmsh_build.py:1111,1186`). One coordinate form is recognized: `TileCoordinate`
   (`MetalGenerator.cs:2780`) matches a coordinate that is this pixel's position (`gl_FragCoord.x`
   / `.y`, over the support buffer's render scale) times one word of a game uniform `fp_cN`, which
-  is the host's pixel-position sample (`fc_fpos`, `fpos_proof`). A sample at an interpolated output
-  (the fold's `varying_locn`) or at one divided by its own `w` (its `proj`) is not a tile read: it
-  goes to `_otherTextureReads` and the variant is not made for it. The substitution itself is
-  form-free (`ctx.tile->fx[i] >= 0 ? ctx.tile->colors[…]`, `MetalGenerator.cs:3143`), so the port
-  is the classifier, the typed record and the fetch table, not the Metal source.
-- **Verdict:** `port` (coverage), and the row with a measured loss: over 2,210 of [Tears of the
-  Kingdom](../dm/games/0100F2C0115B6000/README.md)'s pixel shaders built both ways, the fold finds
-  a rewriteable sample in 1,430 (928 at interpolated outputs only, 424 at interpolated outputs and
-  projectively, 67 projectively only, 11 at this pixel's position) and the generator in 11. The
-  host proves a tile read for the pixel-position and projective forms only - `fb_tile_plan` asks
-  `fpos_proof` or `scr_proof` for every sample of a pass attachment and refuses a sample that
-  answers neither, the interpolated-output proof having gone with the tile memory mode
-  (2026-11-15) - so the projective form is the one to add, and it needs its vertex side:
-  `raster.screen` (section C) is what gives `scr_locn`, which `scr_proof` requires. 67 of the
-  sampled shaders hold projective samples only, about 3 % of the stage, which is the lower bound
-  for the port. The tile path also wants a scalar, non-shadow, non-lod sample, so each shape the
-  fold accepts takes its case in `test_dmsh_fetch.py` run Direct.
+  is the host's pixel-position sample (`fc_fpos`, `fpos_proof`). `TileProjective` adds the other
+  form the host proves (`MetalGenerator.cs`, chain `c9af2799eea0`): `X[axis] / X.w` as a quotient
+  or as a product with `1 / X.w`, both axes at the same interpolated output, refused when that
+  input is not interpolated with the `w` it divides by (`ImapTypes[locn]`). The vertex side of the
+  proof is `ScreenLocations`, on the same IR and in the shape of the far-plane proof: the entry's
+  last top-level store of the output's x, y and w is `(P.x + P.w) * 0.5`, `(P.w - P.y) * 0.5` and
+  `P.w` of what it stores into clip position, read through locals written once at the top level,
+  with no store of position or of that component in a branch or a callee; it is reported as
+  `raster.screen`, which `nvn_refl.m` already reads into `scr_locn`. `MetalTileSample` carries
+  `locn` where it carried `X` / `Y`, and `direct_tile_fetch` writes the fold's `proj` rows, so the
+  host is unchanged. The substitution itself stays form-free
+  (`ctx.tile->fx[i] >= 0 ? ctx.tile->colors[…]`). The fold's third form, a sample at a plain
+  interpolated output, is not emitted: `fb_tile_plan` proves no such read since the
+  interpolated-output tile-addressing proof went with the tile memory mode (2026-11-15).
+- **Verdict:** done for the two forms the host proves, and this was the row with a measured loss:
+  over 2,210 of [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md)'s pixel shaders
+  built both ways, the fold found a rewriteable sample in 1,430 (424 at interpolated outputs and
+  projectively, 67 projectively only, 11 at this pixel's position, 928 at an interpolated output
+  only) and the generator in 11 - the same 11 - with the game's first shrine at about 15 fps from
+  about 284 snapshots a frame (#737). Its library of chain `c9af2799eea0` carries a tile read in 3,467
+  of its 28,669 shaders where chain `a45831fa28c2` had 66 (`_bf` 66 → 3,256, `raster.screen` on
+  2,388 of its 14,766 vertex shaders, locations 0-7), with 25,257 of its MSL sources byte-identical
+  to that library's and the 3,412 that differ changed only by their tile read. The remaining
+  coverage gap is the plain-interpolated-output samples, 928 of that slice, one of them
+  `9a5e3335514e4cbb`, named in #737 and still snapshotted - the host answers those with a snapshot
+  either way.
 
 ### 43. `dmsh_side.cut` - entry points out of one metallib
 
@@ -1105,7 +1101,7 @@ silently costs the host an optimisation rather than failing the build.
 
 | Analysis | Where | Host use | Direct | Verdict |
 |---|---|---|---|---|
-| `dmsh_reflect.raster_facts` (vertex `pos_attr`, `pos_w`, `uv_from_attr`, `uv_affine`), `far_plane`, `dmsh_fetch.screen_varyings` | `dmsh_reflect.py:56,40`, `dmsh_fetch.py:178`, at `dmsh_build.py:1076` | far-plane depth clamping (`nvn_refl.m:211`), the clip → screen varying proof of a projective sample's tile read (`nvn_mtl.m scr_proof`, `fb_tile_plan`), and, until 2026-11-15, the full-coverage first-draw load elision and the interpolated-output tile-addressing proof (`first_draw_covers`, removed with the tile memory mode) | `far_plane` is the generator's own since: `StoresOneValueInPositionDepthAndW` (`MetalGenerator.cs`) proves on the structured AST that the last stores of position z and w are one value - one constant word other than zero, one local written once, or the same fixed uniform word - in a program that cannot branch or return early, and `finish_direct` reports it as `raster.far`. Measured on [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md): 47 of its 14,766 Direct vertex shaders. The pixel-side facts are typed (entry, discard, `sample_mask`, the colour classes, `omap` read from the SPH as ever). What is missing is `screen`: `finish_direct` writes `raster = {'pos_attr': -1}` and no `screen` key (`dmsh_build.py:1155`), so `scr_locn` is empty and no projective sample is ever proven (entry 42). `pos_attr`, `pos_w`, `uv_from_attr` and `uv_affine` answer the proofs that were removed: `nvn_refl.m` still parses them into fields nothing reads, and a legacy build of a 1,000-vertex-shader sample of this game proved `pos_attr` for none of them | `partly`; `port` the clip → screen varyings, the one live vertex fact left: prove on the structured IR that an interpolated output is (x + w) / 2, (w − y) / 2, ·, w of gl_Position in every entry point, and report the same `screen` key (146 of the sampled 1,000 vertex shaders hold one). The other four need no port; their host fields are dead and go with the next pass over `nvn_refl.h` |
+| `dmsh_reflect.raster_facts` (vertex `pos_attr`, `pos_w`, `uv_from_attr`, `uv_affine`), `far_plane`, `dmsh_fetch.screen_varyings` | `dmsh_reflect.py:56,40`, `dmsh_fetch.py:178`, at `dmsh_build.py:1076` | far-plane depth clamping (`nvn_refl.m:211`), the clip → screen varying proof of a projective sample's tile read (`nvn_mtl.m scr_proof`, `fb_tile_plan`), and, until 2026-11-15, the full-coverage first-draw load elision and the interpolated-output tile-addressing proof (`first_draw_covers`, removed with the tile memory mode) | `far_plane` is the generator's own since: `StoresOneValueInPositionDepthAndW` (`MetalGenerator.cs`) proves on the structured AST that the last stores of position z and w are one value - one constant word other than zero, one local written once, or the same fixed uniform word - in a program that cannot branch or return early, and `finish_direct` reports it as `raster.far`. Measured on [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md): 47 of its 14,766 Direct vertex shaders. The pixel-side facts are typed (entry, discard, `sample_mask`, the colour classes, `omap` read from the SPH as ever). Since chain `c9af2799eea0` `ScreenLocations` proves the same fact on the structured IR and `finish_direct` reports it as `raster.screen`, which gives the projective tile read of entry 42 its `scr_locn`. `pos_attr`, `pos_w`, `uv_from_attr` and `uv_affine` answer the proofs that were removed: `nvn_refl.m` still parses them into fields nothing reads, and a legacy build of a 1,000-vertex-shader sample of this game proved `pos_attr` for none of them | done for the live facts (`far` on 47 and `screen` on 2,388 of its 14,766 Direct vertex shaders). The other four need no port; their host fields are dead and go with the next pass over `nvn_refl.h` |
 | `dmsh_reflect.pool_early_variant` (`'standard'` / `'read_only'`) | `dmsh_reflect.py:408`, used at `dmsh_build.py:1030`, reported as `entry_early` and `early_read_only` (`dmsh_build.py:1079-1081`) | the host picks the `[[early_fragment_tests]]` entry per draw state and keys the PSO cache on it (`nvn_mtl.m:9135-9140,14090-14102`) | `poolEarly` is the generator's own (`MetalGenerator.cs`): a fragment shader that reads the texture pool, holds no guest device write (storage store, image store or atomic) and outputs no depth or coverage gets `main0_early`, reported as `entry_early`. A shader that may discard now takes the entry too, and the generator marks it: `EarlyReadOnly`, reported as `early_read_only`, which is the host's gate for a read-only depth compare (`nvn_mtl.m:14090-14093`). The typed proof is narrower than the legacy text match in one way and wider in another - it also refuses a shader whose stage outputs coverage, and it allows a device pointer the shader never writes, which the legacy `\bdevice\b` test refused | done, since 2026-11-30: `test_dmsh_metal_codegen.py` `test_fragment_pool_marks_preserve_early_depth_only_without_guest_side_effects` (both forms, one decoded pixel shader, with the guest-side-effect cases still refused) and `test_the_direct_build_carries_the_read_only_flag_with_the_early_entry`; `t_feedback.m` and `test_pso_offline.py` keep the host gates and the prewarm of both entries; see [the texture-pool entry](reference/shaders.md) for why the host needs the test at all |
 | `dmsh_reflect.reflect` (bindings, kinds, registers), `attributes`, `drv_reads`, `index_range`, `unfillable`, `gptr_sites`, the handle-name decoders | `dmsh_reflect.py:523,22,712,674,729,653,106-176` | the whole replay ABI: which argument is which NVN resource, which driver-segment words the shader reads, the raw memory-pool sites | `reflect` is called with an empty source for Direct (`dmsh_build.py:1104`) and reads `res["metal"]["arguments"]` (binding, `msl_name`, `atomic`, `table_element`, `pool_kind`, `texture_depth`, `border_bit`); driver reads come from `driver_reads`, with `unfillable(..., nvn2=…)` | done. Keep `test_dmsh_reflect.py`'s cases on the typed path, and keep the unresolved-binding refusal (`dmsh_build.py:1105-1108`) |
 | `first_store`'s metadata | see entry 22 | a pre-dispatch write instead of an invocation | absent | `port` |
@@ -1163,6 +1159,16 @@ What backs the Direct column above. Reproduce with the pinned tools
   legacy route proves clip → screen varyings for 146 of the 1,000 vertex shaders and `far` for 2
   (47 of 14,766 in the whole library, as above), and proves `pos_attr`, `uv_from_attr` or
   `uv_affine` for none of them.
+- **The same library built again with the projective tile read (entry 42), chain `c9af2799eea0`.**
+  `dmsh_build.py` over all 28,669 shaders: `ok 28,669`, none lost, a tile read carried by 3,467
+  shaders where chain `a45831fa28c2` had 66, `<key>_bf` 66 → 3,256, `raster.screen` proved on
+  2,388 of the 14,766 vertex shaders at locations 0-7. The same library's library-wide check that
+  this is only what it says: comparing every `_b.metal` by digest over the two images leaves 25,257
+  byte-identical, and each of the 3,412 that differ gained a tile read (3,401 gained their first,
+  11 of the 66 gained another); no source changed for any other reason, so no A/B run of the
+  picture was made. Of the three decal shaders of #737, `7d1b1cac266f08f2` and `5733c5bf03d78005`
+  take tile reads again and `9a5e3335514e4cbb` does not: its samples are at plain interpolated
+  outputs (`float2(v8, v9)`), the form the host proves nothing about.
 - **A Switch 1 shader package through the Direct route, which is what found entry 4's contract
   firing.** `dmsh_dryrun.py <pkg> metal <out> 150` over this game's packages takes 1,438 distinct
   shaders, and its NVN1 job branch keys them as `shader_split.py` does: 28,669 keys, exactly the

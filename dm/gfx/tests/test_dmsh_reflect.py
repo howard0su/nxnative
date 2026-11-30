@@ -1,4 +1,5 @@
-"""Production reflection conversion with synthetic translator descriptors."""
+"""Production reflection conversion with synthetic translator descriptors, including the Direct route's tile-fetch
+call table (dmsh_reflect.direct_tile_fetch)."""
 from pathlib import Path
 import sys
 import unittest
@@ -366,3 +367,34 @@ class WideAtomicImageViews(unittest.TestCase):
         got = image_bindings(('cp_i_tcb_4A_rg32ui', 'texture2d<ulong, access::read_write>'),
                              ('cp_i_tcb_5A_rg32ui', 'texture2d<ulong, access::read_write>'))
         self.assertEqual([b['kind'] for b in got], ['img', 'img'])
+
+
+class TileFetch(unittest.TestCase):
+    # The Direct route's tile samples become the host's readable-tile call table: a sample at this pixel's position
+    # keeps frag_pos (the uniform references of the render scale), a projective one names the interpolated output it
+    # divides by its own w (MetalGenerator TileProjective, docs/reference/rendering.md "Same-pass feedback read from
+    # the tile"), and a sample whose member gets no NVN texture register leaves the whole variant out, because the
+    # host needs the call table dense.
+    def fetch(self, samples, mixed=()):
+        arguments = [{'arg_id': 0, 'binding': 8, 'msl_name': 'fp_t_tcb_8',
+                      'msl_type': 'texture2d<float, access::sample>', 'atomic': False},
+                     {'arg_id': 1, 'binding': 10, 'msl_name': 'fp_t_tcb_A',
+                      'msl_type': 'texture2d<float, access::sample>', 'atomic': False},
+                     {'arg_id': 2, 'binding': 20, 'msl_name': 'fp_t_tcb_S', 'msl_type': 'sampler', 'atomic': False}]
+        binds = REFLECT('metal', 'ps', '', {'metal': {'arguments': arguments, 'sbufs': []}, 'sbufs': []})
+        metal = {'outputs': [{'attribute': 'color(0)', 'type': 'float4'}],
+                 'tile_fetch': {'samples': list(samples), 'mixed_textures': list(mixed)}}
+        return dmsh_reflect.direct_tile_fetch(metal, binds)
+
+    def test_a_locn_sample_names_the_varying_it_divides_by(self):
+        got = self.fetch(({'texture': 'fp_t_tcb_A', 'locn': 6},), ('fp_t_tcb_A',))
+        self.assertEqual(got['calls'], [{'fc': 0, 'tex_reg': 1, 'varying_locn': 6, 'proj': 1}])
+        self.assertEqual(got['mixed_regs'], [1])
+        self.assertEqual(got['outputs'], [{'color': 0, 'type': 'float4'}])
+
+    def test_a_frag_pos_sample_keeps_its_uniforms(self):
+        got = self.fetch(({'texture': 'fp_t_tcb_8', 'frag_pos': [[0, 6, 0], [0, 6, 1]]},))
+        self.assertEqual(got['calls'], [{'fc': 0, 'tex_reg': 0, 'frag_pos': [[0, 6, 0], [0, 6, 1]]}])
+
+    def test_one_sample_without_a_texture_register_omits_the_variant(self):
+        self.assertIsNone(self.fetch(({'texture': 'fp_t_tcb_8', 'locn': 6}, {'texture': 'fp_t_tcb_S', 'locn': 6})))

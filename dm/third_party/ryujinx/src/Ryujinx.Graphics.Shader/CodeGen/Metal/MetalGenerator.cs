@@ -81,6 +81,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private bool _privatePointSize;
         private bool _vertexViewportMask;
         private bool _farPlane;
+        private int[] _screenLocations;
         private readonly HashSet<AstOperand> _viewportUniforms = new();
         private bool _writesDevice;
         private ShaderStage Stage => _parameters.Definitions.Stage;
@@ -250,7 +251,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         {
             FindFloatAtomicAdds();
             if (Stage == ShaderStage.Vertex)
+            {
                 _farPlane = StoresOneValueInPositionDepthAndW();
+                _screenLocations = ScreenLocations();
+            }
             if (Stage == ShaderStage.Compute && !_meshMemoryId.HasValue)
                 FindLoopSites();
             if (Stage != ShaderStage.Vertex) // Metal has no simd function in a vertex function, and a vertex stage answers subgroups one lane at a time
@@ -984,6 +988,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 EntryGeometryCapture: captureVertex ? "main0_gs" : null,
                 EntryTransformFeedback: feedbackVertex ? "main0_tf" : null, ViewportMask: _vertexViewportMask,
                 FarPlane: _farPlane && !_vertexViewportMask,
+                ScreenLocations: _screenLocations,
                 TileFetch: tileFetch ? new(_tileReads.ToArray(), _otherTextureReads.Order(StringComparer.Ordinal).ToArray()) : null,
                 VertexPull: vertexPull, VertexShadows: vertexShadows);
             EmitEntry(reflection.Entry, remapDepth: reflection.EntryZeroDepth != null);
@@ -1358,6 +1363,196 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private static bool WritesPosition(AstBlock block) =>
             Statements(block).Any(node => node is AstOperation { Inst: Instruction.Store, StorageKind: StorageKind.Output } store &&
                 store.GetSource(0) is AstOperand { Type: OperandType.Constant, Value: (int)IoVariable.Position });
+
+        // One component of a vertex stage output store: its location (-1 for clip position), its component and the
+        // value stored. Direct stores position and an attribute component by component (StageIo takes the component
+        // from the operation), so a dynamic component or a whole-vector store answers nothing about that component.
+        private static bool OutputStore(IAstNode node, out int location, out int component, out IAstNode value)
+        {
+            location = component = -1;
+            value = null;
+            if (node is not AstOperation { Inst: Instruction.Store, StorageKind: StorageKind.Output } store ||
+                store.GetSource(0) is not AstOperand { Type: OperandType.Constant } io ||
+                store.GetSource(1) is not AstOperand { Type: OperandType.Constant } index)
+            {
+                return false;
+            }
+
+            switch ((IoVariable)io.Value)
+            {
+                case IoVariable.Position when store.SourcesCount == 3:
+                    (location, component, value) = (-1, index.Value, store.GetSource(2));
+                    break;
+                case IoVariable.UserDefined when store.SourcesCount == 4:
+                    if ((uint)index.Value >= 32 || store.GetSource(2) is not AstOperand { Type: OperandType.Constant } part ||
+                        (uint)part.Value > 3)
+                    {
+                        return false;
+                    }
+                    (location, component, value) = (index.Value, part.Value, store.GetSource(3));
+                    break;
+                default:
+                    return false;
+            }
+            return (uint)component <= 3;
+        }
+
+        // The interpolated outputs of a vertex program that carry the screen position of the vertex, as the pixel
+        // shader reads it: an output whose x, y and w the entry stores as (P.x + P.w) * 0.5, (P.w - P.y) * 0.5 and P.w,
+        // where P is what the entry stores into clip position, holds this pixel's texel coordinate over the draw's
+        // render target once the pixel shader divides it by its own w - the projective sample of a same-pass feedback
+        // read (docs/reference/rendering.md "Same-pass feedback read from the tile"; nvn_mtl.m scr_proof reads the
+        // reflection's raster.screen, and dmsh_fetch.py screen_varyings read this from SPIRV-Cross's text,
+        // docs/shader_rewrite_audit.md 42). The host proves the rest at draw time: the viewport is the whole target,
+        // its origin is the upper left, and no geometry or tessellation stage sits between this program and the
+        // rasterizer. Only the entry's own top-level stores count, the last of each component, and no store of
+        // position or of that component may sit in a branch: what reaches the rasterizer must be what is proved. The
+        // z component is never read and is not proved.
+        private int[] ScreenLocations()
+        {
+            if (Stage != ShaderStage.Vertex || _functions.Skip(1).Any(function => WritesPosition(function.MainBlock)))
+            {
+                return null;
+            }
+
+            IAstNode[] position = new IAstNode[4];
+            IAstNode[,] last = new IAstNode[32, 4];
+            int[,] storedAt = new int[32, 4];
+            HashSet<(int, int)> branched = new();
+            Dictionary<IAstNode, int> statement = new();
+            bool positionInBranch = false;
+            int at = 0;
+            foreach (IAstNode node in _functions[0].MainBlock)
+            {
+                statement[node] = at++;
+                if (node is AstBlock branch)
+                {
+                    foreach (IAstNode inner in Statements(branch))
+                    {
+                        if (OutputStore(inner, out int nested, out int part, out _))
+                        {
+                            if (nested < 0) positionInBranch = true;
+                            else branched.Add((nested, part));
+                        }
+                    }
+                    continue;
+                }
+                if (!OutputStore(node, out int location, out int component, out IAstNode value))
+                    continue;
+                if (location < 0) position[component] = value;
+                else (last[location, component], storedAt[location, component]) = (value, at - 1);
+            }
+            if (positionInBranch)
+                return null;
+            // P.x, P.y and P.w: the local the entry stores clip position from, written once. A local written twice, or
+            // an expression stored straight into position, gives no name the outputs can be read through.
+            Dictionary<IAstNode, string> symbol = new();
+            foreach (int component in new[] { 0, 1, 3 })
+            {
+                if (position[component] is not AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } local ||
+                    local.Defs.Count != 1)
+                {
+                    return null;
+                }
+                symbol[position[component]] = new[] { "x", "y", "z", "w" }[component];
+            }
+
+            Dictionary<string, float>[] want =
+            {
+                new() { ["x"] = 0.5f, ["w"] = 0.5f },
+                new() { ["y"] = -0.5f, ["w"] = 0.5f },
+                new() { ["w"] = 1f },
+            };
+            List<int> locations = new();
+            for (int location = 0; location < 32; location++)
+            {
+                if (branched.Contains((location, 0)) || branched.Contains((location, 1)) || branched.Contains((location, 3)))
+                    continue;
+                bool holds = true;
+                foreach (int component in new[] { 0, 1, 3 })
+                {
+                    if (last[location, component] == null ||
+                        ScreenForm(last[location, component], storedAt[location, component], statement, symbol) is not Dictionary<string, float> form ||
+                        !SameForm(form, want[component == 3 ? 2 : component]))
+                    {
+                        holds = false;
+                        break;
+                    }
+                }
+                if (holds) locations.Add(location);
+            }
+            return locations.Count == 0 ? null : locations.ToArray();
+        }
+
+        // The linear form of an expression over P.x, P.y and P.w, as the weights of those three and a constant term (the
+        // "" key), or null when it is not one: a product of two non-constant terms, a call, a memory or texture read,
+        // or a local written more than once, outside the entry's top level, or after the store being read.
+        private Dictionary<string, float> ScreenForm(IAstNode node, int at, IReadOnlyDictionary<IAstNode, int> statement,
+            IReadOnlyDictionary<IAstNode, string> symbol)
+        {
+            if (symbol.TryGetValue(node, out string key))
+                return new Dictionary<string, float> { [key] = 1f };
+            if (node is AstOperation { Inst: Instruction.Copy } copy)
+                return ScreenForm(copy.GetSource(0), at, statement, symbol);
+            if (node is AstOperand operand)
+            {
+                if (operand.Type == OperandType.Constant)
+                    return new Dictionary<string, float> { [""] = BitConverter.Int32BitsToSingle(operand.Value) };
+                return operand is { Type: OperandType.LocalVariable, AddressTaken: false } && operand.Defs.Count == 1 &&
+                    operand.Defs.First() is AstAssignment definition && statement.TryGetValue(definition, out int written) &&
+                    written < at
+                    ? ScreenForm(definition.Source, at, statement, symbol)
+                    : null;
+            }
+            if (node is not AstOperation operation || operation.SourcesCount < 1)
+                return null;
+
+            Instruction inst = operation.Inst & (Instruction.Mask | Instruction.FP32 | Instruction.FP64);
+            if (inst is (Instruction.Add | Instruction.FP32) or (Instruction.Subtract | Instruction.FP32))
+            {
+                if (operation.SourcesCount != 2) return null;
+                Dictionary<string, float> left = ScreenForm(operation.GetSource(0), at, statement, symbol),
+                    right = ScreenForm(operation.GetSource(1), at, statement, symbol);
+                return left != null && right != null ? Scale(Sum(left, right), inst == (Instruction.Subtract | Instruction.FP32) ? -1f : 1f) : null;
+            }
+            if (inst is Instruction.Negate or (Instruction.Negate | Instruction.FP32))
+                return operation.SourcesCount == 1 ? Scale(ScreenForm(operation.GetSource(0), at, statement, symbol), -1f) : null;
+            if (inst is (Instruction.Multiply | Instruction.FP32) or (Instruction.Divide | Instruction.FP32))
+            {
+                if (operation.SourcesCount != 2) return null;
+                for (int i = 0; i < 2; i++)
+                {
+                    Dictionary<string, float> form = ScreenForm(operation.GetSource(i), at, statement, symbol),
+                        factor = ScreenForm(operation.GetSource(1 - i), at, statement, symbol);
+                    if (form == null || !IsTerm(factor, out float value)) continue;
+                    return Scale(form, inst == (Instruction.Multiply | Instruction.FP32) ? value : 1f / value);
+                }
+                return null;
+            }
+            return null;
+        }
+
+        private static Dictionary<string, float> Sum(Dictionary<string, float> left, Dictionary<string, float> right)
+        {
+            Dictionary<string, float> sum = new(left);
+            foreach ((string key, float value) in right)
+                sum[key] = sum.GetValueOrDefault(key) + value;
+            return sum;
+        }
+
+        private static Dictionary<string, float> Scale(Dictionary<string, float> form, float by) =>
+            form == null ? null : form.Where(entry => entry.Value != 0)
+                .ToDictionary(entry => entry.Key, entry => entry.Value * by);
+
+        // A form that is only a constant term, and that term.
+        private static bool IsTerm(Dictionary<string, float> form, out float value)
+        {
+            value = 0;
+            return form != null && (form.Count == 0 || form.Count == 1 && form.TryGetValue("", out value));
+        }
+
+        private static bool SameForm(Dictionary<string, float> got, Dictionary<string, float> want) =>
+            got.Count == want.Count && want.All(entry => got.TryGetValue(entry.Key, out float value) && value == entry.Value);
 
         // The translator writes a float atomic add as a retry loop (InstEmitMemory.cs EmitAtomicAddF32): read the word, add in
         // float32 and swap the sum back until the word was unchanged, because neither SPIR-V as the chain uses it nor Metal's
@@ -2805,6 +3000,82 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return null;
         }
 
+        // An interpolated output component: its location and the component read, or -1 for both when the value is not
+        // one. StageIo reads a per-location attribute as (location, component) loads of the input.
+        private bool TileAttribute(IAstNode node, out int location, out int component)
+        {
+            location = component = -1;
+            if (TileSource(node) is not AstOperation { Inst: Instruction.Load, StorageKind: StorageKind.Input, SourcesCount: 3 } load ||
+                load.GetSource(0) is not AstOperand { Type: OperandType.Constant, Value: (int)IoVariable.UserDefined } ||
+                load.GetSource(1) is not AstOperand { Type: OperandType.Constant } loc || (uint)loc.Value >= 32 ||
+                load.GetSource(2) is not AstOperand { Type: OperandType.Constant } part || (uint)part.Value > 3)
+            {
+                return false;
+            }
+            (location, component) = (loc.Value, part.Value);
+            return true;
+        }
+
+        // The other coordinate a readable-tile sample answers: the one divided by its own w (dmsh_fetch.py _proj,
+        // docs/shader_rewrite_audit.md 42). X[axis] / X.w, either as a quotient or as a product with 1 / X.w, with X
+        // the interpolated output at the returned location: the screen position the vertex program wrote (its entry
+        // is proved in ScreenLocations), divided by the clip w interpolated with it. Metal interpolates a perspective
+        // varying so that this quotient is the same at every fragment of the pixel, which is what the tile read of
+        // that pixel returns.
+        private int TileProjective(IAstNode coordinate, int axis)
+        {
+            if (TileSource(coordinate) is not AstOperation operation)
+                return -1;
+
+            Instruction inst = operation.Inst & (Instruction.Mask | Instruction.FP32 | Instruction.FP64);
+            if (inst == (Instruction.Divide | Instruction.FP32) && operation.SourcesCount == 2)
+            {
+                if (TileAttribute(operation.GetSource(0), out int at, out int ac) && ac == axis &&
+                    TileAttribute(operation.GetSource(1), out int bt, out int bc) && bc == 3 && at == bt)
+                {
+                    return at;
+                }
+            }
+            else if (inst == (Instruction.Multiply | Instruction.FP32) && operation.SourcesCount == 2)
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    if (!TileAttribute(operation.GetSource(i), out int locn, out int comp) || comp != axis ||
+                        TileSource(operation.GetSource(1 - i)) is not AstOperation reciprocal ||
+                        (reciprocal.Inst & (Instruction.Mask | Instruction.FP32 | Instruction.FP64)) != (Instruction.Divide | Instruction.FP32) ||
+                        reciprocal.SourcesCount != 2 ||
+                        reciprocal.GetSource(0) is not AstOperand { Type: OperandType.Constant } one ||
+                        BitConverter.Int32BitsToSingle(one.Value) != 1f ||
+                        !TileAttribute(reciprocal.GetSource(1), out int wl, out int wc) || wc != 3 || wl != locn)
+                    {
+                        continue;
+                    }
+                    return locn;
+                }
+            }
+            return -1;
+        }
+
+        // A tile read needs both axes at the same thing: the same uniform bank for a pixel-position sample, the same
+        // interpolated output for a projective one.
+        private bool TileCoordinatePair(AstTextureOperation op, out int[] x, out int[] y, out int locn)
+        {
+            (x, y) = (null, null);
+            locn = -1;
+            if (TileCoordinate(op.GetSource(0), 0) is int[] ax && TileCoordinate(op.GetSource(1), 1) is int[] ay)
+            {
+                (x, y) = (ax, ay);
+                return true;
+            }
+            int first = TileProjective(op.GetSource(0), 0);
+            if (first >= 0 && TileProjective(op.GetSource(1), 1) == first)
+            {
+                locn = first;
+                return true;
+            }
+            return false;
+        }
+
         private (string, AggregateType) Image(AstTextureOperation op, Func<string, int, string> sanitizeCoords = null)
         {
             bool query = op.Inst == Instruction.TextureQuerySize;
@@ -2834,12 +3105,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 else if (_function == _functions[0] && op.Inst == Instruction.TextureSample &&
                     op.Type == SamplerType.Texture2D && op.Flags == TextureFlags.None &&
                     !textureIndexed && !def.Separate && !op.IsSeparate && op.SourcesCount == 2 &&
-                    _tileReads.Count < 32 && TileCoordinate(op.GetSource(0), 0) is { } x &&
-                    TileCoordinate(op.GetSource(1), 1) is { } y)
+                    _tileReads.Count < 32 && TileCoordinatePair(op, out int[] x, out int[] y, out int locn))
                 {
-                    tileSlot = _tileReads.Count;
-                    _tileSamples.Add(op, tileSlot);
-                    _tileReads.Add(new(def.Name, x, y));
+                    // A projective sample reads the tile only where the pixel's own input is interpolated with the
+                    // clip w it divides by; a flat or screen-linear varying is not (the host's proof cannot tell).
+                    if (locn >= 0 && _parameters.Definitions.ImapTypes[locn].GetFirstUsedType() != PixelImap.Perspective)
+                        _otherTextureReads.Add(def.Name);
+                    else
+                    {
+                        tileSlot = _tileReads.Count;
+                        _tileSamples.Add(op, tileSlot);
+                        _tileReads.Add(new(def.Name, x, y, locn));
+                    }
                 }
                 else
                     _otherTextureReads.Add(def.Name);

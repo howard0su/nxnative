@@ -510,7 +510,8 @@ def direct_tile_fetch(metal, bindings):
     if not tile:
         return None
     regs = {b['msl_name']: b['reg'] for b in bindings if b['kind'] == abi.KIND_TEX and b['reg'] is not None}
-    calls = [{'fc': i, 'tex_reg': regs.get(sample['texture']), 'frag_pos': sample['frag_pos']}
+    calls = [{'fc': i, 'tex_reg': regs.get(sample['texture']),
+              **({'varying_locn': sample['locn'], 'proj': 1} if sample.get('locn', -1) >= 0 else {'frag_pos': sample['frag_pos']})}
              for i, sample in enumerate(tile['samples'])]
     # Keep a sample's constant number even if its binding is not eligible. The host
     # requires a dense call table, so omit the variant rather than renumber it.

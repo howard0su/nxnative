@@ -30,6 +30,22 @@ class DirectReflection(unittest.TestCase):
                      and any(k is not None and k.value == 'entry_early' for k in d.keys))
         self.assertIn('early_read_only', ast.get_source_segment(text, entry))
 
+    def test_the_direct_build_carries_the_screen_varyings_of_a_vertex_shader(self):
+        # The host proves the draw around them (its viewport is the whole target, its origin the upper left and no
+        # geometry stage sits between): without raster.screen, from the generator's screen_locations, the projective
+        # tile read of a same-pass feedback write stays unproven (nvn_mtl.m scr_proof).
+        import ast
+
+        path = Path(__file__).resolve().parents[1] / 'tools' / 'dmsh_build.py'
+        text = path.read_text()
+        fn = next(n for n in ast.walk(ast.parse(text)) if isinstance(n, ast.FunctionDef) and n.name == 'finish_direct')
+        raster = next(d for d in ast.walk(fn) if isinstance(d, ast.Assign)
+                      and any(getattr(t, 'id', '') == 'raster' for t in d.targets)
+                      and any(k is not None and k.value == 'pos_attr' for k in getattr(d.value, 'keys', [])))
+        source = ast.get_source_segment(text, raster)
+        self.assertIn("'screen'", source)
+        self.assertIn('screen_locations', source)
+
     def test_sampler_border_uses_the_bit_emitted_by_codegen(self):
         import dmsh_reflect
 
