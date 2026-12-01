@@ -25120,33 +25120,46 @@ static int dlss_stage_inputs(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> 
     }
     return 1;
 }
-// MetalFX's Metal 4 scalers open encoders of their own with no barrier, before or after their work. Before them, in cb: an encoder that waits for the queue's earlier work and
-// holds the queue's later work (the scaler's encoders) behind its own, a copy: from src's region at o into dst at the origin when the caller copies (the present's crop), else
-// one word of a scratch buffer. Barriers around no work order nothing (An encoder of barriers alone orders nothing, docs/reference/rendering.md): behind an empty encoder of
-// them a reader read what a slow pass just before was still writing, in most rounds, and behind the word none did. On the replay's command buffer the next draw pass then takes its
-// consumer barrier, which is what orders it after the scaler (a pass after a relaxed end skips it, enc_r_begin_pass: the first draw pass after DLSS read its output early in every
-// round with DM_NVN_BARRIER=game, t_dlss_mfx)
-static void mfx_order(id<MTL4CommandBuffer> cb, id<MTLTexture> src, MTLOrigin o, MTLSize z, id<MTLTexture> dst) {
+// Every encode gets its own fence: scalers may be reused while earlier encodes are still on the GPU, including on another queue.
+// The caller retains it through that work's completion (the submission's deferred release or the present's feedback).
+static id<MTLFence> mfx_new_fence(void) {
+    id<MTLFence> fence = [g_dev newFence];
+    if (!fence) MDIE("MetalFX: cannot allocate a synchronization fence");
+    return fence;
+}
+// Before a scaler, update its fence after the ordered copy; after it, wait on the scaler's update before ordering later queue work.
+// macOS 26's MetalFX validates this public fence path; with no fence it requires an internal output-stage mask that has no setter.
+// Queue barriers carry a real copy (the present's crop or one scratch word): empty barrier encoders order no work. Clear the replay's
+// relaxed-end flag so subsequent draw passes take their consumer barrier too (docs/reference/rendering.md, An encoder of barriers alone orders nothing).
+static void mfx_order_fence(id<MTL4CommandBuffer> cb, id<MTLTexture> src, MTLOrigin o, MTLSize z, id<MTLTexture> dst, id<MTLFence> fence, int after) {
     static id<MTLBuffer> words; static dispatch_once_t once;
     dispatch_once(&once, ^{ words = [g_dev newBufferWithLength:32 options:MTLResourceStorageModePrivate]; words.label = @"MetalFX order words"; res_add(words); res_commit(); });
     // The presents' command buffers (on g_pq4 with DM_PRESENT_QUEUE) use the second half. The first half's other writers (g_q4's MetalFX work, the temporal MetalFX queue
     // of dlss_queue_encode, present_offscreen_m4 on g_q4) can overlap; each copies the same unchanged word, as nothing writes the word a copy reads
     NSUInteger at = 0; for (int i = 0; i < 3; i++) if (cb == g_present_cb[i]) at = 16;
-    if (cb == g_cb && g_tf_enc) tf_pass_end();   // no other encoder may be open on the replay's command buffer
+    if (!after && cb == g_cb && g_tf_enc) tf_pass_end();   // no other encoder may be open on the replay's command buffer
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
+    if (after) [ce waitForFence:fence beforeEncoderStages:MTLStageBlit];
+    else [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
     if (dst) fbd_written(dst);
     if (dst) [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:z toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     else [ce copyFromBuffer:words sourceOffset:at toBuffer:words destinationOffset:at + 8 size:4];
+    if (fence && !after) [ce updateFence:fence afterEncoderStages:MTLStageBlit];
     [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
     [ce endEncoding];
-    if (cb == g_cb) g_last_end_relaxed = 0;
+    if (!after && cb == g_cb) g_last_end_relaxed = 0;
+}
+static void mfx_order(id<MTL4CommandBuffer> cb, id<MTLTexture> src, MTLOrigin o, MTLSize z, id<MTLTexture> dst) {
+    mfx_order_fence(cb, src, o, z, dst, nil, 0);
+}
+static void mfx_after(id<MTL4CommandBuffer> cb, id<MTLFence> fence) {
+    mfx_order_fence(cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil, fence, 1);
 }
 // MetalFX's internal work can sit idle for tens of milliseconds on the main
 // graphics queue even when its command buffer is already committed. Use a
 // dedicated queue for this work and order both edges on the GPU. Splitting the
 // main command buffer alone did not remove the idle interval.
-static int dlss_queue_encode(void (^encode)(id<MTL4CommandBuffer>)) {
+static int dlss_queue_encode(void (^encode)(id<MTL4CommandBuffer>), id<MTLFence> fence) {
     static int mode = -1;
     if (mode < 0) {
         int available = 0;
@@ -25201,7 +25214,7 @@ static int dlss_queue_encode(void (^encode)(id<MTL4CommandBuffer>)) {
         id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
         if (!cb) MDIE("DLSS: could not create a command buffer for the dedicated MetalFX queue");
         [cb beginCommandBufferWithAllocator:allocator];
-        mfx_order(cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil);
+        mfx_order_fence(cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil, fence, 0);
         encode(cb);
         cb_end(cb, nil);
         MTL4CommitOptions *opts = [MTL4CommitOptions new];
@@ -25319,6 +25332,7 @@ static void dlss_eval(const p_dlss *c) {
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     // On the real command buffer, the scaler's state set with it: on the encoding thread when it runs (the recording's stand-in has none of MetalFX's calls), where a later
     // evaluation through the same scaler may already have been recorded
+    id<MTLFence> fence = mfx_new_fence(); defer_obj_unref(fence);
     void (^encode_scaler)(id<MTL4CommandBuffer>) = ^(id<MTL4CommandBuffer> cb) {
         sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = out; sc.exposureTexture = expo; sc.reactiveMaskTexture = bias;
         sc.inputContentWidth = iw; sc.inputContentHeight = ih;
@@ -25334,7 +25348,8 @@ static void dlss_eval(const p_dlss *c) {
         sc.preExposure = a.pre_exposure;
         sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
         sc.reset = reset;
-        [sc encodeToCommandBuffer:cb];
+        sc.fence = fence; [sc encodeToCommandBuffer:cb]; sc.fence = nil;
+        mfx_after(cb, fence);
         if (keep_alpha) {
             MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
             rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = MTLLoadActionLoad; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -25348,8 +25363,8 @@ static void dlss_eval(const p_dlss *c) {
             [en setRenderPipelineState:alpha_ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; m4_end(en);
         }
     };
-    if (!dlss_queue_encode(encode_scaler)) {
-        mfx_order(g_cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil);
+    if (!dlss_queue_encode(encode_scaler, fence)) {
+        mfx_order_fence(g_cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil, fence, 0);
         rec_cb_block(g_cb, encode_scaler);
     }
     ua_note_write(c->tex[DLSS_OUTPUT], out, 0, 0);
@@ -27043,8 +27058,9 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
 // format. Each texture of its own is made when a present first needs it. Queue barriers serialize both the frame's rendering and reuse of the scaler's textures across presents.
 // Replacing the scaler waits for earlier presents; throttle replacement during resizing, and keep standard scaling for refused sizes. Offscreen captures own separate state.
 #define FX_REMAKE_PRESENTS 30
-// in, out: the scaler's own input and output (nil until needed); in_place_n, direct_n: presents that read the presented texture, wrote the canvas
-typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out; uint64_t made_at, in_place_n, direct_n; int made; NSUInteger refused[6]; } fx_state;
+// in, out: the scaler's own input and output (nil until needed); fence: this encode's fence, transferred to its completion handler.
+// in_place_n, direct_n: presents that read the presented texture, wrote the canvas
+typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLFence> fence; id<MTLTexture> in, out; uint64_t made_at, in_place_n, direct_n; int made; NSUInteger refused[6]; } fx_state;
 static fx_state g_fx_present;   // only the present thread encodes or replaces the scaler
 static id<MTL4Compiler> g_fx_comp;
 static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
@@ -27112,9 +27128,11 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
     id<MTLTexture> out = direct ? canvas : fx_tex(&fx->out, out_pf, ow, oh, sc.outputTextureUsage | MTLTextureUsageShaderRead, @"present upscale output");
     if (!in || !out) { memcpy(fx->refused, key, sizeof key); return nil; }
     // The scaler after the queue's earlier work (the frame's rendering, the last present's scaler): behind the copy of the crop, or reading in place behind one word (mfx_order)
-    mfx_order(cb, raw, MTLOriginMake(r[0], r[1], 0), MTLSizeMake(cw, ch, 1), in_place ? nil : in);
+    fx->fence = mfx_new_fence();
+    mfx_order_fence(cb, raw, MTLOriginMake(r[0], r[1], 0), MTLSizeMake(cw, ch, 1), in_place ? nil : in, fx->fence, 0);
     sc.colorTexture = in; sc.inputContentWidth = cw; sc.inputContentHeight = ch; sc.outputTexture = out;
-    [sc encodeToCommandBuffer:cb];
+    sc.fence = fx->fence; [sc encodeToCommandBuffer:cb]; sc.fence = nil;
+    mfx_after(cb, fx->fence);
     if (in_place && !fx->in_place_n++ && remake_wait) MLOG("present upscaling: MetalFX reads the presented texture itself (%lux%lu), no copy (DM_FX_INPLACE=0 copies it)", (unsigned long)cw, (unsigned long)ch);
     if (direct && !fx->direct_n++ && remake_wait) MLOG("present upscaling: MetalFX writes the drawable itself (%lux%lu), no present pass after it (DM_FX_DIRECT=0 keeps the pass)", (unsigned long)ow, (unsigned long)oh);
     *wrote = direct;
@@ -27390,11 +27408,13 @@ static int up_mfx_encode(NvShader *cs) {
     ubd_land_compute();
     NVNcopyRegion at0 = {0, 0, 0, ir.width, ir.height, 1}, at0o = {0, 0, 0, orr.width, orr.height, 1};
     if (!sin && !copy_t2t_draw(in, color, 0, 0, 0, 0, &ir, &at0, 0, root ? COPY_T2T_SQUARE : 0)) { g_up_mfx_kept++; return 0; }   // to the origin of the scaler's input (a nearest draw: same size)
-    mfx_order(g_cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil);   // the scaler after the frame's work so far, and the next pass after the scaler
+    id<MTLFence> fence = mfx_new_fence(); defer_obj_unref(fence);
+    mfx_order_fence(g_cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil, fence, 0);
     NSUInteger cw = (NSUInteger)ir.width, ch = (NSUInteger)ir.height;
     rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // the real command buffer, on the encoding thread when it runs (iOS's default)
         sc.colorTexture = color; sc.outputTexture = result; sc.inputContentWidth = cw; sc.inputContentHeight = ch;
-        [sc encodeToCommandBuffer:cb];
+        sc.fence = fence; [sc encodeToCommandBuffer:cb]; sc.fence = nil;
+        mfx_after(cb, fence);
     });
     if (!sout && !copy_t2t_draw(drawn, out, 0, 0, 0, 0, &at0o, &orr, 0, 0)) {
         args_dirty_all(); g_up_mfx_kept++; return 0;   // only the scratch image was scaled; the game's shader can still produce the output
@@ -27460,7 +27480,7 @@ static int present_offscreen_m4_ex(id<MTLTexture> src, const int crop[4], id<MTL
     if (!kind) { res_remove(out); res_remove(uvb); res_remove(fx.in); res_remove(fx.out); return 0; }
     MTL4CommitOptions *options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-        (void)al; (void)cb; (void)raw; (void)fx.sc;   // keep the Metal 4 commands, source view and scaler alive too
+        (void)al; (void)cb; (void)raw; (void)fx.sc; (void)fx.fence;   // keep the Metal 4 commands, source view and scaler alive too
         res_remove(out); res_remove(uvb); res_remove(fx.in); res_remove(fx.out);
         if (f.error) { MLOG("[RED] offscreen present: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "offscreen present"); }
         done(f.error ? PRESENT_FAILED : kind);
@@ -27714,6 +27734,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     id<MTL4CommandBuffer> cb = g_present_cb[alloc_i];
     [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
     int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present);
+    id<MTLFence> mfx_fence = g_fx_present.fence; g_fx_present.fence = nil;
     id<MTLResidencySet> drs = ((CAMetalLayer *)dr.layer).residencySet;   // the drawable's
     id<MTL4CommandBuffer> buffers[] = {cb};
     if (!kind) {
@@ -27724,7 +27745,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
             cb_end(cb, drs);
             if (pin_handed) *pin_handed = 1;
             MTL4CommitOptions *eo = [MTL4CommitOptions new];
-            [eo addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)src; present_completed(ticket, alloc_i, f, -1, 0, pin_serial); }];
+            [eo addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)src; (void)mfx_fence; present_completed(ticket, alloc_i, f, -1, 0, pin_serial); }];
             pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
             [q commit:buffers count:1 options:eo];
             g_present_alloc_fence[alloc_i] = ticket;
@@ -27746,6 +27767,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         (void)src;   // keep the presented texture alive until the GPU finishes executing the present
         if (!f.error && gpu_time_valid(f.GPUStartTime, f.GPUEndTime) && f.GPUStartTime >= committed) nvn_queue_history_put(&g_present_history, ticket, (f.GPUStartTime - committed) * 1e3);
         if (latch_ts > 0 && f.GPUEndTime > latch_ts) atomic_fetch_add(&g_link_latch_late_gpu, 1);
+        (void)mfx_fence;   // retain this encode's fence until its GPU completion
         present_completed(ticket, alloc_i, f, fx_kind, pq_ev, pin_serial);
     }];
     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);

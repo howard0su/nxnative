@@ -873,25 +873,34 @@ t_mfx_evict: t_mfx_evict.m $(MTL_T_DEP)
 check_t_mfx_evict: t_mfx_evict
 	DM_NVN_ENC_THREAD=0 ./t_mfx_evict
 	DM_NVN_ENC_THREAD=1 ./t_mfx_evict
+t_mfx_fence: t_mfx_fence.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_mfx_fence.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_mfx_fence
+check_t_mfx_fence: t_mfx_fence
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_DLSS_QUEUE=0 ./t_mfx_fence
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_DLSS_QUEUE=0 ./t_mfx_fence
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_DLSS_QUEUE=1 ./t_mfx_fence
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_DLSS_QUEUE=1 ./t_mfx_fence
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_DLSS_QUEUE=0 DM_NVN_BARRIER=game ./t_mfx_fence
 t_upscaler_mfx: t_upscaler_mfx.m t_mfx_passes.h $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_upscaler_mfx.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_upscaler_mfx
-# (MetalFX's Metal 4 scaler stops under Metal validation on a barrier-stage setting of its own that has no public API, "_outputTextureBarrierStages not set": its run is without it)
+# The scaler's public fence orders both sides and permits Metal validation on macOS 26.
 check_t_upscaler_mfx: t_upscaler_mfx
-	DM_NVN_ENC_THREAD=0 DM_UPSCALER=metalfx ./t_upscaler_mfx
-	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx ./t_upscaler_mfx
-	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_BARRIER=game ./t_upscaler_mfx
-	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_MFX_DIRECT=0 ./t_upscaler_mfx
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_UPSCALER=metalfx ./t_upscaler_mfx
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx ./t_upscaler_mfx
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_BARRIER=game ./t_upscaler_mfx
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_MFX_DIRECT=0 ./t_upscaler_mfx
 	MTL_DEBUG_LAYER=1 ./t_upscaler_mfx
-# NVN2's DLSS on MetalFX's temporal scaler, with and without the encoding thread (MetalFX encodes into the real command buffer; validation stops its Metal 4 scalers, as above)
+# NVN2's DLSS on MetalFX's temporal scaler, with and without the encoding thread (MetalFX encodes into the real command buffer).
 t_dlss_mfx: t_dlss_mfx.m t_mfx_passes.h $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_dlss_mfx.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_dlss_mfx
 # With zombie objects: a scaler released under its encoders is then a message to a deallocated instance at the commit, every time (without them it depends on what took its memory)
 check_t_dlss_mfx: t_dlss_mfx
-	NSZombieEnabled=YES DM_NVN_ENC_THREAD=0 ./t_dlss_mfx
-	NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 ./t_dlss_mfx
-	NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 DM_NVN_BARRIER=game ./t_dlss_mfx
+	MTL_DEBUG_LAYER=1 NSZombieEnabled=YES DM_NVN_ENC_THREAD=0 ./t_dlss_mfx
+	MTL_DEBUG_LAYER=1 NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 ./t_dlss_mfx
+	MTL_DEBUG_LAYER=1 NSZombieEnabled=YES DM_NVN_ENC_THREAD=1 DM_NVN_BARRIER=game ./t_dlss_mfx
 t_pso_msaa: t_pso_msaa.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_msaa.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_pso_msaa
