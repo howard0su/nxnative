@@ -894,7 +894,9 @@ static id<MTLSamplerState> samp_state(const samp_p *p, const tex_t *t) {
     d.sAddressMode = wrap_of(k.ws); d.tAddressMode = wrap_of(k.wt); d.rAddressMode = wrap_of(k.wr);
     d.borderColor = k.b == 2.f ? MTLSamplerBorderColorOpaqueWhite : k.b == 1.f ? MTLSamplerBorderColorOpaqueBlack : MTLSamplerBorderColorTransparentBlack;
     d.maxAnisotropy = (NSUInteger)fmaxf(1, fminf(16, k.aniso));
-    d.lodBias = k.bias;   // added to the level of detail a sample computes, as GL adds the texture's (Metal 4: macOS and iOS 26, the host's minimum)
+    // The property exists on Metal 26, but Apple's feature table requires Apple10 hardware. Older GPUs ignore it.
+    if ([g_dev supportsFamily:MTLGPUFamilyApple10]) d.lodBias = k.bias;
+    else if (k.bias) RED1("sampler LOD bias requires Apple GPU family 10; shader fallback is not implemented");
     if (k.cmp) d.compareFunction = (MTLCompareFunction)(k.cmp - GL_NEVER);
     id<MTLSamplerState> s = [g_dev newSamplerStateWithDescriptor:d];
     if (n < 256) { cache[n].k = k; cache[n].s = s; n++; } else RED1("more than 256 distinct sampler parameter sets");

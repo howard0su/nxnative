@@ -402,8 +402,10 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 ### Sampler LOD bias
 
 - **Symptom:** textures a mip level sharper or blurrier than on the Switch where the game biases its sampler; in the Vulkan layer, a red line `sampler LOD bias … not implemented`.
-- **Cause:** the host kept NVN's `SamplerBuilderSetLodBias` and Vulkan's `mipLodBias` but never gave them to Metal, taking them for something Metal samplers lack. Metal 26 has `MTLSamplerDescriptor.lodBias` (range −16 to 15.99).
-- **Fix:** `samp_by_id` (NVN) and `vkCreateSampler` set it, clamped to that range (Vulkan to the ±15 the device reports as `maxSamplerLodBias`).
+- **Cause:** the host kept NVN's `SamplerBuilderSetLodBias` and Vulkan's `mipLodBias` but never gave them to Metal, taking them for something Metal samplers lack. Metal 26 has `MTLSamplerDescriptor.lodBias` (range −16 to 15.99), but the [Apple feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf) require Apple GPU family 10 (M5) for sampler LOD bias in both Metal 3 and Metal 4. API availability alone does not establish hardware support. Standalone Metal 3 and Metal 4 probes on M1 ignore descriptor bias 1, while explicit MSL `bias(1)` selects the expected mip.
+- **Fix:** `samp_by_id` (NVN) and `vkCreateSampler` set it, clamped to that range (Vulkan to the ±15 the device reports as `maxSamplerLodBias`); this relies on the hardware feature. GL's `samp_state` sets the property only on Apple10 and reports `[RED] sampler LOD bias requires Apple GPU family 10; shader fallback is not implemented` for a nonzero bias on older GPUs.
+- **Check:** `check_t_gl_imports` passes in normal and stub modes on M1, explicitly skipping only the biased-mip GPU assertions before Apple10. Sampler state, ordinary sampling, other units, LOD clamp and unbinding remain checked.
+- **Open:** shader emulation of sampler bias before Apple10 is not implemented. Capability detection and explicit test skips do not make biased sampling correct on M1 or validate the hardware path on M5. NVN and Vulkan's property assignments have the same hardware restriction; those paths are not repaired by the GL capability check.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) (the Vulkan red line). MacNativeGames uses the property for its own MetalFX bias, which pointed to it.
 
 ### Border colours Metal has no sampler state for
