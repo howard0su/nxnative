@@ -123,11 +123,13 @@ int main(void) { @autoreleasepool {
     CHECK("the next woken callback takes the standing frame in order", frame1(500) && g_link_latched == 1 && g_link_dropped == 0 && queued() == 1);
     CHECK("a latched present then a standing frame with no drain into the latch: no backoff", !g_link_drain.back && !g_link_drain.in);
 
-    // 3. The drain into the latch: early presents in order for 2 s, then one tick more for the acquire, then each woken callback latches its own present
-    int frames = 0; uint64_t entered0 = g_link_drain.entries; const int need = (int)(LINK_DRAIN_SECS * 60);
-    while (g_link_drain.entries == entered0 && frames < need + 10) { frames += frame1(500); }
-    snprintf(name, sizeof name, "the drain into the latch comes after %d early frames in order (2 s: %d)", frames, need);
-    CHECK(name, g_link_drain.entries == entered0 + 1 && frames >= need - 6 && frames <= need + 2 && g_link_dropped == 0 && (atomic_load(&g_link_drain_req) & LINK_DRAIN_LATCH));   // case 2's last frame counts too
+    // 3. Exercise the callback/queue handoff with an already mature early-frame history. t_link_drain.c covers the full two-second
+    // timing window and its reset by one late frame. Requiring 120 consecutive real GPU presents here made this correctness test
+    // depend on scheduler/GPU load: one legitimate late frame restarts that window and defeats the old 130-frame bound.
+    const int need = (int)(LINK_DRAIN_SECS * 60); uint64_t entered0 = g_link_drain.entries;
+    g_link_drain.erun = LINK_DRAIN_TAKES - 2; g_link_drain.esince = CACurrentMediaTime() - LINK_DRAIN_SECS; g_link_drain.min_woke = 1;
+    CHECK("a mature history still needs the required count of early frames", frame1(500) && g_link_drain.entries == entered0 && !(atomic_load(&g_link_drain_req) & LINK_DRAIN_LATCH));
+    CHECK("the next eligible callback requests the drain into the latch", frame1(500) && g_link_drain.entries == entered0 + 1 && g_link_dropped == 0 && (atomic_load(&g_link_drain_req) & LINK_DRAIN_LATCH));
     // Its drain: the acquire passes its own tick (the standing frame goes out, nothing latched) and blocks for one more, which ends the drain
     uint64_t latched0 = g_link_latched;
     frame_start(1, 500); usleep(3000); tick();

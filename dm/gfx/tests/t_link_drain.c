@@ -138,8 +138,9 @@ int main(void) {
     d = (nvn_link_drain){0};
     feedl(&d, &now, 60, T60, A, T60, B, 1, L, R, NULL);
     nvn_link_drain_next(&d, now += T60, T60 - 0.009, T60, B, 1, 0.009, -1, 0.0165);
-    CHECK(d.run == 0, "a present past half the room halfway ends the run");
-    feedl(&d, &now, 60, T60, A, T60, B, 1, L, R, NULL);
+    CHECK(d.run == 0 && d.erun == 0, "a present past half the room halfway ends both early-frame runs");
+    CHECK(feedl(&d, &now, 60, T60, A, T60, B, 1, L, R, NULL) == 0 && d.entries == 0,
+          "one late frame restarts the full two-second latch window rather than just postponing its last tick");
     nvn_link_drain_next(&d, now += T60, A, T60, B, 1, -1, -1, R);
     CHECK(d.run == 0, "and so does a frame whose acquire no callback woke");
     d = (nvn_link_drain){0};

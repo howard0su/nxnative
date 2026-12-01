@@ -785,6 +785,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `make -C dm/gfx/tests GAME=<id> t_link_drain t_link_latch t_link_latch_cb` and run them: the drain's latch rule, the drain into the latch and its backoff (`t_link_drain`); the wait's bounds, give-up and probe (`t_link_latch`); then the callback on a timeline with a game thread, its callbacks a 60 Hz period apart (a woken present latched, a standing frame first, the drain into the latch, a plain drain that does not enter it, a fallback that backs it off, give-up and probe with a 2-tick acquire). `t_link_ticks`, `t_present_rescue`, `t_present_alloc`.
 - **Not checked:** iOS, the 120 Hz and 30 Hz links (the latch does not run there), and games that present long after their acquire returns (no drain ends in the latch).
 
+### The latch callback test exhausted its early-frame bound
+
+- **Symptom:** `t_link_latch_cb` fails to enter the latch within its 130-frame bound, then dependent cases can hang until the test alarm. This is a synthetic-test failure; no game failure is attributed to it.
+- **Cause:** the test assumed 120 consecutive eligible real GPU presents in two seconds. One late frame correctly resets the runtime's early-frame history, so scheduler or GPU load invalidates the bound. Injecting one 10 ms delay at frame 60 reproduces the failure with only 68 frames in the restarted early run.
+- **Fix:** the callback test seeds an already mature early-frame history just below the required count, then uses real callbacks to assert that the first frame cannot request a drain and the next eligible frame does. Its acquire, queue, latch, GPU-late and backoff assertions remain. `t_link_drain` checks the complete timing window deterministically, including that one late frame resets both early runs and another 60 eligible frames cannot enter before a new full window. The runtime policy is unchanged.
+- **Check:** `t_link_drain` passes 100 checks; `t_link_latch_cb` passes 31 checks in each of five consecutive runs with Metal validation on M1.
+- **Found on:** synthetic graphics tests on M1.
+
 ### The late latch locked GPU-heavy 60 fps games to 30 fps
 
 - **Symptom:** on the 60 Hz display link at frame latency 1, a 60 fps game whose GPU work is about 10 ms a frame drops to a steady 30.0 fps (`frame time p50 33.3 ms`, `on-screen` dropped 300/300 at `p99 33.3 ms`) immediately after a drain into the latch, while the 300-tick log reports 300 latched presents in 300 ticks with 0 timeouts and `DM_PRESENT_LATCH=0` holds 60 fps ([issue #3251](https://github.com/seedds/nxnative/issues/3251)).
