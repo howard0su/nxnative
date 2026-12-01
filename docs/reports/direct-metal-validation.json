@@ -1,0 +1,522 @@
+{
+  "reviewed_commit": "d0e2a0da",
+  "chain": "c7c740c23524",
+  "hardware": "Apple M1",
+  "macos": "26.7.3",
+  "xcode": "27.2",
+  "metal": "32023.922",
+  "library_census": {
+    "chain": "c7c740c23524",
+    "all_metallibs": {
+      "names": 62066,
+      "unique_contents": 55342,
+      "unique_ranges": 55342,
+      "logical_bytes": 2494914269,
+      "unique_content_bytes": 2262629601,
+      "unshared_duplicate_ranges": 0
+    },
+    "base_metallibs": {
+      "names": 28669,
+      "unique_contents": 25287,
+      "unique_ranges": 25287,
+      "logical_bytes": 1152899561,
+      "unique_content_bytes": 1042631387,
+      "unshared_duplicate_ranges": 0
+    },
+    "samples": [
+      {
+        "stage": "cs",
+        "quantile": 0.5,
+        "key": "ac493944e3a2b278",
+        "bytes": 58272
+      },
+      {
+        "stage": "cs",
+        "quantile": 0.9,
+        "key": "0e387987e6f4992c",
+        "bytes": 126384
+      },
+      {
+        "stage": "ps",
+        "quantile": 0.5,
+        "key": "92754b6f74a265f5",
+        "bytes": 16810
+      },
+      {
+        "stage": "ps",
+        "quantile": 0.9,
+        "key": "9ffa9df8f0931bf8",
+        "bytes": 99087
+      },
+      {
+        "stage": "vs",
+        "quantile": 0.5,
+        "key": "212251cd30ca63e0",
+        "bytes": 66734
+      },
+      {
+        "stage": "vs",
+        "quantile": 0.9,
+        "key": "f08eb9b79286de57",
+        "bytes": 103411
+      }
+    ],
+    "game": "0100F2C0115B6000",
+    "profile_inputs": "01c3662914d3"
+  },
+  "compile_levels": [
+    {
+      "stage": "cs",
+      "quantile": 0.5,
+      "key": "ac493944e3a2b278",
+      "bytes": 58272,
+      "level": "-O1",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 20432,
+      "metallib_bytes": 20325,
+      "median_compile_link_s": 0.2736713329795748,
+      "min_s": 0.2730326249729842,
+      "max_s": 2.156181124970317
+    },
+    {
+      "stage": "cs",
+      "quantile": 0.5,
+      "key": "ac493944e3a2b278",
+      "bytes": 58272,
+      "level": "-O2",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 20368,
+      "metallib_bytes": 20277,
+      "median_compile_link_s": 0.2808556250529364,
+      "min_s": 0.27916170796379447,
+      "max_s": 0.28289637493435293
+    },
+    {
+      "stage": "cs",
+      "quantile": 0.5,
+      "key": "ac493944e3a2b278",
+      "bytes": 58272,
+      "level": "-Os",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 20368,
+      "metallib_bytes": 20277,
+      "median_compile_link_s": 0.2826645419700071,
+      "min_s": 0.2820924170082435,
+      "max_s": 0.358341500046663
+    },
+    {
+      "stage": "cs",
+      "quantile": 0.9,
+      "key": "0e387987e6f4992c",
+      "bytes": 126384,
+      "level": "-O1",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 33008,
+      "metallib_bytes": 32501,
+      "median_compile_link_s": 0.33075624995399266,
+      "min_s": 0.3286900829989463,
+      "max_s": 0.33205145795363933
+    },
+    {
+      "stage": "cs",
+      "quantile": 0.9,
+      "key": "0e387987e6f4992c",
+      "bytes": 126384,
+      "level": "-O2",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 32896,
+      "metallib_bytes": 32389,
+      "median_compile_link_s": 0.34252408298198134,
+      "min_s": 0.3422243329696357,
+      "max_s": 0.3428386249579489
+    },
+    {
+      "stage": "cs",
+      "quantile": 0.9,
+      "key": "0e387987e6f4992c",
+      "bytes": 126384,
+      "level": "-Os",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 32896,
+      "metallib_bytes": 32389,
+      "median_compile_link_s": 0.34303524997085333,
+      "min_s": 0.34021262510214,
+      "max_s": 0.34361033304594457
+    },
+    {
+      "stage": "ps",
+      "quantile": 0.5,
+      "key": "92754b6f74a265f5",
+      "bytes": 16810,
+      "level": "-O1",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 29008,
+      "metallib_bytes": 50529,
+      "median_compile_link_s": 0.2797714159823954,
+      "min_s": 0.2770201669773087,
+      "max_s": 0.29811379103921354
+    },
+    {
+      "stage": "ps",
+      "quantile": 0.5,
+      "key": "92754b6f74a265f5",
+      "bytes": 16810,
+      "level": "-O2",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 28832,
+      "metallib_bytes": 50273,
+      "median_compile_link_s": 0.2889788750326261,
+      "min_s": 0.28656812489498407,
+      "max_s": 0.28907337493728846
+    },
+    {
+      "stage": "ps",
+      "quantile": 0.5,
+      "key": "92754b6f74a265f5",
+      "bytes": 16810,
+      "level": "-Os",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 28832,
+      "metallib_bytes": 50289,
+      "median_compile_link_s": 0.29422849998809397,
+      "min_s": 0.28984087496064603,
+      "max_s": 0.2963037498993799
+    },
+    {
+      "stage": "ps",
+      "quantile": 0.9,
+      "key": "9ffa9df8f0931bf8",
+      "bytes": 99087,
+      "level": "-O1",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 116512,
+      "metallib_bytes": 154736,
+      "median_compile_link_s": 0.8305959579301998,
+      "min_s": 0.8245289579499513,
+      "max_s": 0.8420600000536069
+    },
+    {
+      "stage": "ps",
+      "quantile": 0.9,
+      "key": "9ffa9df8f0931bf8",
+      "bytes": 99087,
+      "level": "-O2",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 115376,
+      "metallib_bytes": 153616,
+      "median_compile_link_s": 0.9138672080589458,
+      "min_s": 0.9135907089803368,
+      "max_s": 0.920702709001489
+    },
+    {
+      "stage": "ps",
+      "quantile": 0.9,
+      "key": "9ffa9df8f0931bf8",
+      "bytes": 99087,
+      "level": "-Os",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 115392,
+      "metallib_bytes": 153648,
+      "median_compile_link_s": 0.9157241249922663,
+      "min_s": 0.8965370409423485,
+      "max_s": 0.923306499957107
+    },
+    {
+      "stage": "vs",
+      "quantile": 0.5,
+      "key": "212251cd30ca63e0",
+      "bytes": 66734,
+      "level": "-O1",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 33024,
+      "metallib_bytes": 100500,
+      "median_compile_link_s": 0.1734114580322057,
+      "min_s": 0.17320237506646663,
+      "max_s": 0.1841940419981256
+    },
+    {
+      "stage": "vs",
+      "quantile": 0.5,
+      "key": "212251cd30ca63e0",
+      "bytes": 66734,
+      "level": "-O2",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 32640,
+      "metallib_bytes": 99172,
+      "median_compile_link_s": 0.19781058304943144,
+      "min_s": 0.19736508303321898,
+      "max_s": 0.19827883294783533
+    },
+    {
+      "stage": "vs",
+      "quantile": 0.5,
+      "key": "212251cd30ca63e0",
+      "bytes": 66734,
+      "level": "-Os",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 32640,
+      "metallib_bytes": 99172,
+      "median_compile_link_s": 0.1960889999754727,
+      "min_s": 0.19583529199007899,
+      "max_s": 0.1962490000296384
+    },
+    {
+      "stage": "vs",
+      "quantile": 0.9,
+      "key": "f08eb9b79286de57",
+      "bytes": 103411,
+      "level": "-O1",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 43040,
+      "metallib_bytes": 143892,
+      "median_compile_link_s": 0.21870491607114673,
+      "min_s": 0.21554362506140023,
+      "max_s": 0.21930724999401718
+    },
+    {
+      "stage": "vs",
+      "quantile": 0.9,
+      "key": "f08eb9b79286de57",
+      "bytes": 103411,
+      "level": "-O2",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 41584,
+      "metallib_bytes": 138468,
+      "median_compile_link_s": 0.24695154197979718,
+      "min_s": 0.24488125008065253,
+      "max_s": 0.24734029197134078
+    },
+    {
+      "stage": "vs",
+      "quantile": 0.9,
+      "key": "f08eb9b79286de57",
+      "bytes": 103411,
+      "level": "-Os",
+      "status": "ok",
+      "error": "",
+      "air_bytes": 41584,
+      "metallib_bytes": 138516,
+      "median_compile_link_s": 0.24520304100587964,
+      "min_s": 0.24480158393271267,
+      "max_s": 0.24634383304510266
+    }
+  ],
+  "integer_cse": {
+    "method": "32 copies of ((x+y)*(x+y)) XOR x, each stored plus its output index; dynamic uint32 inputs per invocation; 1024 invocations, 32 threads/group, 20 dispatches/sample, 3 warmups and 31 interleaved samples; all 2099200 input/output/guard words checked after every sample",
+    "results": [
+      {
+        "mode": "on",
+        "level": "-O1",
+        "msl_bytes": 4433,
+        "air_bytes": 4800,
+        "metallib_bytes": 4747,
+        "msl_sha256": "ebe4651b9913a64d258d14777bb7d08a5dca4d07db87275c0107c42c7fd4fbd8",
+        "llvm_function_sha256": "7a3f975380e4593dd71ed066731fb3ba3c05039c43df775f63078b3af603c500",
+        "median_ms": 0.003252,
+        "min_ms": 0.003233,
+        "max_ms": 0.011594,
+        "metallib_sha256": "4a7a8497fcfeaed6c5975596f9f3458dde273f35193c75707bd34f38e4a42c70"
+      },
+      {
+        "mode": "on",
+        "level": "-O2",
+        "msl_bytes": 4433,
+        "air_bytes": 4800,
+        "metallib_bytes": 4747,
+        "msl_sha256": "ebe4651b9913a64d258d14777bb7d08a5dca4d07db87275c0107c42c7fd4fbd8",
+        "llvm_function_sha256": "7a3f975380e4593dd71ed066731fb3ba3c05039c43df775f63078b3af603c500",
+        "median_ms": 0.003262,
+        "min_ms": 0.003235,
+        "max_ms": 0.00711,
+        "metallib_sha256": "4a7a8497fcfeaed6c5975596f9f3458dde273f35193c75707bd34f38e4a42c70"
+      },
+      {
+        "mode": "alu",
+        "level": "-O1",
+        "msl_bytes": 9108,
+        "air_bytes": 4800,
+        "metallib_bytes": 4747,
+        "msl_sha256": "321f60efc9b360dec3c988deb506df4ce0ee41bd302052bcea01341575f0e0a1",
+        "llvm_function_sha256": "7a3f975380e4593dd71ed066731fb3ba3c05039c43df775f63078b3af603c500",
+        "median_ms": 0.00325,
+        "min_ms": 0.003237,
+        "max_ms": 0.003285,
+        "metallib_sha256": "4a7a8497fcfeaed6c5975596f9f3458dde273f35193c75707bd34f38e4a42c70"
+      },
+      {
+        "mode": "alu",
+        "level": "-O2",
+        "msl_bytes": 9108,
+        "air_bytes": 4800,
+        "metallib_bytes": 4747,
+        "msl_sha256": "321f60efc9b360dec3c988deb506df4ce0ee41bd302052bcea01341575f0e0a1",
+        "llvm_function_sha256": "7a3f975380e4593dd71ed066731fb3ba3c05039c43df775f63078b3af603c500",
+        "median_ms": 0.003252,
+        "min_ms": 0.003233,
+        "max_ms": 0.00436,
+        "metallib_sha256": "4a7a8497fcfeaed6c5975596f9f3458dde273f35193c75707bd34f38e4a42c70"
+      },
+      {
+        "mode": "load",
+        "level": "-O1",
+        "msl_bytes": 4433,
+        "air_bytes": 4800,
+        "metallib_bytes": 4747,
+        "msl_sha256": "ebe4651b9913a64d258d14777bb7d08a5dca4d07db87275c0107c42c7fd4fbd8",
+        "llvm_function_sha256": "7a3f975380e4593dd71ed066731fb3ba3c05039c43df775f63078b3af603c500",
+        "median_ms": 0.00325,
+        "min_ms": 0.003229,
+        "max_ms": 0.01954,
+        "metallib_sha256": "4a7a8497fcfeaed6c5975596f9f3458dde273f35193c75707bd34f38e4a42c70"
+      },
+      {
+        "mode": "load",
+        "level": "-O2",
+        "msl_bytes": 4433,
+        "air_bytes": 4800,
+        "metallib_bytes": 4747,
+        "msl_sha256": "ebe4651b9913a64d258d14777bb7d08a5dca4d07db87275c0107c42c7fd4fbd8",
+        "llvm_function_sha256": "7a3f975380e4593dd71ed066731fb3ba3c05039c43df775f63078b3af603c500",
+        "median_ms": 0.003256,
+        "min_ms": 0.003233,
+        "max_ms": 0.017369,
+        "metallib_sha256": "4a7a8497fcfeaed6c5975596f9f3458dde273f35193c75707bd34f38e4a42c70"
+      },
+      {
+        "mode": "all",
+        "level": "-O1",
+        "msl_bytes": 9108,
+        "air_bytes": 4800,
+        "metallib_bytes": 4747,
+        "msl_sha256": "321f60efc9b360dec3c988deb506df4ce0ee41bd302052bcea01341575f0e0a1",
+        "llvm_function_sha256": "7a3f975380e4593dd71ed066731fb3ba3c05039c43df775f63078b3af603c500",
+        "median_ms": 0.00326,
+        "min_ms": 0.003237,
+        "max_ms": 0.010556,
+        "metallib_sha256": "4a7a8497fcfeaed6c5975596f9f3458dde273f35193c75707bd34f38e4a42c70"
+      },
+      {
+        "mode": "all",
+        "level": "-O2",
+        "msl_bytes": 9108,
+        "air_bytes": 4800,
+        "metallib_bytes": 4747,
+        "msl_sha256": "321f60efc9b360dec3c988deb506df4ce0ee41bd302052bcea01341575f0e0a1",
+        "llvm_function_sha256": "7a3f975380e4593dd71ed066731fb3ba3c05039c43df775f63078b3af603c500",
+        "median_ms": 0.00325,
+        "min_ms": 0.003231,
+        "max_ms": 0.028031,
+        "metallib_sha256": "4a7a8497fcfeaed6c5975596f9f3458dde273f35193c75707bd34f38e4a42c70"
+      }
+    ],
+    "production_optimizer_sha256": "025724fd6ae608aed2b22cfa2f0e2e248b592e1ad374286d5b468d1e598c39e1",
+    "experimental_optimizer_sha256": "f03405be8c1d40f8c0e6f75034a7ca92ea1172bf441db7afbb1e3a593a7225ac",
+    "fixture_sha256": "9f541d2fc5eb7d6e9be7419f140255fad3fc1257a60f86cb4e0a5f238e5ebda3"
+  },
+  "paired_varying_probe": {
+    "required_location": 7,
+    "mac_compile": true,
+    "ios_compile": true,
+    "g13g_pipeline_archive_bytes": 27888,
+    "gpu_readback": true,
+    "gpu_path": "Direct main0_gs capture with required locn7; all captured words across 6000 vertices",
+    "gpu_checks": 864001,
+    "gpu_failures": 0
+  },
+  "compile_level_method": "P50 and P90 MSL byte sizes within each of cs/ps/vs; 3 serial rounds with level order rotated; median elapsed metal -c plus metallib per case; source unit uncut; not pipeline archive or GPU timing",
+  "runtime_source_depth": {
+    "method": "metal_kernel helper using public Metal source API with language 4.0, preserveInvariance YES and relaxed math, matching host source-path options",
+    "results": [
+      {
+        "parentheses": 64,
+        "status": "ok",
+        "output": [
+          1
+        ]
+      },
+      {
+        "parentheses": 300,
+        "status": "error",
+        "bracket_limit": true,
+        "error": "bracket nesting level exceeded maximum of 256"
+      },
+      {
+        "parentheses": 600,
+        "status": "error",
+        "bracket_limit": true,
+        "error": "bracket nesting level exceeded maximum of 256"
+      }
+    ],
+    "context": "Default public options before the host fix; retained as negative controls"
+  },
+  "runtime_source_fix": {
+    "base_commit": "0a3bb6f1",
+    "test": "dm/gfx/tests/t_runtime_source.m",
+    "metal_validation": true,
+    "checks": 107,
+    "failures": 0,
+    "argument_selector": "setAdditionalCompilerArguments:",
+    "arguments": "-fbracket-depth 1024",
+    "documented_api": false,
+    "expression_depths": [
+      64,
+      300,
+      600,
+      1020
+    ],
+    "ladder_depths": [
+      300,
+      600
+    ],
+    "ladder_limits": "0, 1, 31, 32, 128, depth-1, depth, depth+1",
+    "excessive_expression_depth": 1025,
+    "excessive_depth_rejected_at": 1024,
+    "missing_hook": "explicit MTLLibraryErrorUnsupported",
+    "requires_xcode": false,
+    "shader_rewriting": false,
+    "chain_changed": false,
+    "game_smoke": "not run: required run/save is missing",
+    "library_loading_checks": 737,
+    "library_loading_failures": 0,
+    "ios_host_source_compile": "pass, iOS 26 target; no device execution",
+    "docs_and_env_tests": 8,
+    "docs_and_env_failures": 0,
+    "regression_report": "runtime-source-depth/report.md",
+    "regression_baseline": "0a3bb6f1",
+    "regression_status": "ERROR: run/save missing before gameplay",
+    "regression_shader_counts": [
+      28669,
+      28669
+    ],
+    "regression_changed_msl": 0,
+    "regression_changed_reflection": 0,
+    "regression_changed_variants": 0,
+    "regression_interface_failures": 0,
+    "c_lint": {
+      "clang_tidy_version": "23.1.4",
+      "new_test_findings": 0,
+      "candidate_findings": 41,
+      "unchanged_head_findings": 41,
+      "file_check_pairs_both": 12,
+      "new_findings_vs_head": 0,
+      "ratchet_status": "FAIL: pre-existing nvn_mtl.m unix.cstring.NullArg count is 3 versus stored baseline 2"
+    }
+  }
+}

@@ -81,6 +81,44 @@ Game-specific findings. The general host changes they led to are listed under [F
 - Shaders: `Shader/*.bfsha.zs` (BNSH; `material.bfsha` holds most) and the layout shaders in `Shader/ApplicationPackage.Nin_NX_NVN.release.sarc.zs`.
 - **Resolved in the host: duplicate pipeline keys from unused colour state.** MacNativeGames commit `f3e2f66`, reported in [PR #196](https://github.com/seedds/nxnative/pull/196), found 8,479 of 24,146 recorded render pipelines (35%) differed only in unused state. The general normalization and prewarm deduplication are ported; this is the source project's measurement, with no new gameplay or prewarm-count measurement on this game here.
 
+- **Current, optional runtime-source depth fix, 2026-12-01:** the Mac [runtime-source loader](../../../docs/reference/shaders.md#bracket-nesting-past-the-front-ends-256) now sets the 1024 parser limit through a guarded compiler-argument hook; chain `c7c740c23524` and the offline libraries are unchanged. Full local regression against `0a3bb6f1` rebuilt both Mac hosts, with 28,669/28,669 shaders, zero MSL/reflection/variant changes and no interface mismatches. Its status is ERROR before smoke because `run/save` is missing. The synthetic runtime-loader GPU checks pass; this title's live source-compilation path and gameplay were not exercised. Report: `<NSP folder>/<id>-work/regress/reports/runtime-source-depth/report.md`.
+
+### Direct Metal compiler-boundary audit
+
+**Current, 2026-12-01, Mac M1, chain `c7c740c23524`:** read-only census of the complete
+Mac shader image, with SHA-256 over each distinct metallib payload. Across all variants,
+62,066 names have 55,342 unique contents and exactly 55,342 distinct image ranges:
+6,724 aliases already share storage. Logical bytes are 2,494,914,269 versus 2,262,629,601
+unique payload bytes, saving 232,284,668 bytes (221.52 MiB), before alignment/index overhead.
+The 28,669 base-library names alone have 25,287 unique contents/ranges and save 110,268,174
+bytes (105.16 MiB). No identical metallib content occupies multiple ranges in this image.
+This verifies existing cache-blob/image sharing, not semantic deduplication of different bytes.
+
+Six sources were selected by MSL byte-size quantile within compute, pixel and vertex
+stages (P50 and P90 per stage). Each full, uncut MSL unit compiled and linked on Mac at
+`-O1`, `-O2` and `-Os` with the chain's remaining flags, including depth 1024. Three serial
+rounds rotated optimization-level order; times are the median compiler-plus-metallib
+elapsed time. They are not native pipeline code sizes or gameplay timings.
+
+| Stage/sample | O1 library bytes | O2 library bytes | Os library bytes | O1/O2/Os median ms |
+|---|---:|---:|---:|---|
+| cs P50 | 20,325 | 20,277 | 20,277 | 273.7/280.9/282.7 |
+| cs P90 | 32,501 | 32,389 | 32,389 | 330.8/342.5/343.0 |
+| ps P50 | 50,529 | 50,273 | 50,289 | 279.8/289.0/294.2 |
+| ps P90 | 154,736 | 153,616 | 153,648 | 830.6/913.9/915.7 |
+| vs P50 | 100,500 | 99,172 | 99,172 | 173.4/197.8/196.1 |
+| vs P90 | 143,892 | 138,468 | 138,516 | 218.7/247.0/245.2 |
+
+All 18 source/level combinations compiled. O2 libraries are 0.24–3.77% smaller in this
+sample, with higher median compile/link time in every case; Os is similar. No tier or
+math policy changed. Pipeline archives, specialized native code, GPU time, frame output,
+iOS and gameplay were not compared for these levels. The route's missing `run/save`
+continues to prevent its existing matched gameplay check.
+
+Methods and safe aggregate results: [compiler-boundary review](../../../docs/reports/direct-metal-boundary.md#7-additional-validation)
+and [validation data](../../../docs/reports/direct-metal-validation.json). Experiment scripts,
+selected game MSL and raw artifacts stay in `<NSP folder>/<id>-work/metal-boundary-review/`.
+
 ## Mac routes
 
 - **Layered-clear review, 2026-11-01 (#808): incomplete runtime validation.** All 28,669 shaders built without failures. The baseline cave route completed at 59.8 fps with no red diagnostics. The candidate stopped at frame 1,500 immediately after focus changed to 2 and notification 15 was consumed: its main thread waited in `h_oe_PopMsg`, with GPU fences submitted/completed both 1,502 and the present queue drained. This was a focus pause, not an outstanding GPU wait. The foreground-controlled repeat was stopped at the maintainer's request during pipeline preparation, so this game is not recorded as validated for the change.

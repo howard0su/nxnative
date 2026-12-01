@@ -10,6 +10,25 @@ static os_unfair_lock g_live_index = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t g_live_build = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_live_python, *g_live_compiler, *g_live_cache;
 
+// The public Metal source API has no bracket-depth option. Its Mac compiler's
+// undocumented argument entry point accepts cc1 spelling (a space, not the driver's '=') and
+// lets bundled runtime-source compilation use the same 1024 limit as offline
+// builds without Xcode or a shader/control-flow rewrite. This is a workaround
+// for that API limit; fail explicitly if the runtime no longer exposes the hook.
+static BOOL live_source_configure(MTLCompileOptions *options, NSError **error) {
+    SEL arguments = NSSelectorFromString(@"setAdditionalCompilerArguments:");
+    if (![options respondsToSelector:arguments]) {
+        if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
+            userInfo:@{NSLocalizedDescriptionKey: @"NVN runtime-source compiler cannot configure bracket-depth=1024 on this Metal runtime"}];
+        return NO;
+    }
+    options.languageVersion = MTLLanguageVersion4_0;
+    options.preserveInvariance = YES;
+    options.mathMode = MTLMathModeRelaxed;
+    ((void (*)(id, SEL, NSString *))objc_msgSend)(options, arguments, @"-fbracket-depth 1024");
+    return YES;
+}
+
 static void live_configure(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -104,6 +123,11 @@ static void live_compile(NSString *key, const NVNshaderData *sd) {
     pthread_mutex_unlock(&g_live_build);
 }
 #else
+static BOOL live_source_configure(__unused MTLCompileOptions *options, NSError **error) {
+    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
+        userInfo:@{NSLocalizedDescriptionKey: @"NVN runtime-source compilation is available only on Mac"}];
+    return NO;
+}
 static NSDictionary *live_lookup(__unused NSString *key) { return nil; }
 static NSString *live_artifact(__unused NSString *name) { return nil; }
 #endif

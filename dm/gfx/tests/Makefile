@@ -647,6 +647,8 @@ t_pso_admission: t_pso_admission.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pso_admission.m $(MTL_T_SRC) $(FW)
 t_library_data: t_library_data.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_library_data.m $(MTL_T_SRC) $(FW)
+t_runtime_source: t_runtime_source.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_runtime_source.m $(MTL_T_SRC) $(FW)
 t_pkg_edges_oom: t_pkg_edges_oom.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_pkg_edges_oom.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_pso_admission

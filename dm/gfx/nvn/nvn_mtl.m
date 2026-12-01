@@ -9453,9 +9453,7 @@ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
                 NSString *source = [NSString stringWithContentsOfFile:sourcePath encoding:NSUTF8StringEncoding error:nil];
                 if (source) {
                     MTLCompileOptions *options = [MTLCompileOptions new];
-                    options.languageVersion = MTLLanguageVersion4_0;
-                    options.preserveInvariance = YES;
-                    options.mathMode = MTLMathModeRelaxed;
+                    if (!live_source_configure(options, err)) return nil;
                     plain_compile_begin();
                     NSError *error = nil;
                     id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:options error:&error];
