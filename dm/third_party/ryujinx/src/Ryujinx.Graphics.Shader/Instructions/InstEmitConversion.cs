@@ -143,8 +143,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 };
             }
 
-            // We don't need to handle conversions between FP16 <-> FP32
-            // since we do FP16 operations as FP32 directly.
+            // Unpacked FP16 values use FP32 operands in IR. The unpack/pack boundaries handle their conversions;
+            // native half arithmetic on Direct Metal rounds internally and returns the lane as FP32.
             // FP16 <-> FP64 conversions are invalid.
             if (srcType == DstFmt.F32 && dstType == DstFmt.F64)
             {

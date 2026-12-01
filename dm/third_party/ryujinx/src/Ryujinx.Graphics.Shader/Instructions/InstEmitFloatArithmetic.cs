@@ -1,3 +1,4 @@
+using System;
 using Ryujinx.Graphics.Shader.Decoders;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
@@ -255,7 +256,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, op.NegA, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, op.BSwizzle, op.SrcB, op.NegB, op.AbsB);
 
-            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: true, op.Dest, op.Sat);
+            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: true, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, op.BSwizzle));
         }
 
         public static void Hadd2I(EmitterContext context)
@@ -265,7 +266,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, op.NegA, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, op.BimmH0, op.BimmH1);
 
-            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: true, op.Dest, op.Sat);
+            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: true, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, HalfSwizzle.F16));
         }
 
         public static void Hadd2C(EmitterContext context)
@@ -275,7 +276,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, op.NegA, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, HalfSwizzle.F32, op.CbufSlot, op.CbufOffset, op.NegB, op.AbsB);
 
-            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: true, op.Dest, op.Sat);
+            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: true, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, HalfSwizzle.F32));
         }
 
         public static void Hadd232i(EmitterContext context)
@@ -285,7 +286,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, op.NegA, false);
             Operand[] srcB = GetHalfSrc(context, op.Imm);
 
-            EmitHadd2Hmul2(context, OFmt.F16, srcA, srcB, isAdd: true, op.Dest, op.Sat);
+            EmitHadd2Hmul2(context, OFmt.F16, srcA, srcB, isAdd: true, op.Dest, op.Sat, UseNativeHalf(context, OFmt.F16, op.ASwizzle, HalfSwizzle.F16));
         }
 
         public static void Hfma2R(EmitterContext context)
@@ -296,7 +297,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcB = GetHalfSrc(context, op.BSwizzle, op.SrcB, op.NegA, false);
             Operand[] srcC = GetHalfSrc(context, op.CSwizzle, op.SrcC, op.NegC, false);
 
-            EmitHfma2(context, op.OFmt, srcA, srcB, srcC, op.Dest, op.Sat);
+            EmitHfma2(context, op.OFmt, srcA, srcB, srcC, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, op.BSwizzle, op.CSwizzle));
         }
 
         public static void Hfma2I(EmitterContext context)
@@ -307,7 +308,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcB = GetHalfSrc(context, op.BimmH0, op.BimmH1);
             Operand[] srcC = GetHalfSrc(context, op.CSwizzle, op.SrcC, op.NegC, false);
 
-            EmitHfma2(context, op.OFmt, srcA, srcB, srcC, op.Dest, op.Sat);
+            EmitHfma2(context, op.OFmt, srcA, srcB, srcC, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, HalfSwizzle.F16, op.CSwizzle));
         }
 
         public static void Hfma2C(EmitterContext context)
@@ -318,7 +319,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcB = GetHalfSrc(context, HalfSwizzle.F32, op.CbufSlot, op.CbufOffset, op.NegA, false);
             Operand[] srcC = GetHalfSrc(context, op.CSwizzle, op.SrcC, op.NegC, false);
 
-            EmitHfma2(context, op.OFmt, srcA, srcB, srcC, op.Dest, op.Sat);
+            EmitHfma2(context, op.OFmt, srcA, srcB, srcC, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, HalfSwizzle.F32, op.CSwizzle));
         }
 
         public static void Hfma2Rc(EmitterContext context)
@@ -329,7 +330,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcB = GetHalfSrc(context, op.CSwizzle, op.SrcC, op.NegA, false);
             Operand[] srcC = GetHalfSrc(context, HalfSwizzle.F32, op.CbufSlot, op.CbufOffset, op.NegC, false);
 
-            EmitHfma2(context, op.OFmt, srcA, srcB, srcC, op.Dest, op.Sat);
+            EmitHfma2(context, op.OFmt, srcA, srcB, srcC, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, op.CSwizzle, HalfSwizzle.F32));
         }
 
         public static void Hfma232i(EmitterContext context)
@@ -340,7 +341,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcB = GetHalfSrc(context, op.Imm);
             Operand[] srcC = GetHalfSrc(context, HalfSwizzle.F16, op.Dest, op.NegC, false);
 
-            EmitHfma2(context, OFmt.F16, srcA, srcB, srcC, op.Dest, saturate: false);
+            EmitHfma2(context, OFmt.F16, srcA, srcB, srcC, op.Dest, saturate: false, UseNativeHalf(context, OFmt.F16, op.ASwizzle, HalfSwizzle.F16, HalfSwizzle.F16));
         }
 
         public static void Hmul2R(EmitterContext context)
@@ -350,7 +351,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, false, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, op.BSwizzle, op.SrcB, op.NegA, op.AbsB);
 
-            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: false, op.Dest, op.Sat);
+            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: false, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, op.BSwizzle));
         }
 
         public static void Hmul2I(EmitterContext context)
@@ -360,7 +361,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, op.NegA, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, op.BimmH0, op.BimmH1);
 
-            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: false, op.Dest, op.Sat);
+            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: false, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, HalfSwizzle.F16));
         }
 
         public static void Hmul2C(EmitterContext context)
@@ -370,7 +371,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, false, op.AbsA);
             Operand[] srcB = GetHalfSrc(context, HalfSwizzle.F32, op.CbufSlot, op.CbufOffset, op.NegA, op.AbsB);
 
-            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: false, op.Dest, op.Sat);
+            EmitHadd2Hmul2(context, op.OFmt, srcA, srcB, isAdd: false, op.Dest, op.Sat, UseNativeHalf(context, op.OFmt, op.ASwizzle, HalfSwizzle.F32));
         }
 
         public static void Hmul232i(EmitterContext context)
@@ -380,7 +381,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcA = GetHalfSrc(context, op.ASwizzle, op.SrcA, false, false);
             Operand[] srcB = GetHalfSrc(context, op.Imm32);
 
-            EmitHadd2Hmul2(context, OFmt.F16, srcA, srcB, isAdd: false, op.Dest, op.Sat);
+            EmitHadd2Hmul2(context, OFmt.F16, srcA, srcB, isAdd: false, op.Dest, op.Sat, UseNativeHalf(context, OFmt.F16, op.ASwizzle, HalfSwizzle.F16));
         }
 
         private static void EmitFadd(
@@ -511,6 +512,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             SetFPZnFlags(context, res, writeCC, fpType);
         }
 
+        // Preserve the half-precision arithmetic boundary on Direct Metal. In particular, FP32 FMA followed by PackHalf2x16
+        // can double-round a value near a half midpoint; HalfFusedMultiplyAdd rounds the fused result directly to half.
+        // FP32 sources (including constant-bank operands) and OFmt.F32 results must retain FP32 arithmetic: casting an input
+        // to half would lose precision before the operation. This is the Maxwell equivalent of AUseNativeHalf.
+        // The SPIR-V backend keeps its existing FP32 lane lowering; only Metal supports these native-half IR operations.
+        private static bool UseNativeHalf(EmitterContext context, OFmt oFmt, params HalfSwizzle[] swizzles) =>
+            context.TranslatorContext.Options.TargetLanguage == TargetLanguage.Metal
+            && oFmt != OFmt.F32
+            && Array.TrueForAll(swizzles, swizzle => swizzle != HalfSwizzle.F32);
+
         private static void EmitHadd2Hmul2(
             EmitterContext context,
             OFmt swizzle,
@@ -518,13 +529,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcB,
             bool isAdd,
             int rd,
-            bool saturate)
+            bool saturate,
+            bool nativeHalf)
         {
             Operand[] res = new Operand[2];
 
             for (int index = 0; index < res.Length; index++)
             {
-                if (isAdd)
+                if (nativeHalf)
+                {
+                    res[index] = context.Add(isAdd ? Instruction.HalfAdd : Instruction.HalfMultiply, Local(), srcA[index], srcB[index]);
+                }
+                else if (isAdd)
                 {
                     res[index] = context.FPAdd(srcA[index], srcB[index]);
                 }
@@ -546,13 +562,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand[] srcB,
             Operand[] srcC,
             int rd,
-            bool saturate)
+            bool saturate,
+            bool nativeHalf)
         {
             Operand[] res = new Operand[2];
 
             for (int index = 0; index < res.Length; index++)
             {
-                res[index] = context.FPFusedMultiplyAdd(srcA[index], srcB[index], srcC[index]);
+                res[index] = nativeHalf
+                    ? context.Add(Instruction.HalfFusedMultiplyAdd, Local(), srcA[index], srcB[index], srcC[index])
+                    : context.FPFusedMultiplyAdd(srcA[index], srcB[index], srcC[index]);
                 res[index] = context.FPSaturate(res[index], saturate);
             }
 
