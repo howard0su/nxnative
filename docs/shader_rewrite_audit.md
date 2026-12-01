@@ -1208,6 +1208,23 @@ What backs the Direct column above. Reproduce with the pinned tools
   one over its own size: the correctness case never happens here, and the attribute only recodes
   them. Retranslated on chain `9feb19cefc7b`, which puts the floor in the generator, all 257 lose
   that line and nothing else in their MSL; their reflection differs only in its chain fields.
+- **Half (FP16), read from the shipped library.** No shader of it is refused for a half reason,
+  and half reaches it in three separate ways. 14,493 shaders hold half only in the pulled vertex
+  input decode (`dmsh_pull.metal` `dm_decode`, the format's half case: `as_type<half4>(ushort4(c))`
+  widened to `float4`, exact). 107 do packed-half work (44 pixel, 56 vertex, 7 compute: 343 lane
+  unpacks and 260 pack sites), which comes from the Maxwell half-pair emitters, shared with the
+  Ampere ones: `GetHalfUnpacked` / `GetHalfPacked` unpack the two lanes to FP32, do the operation
+  there and pack once with `PackHalf2x16(..., preserveRounding: true)`, the flag that only keeps
+  `PropagatePack` from folding the pack away; Direct lowers those two instructions as
+  `float(as_type<half2>(x)[i])` and `as_type<uint>(half2(a, b))`, so both routes compute the same
+  way and no Python pass is in between. Nothing declares a half-typed Metal texture, because a
+  16-bit float format samples through a float-typed view: what quantizes those targets is the
+  store guard's `DMSH_ROUND_F16` class (entry 18), now checked on the GPU through Direct. What
+  stays unmeasured is the FP32-lane emulation of a Maxwell `HFMA2`: the product and the add
+  happen in FP32 and the result is packed once, which is a second rounding against the Orin's
+  half-precision fused multiply-add. The Ampere set measured that class - 8 programs, 83 lanes,
+  1 ULP, and on every one Direct held the Orin's bits while the legacy result was off - but the
+  Maxwell side has no recorded program of its own.
 - **Direct's own suite.** `DMSH_TEST_XLATE=dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate
   PYTHONPATH=dm/ios/tools:. python3 -m unittest dm.gfx.tests.test_dmsh_metal_codegen`: 61 tests,
   all pass in about two minutes. Two things the command above carries: the file has no `__main__`
