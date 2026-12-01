@@ -934,6 +934,59 @@ kernel void k(device uint* data [[buffer(0)]], uint tid [[thread_position_in_gri
                         words[i] = 0
                     self.assertEqual(result, words)
 
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_the_direct_blend_guard_truncates_a_16_bit_float_target_toward_zero(self):
+        # DMSH_ROUND_F16 (dm/gfx/nvn/dmsh_abi.h): NVIDIA converts a colour into a 16-bit float target toward
+        # zero, where Apple's newer GPUs round to nearest even (docs/reference/rendering.md, "align color stores
+        # with the FP16 rounding ABI"). test_dmsh_blend_zero.py checks the legacy text and its CPU rule; this is
+        # that rule on the helper the Direct generator emits, run on this Mac's GPU.
+        import metal_kernel
+        import test_dmsh_nvn2_buffers as graphics
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (ampere.EXIT,), header=graphics.PS_SPH, stage='ps', stage_bank=29)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+            self.assertIn('if (roundMode == 4u)', source)   # the F16 class of the guard, behind the state word
+            self.assertTrue(json.loads((root / 'metal.res.json').read_text())['metal']['blend_fixup'])
+            source += """
+constant DmBlendState dm_test_state = { 0u, 4u };   // round: DMSH_ROUND_F16 for colour output 0
+kernel void dm_rop_f16(device uint* io [[buffer(0)]], uint i [[thread_position_in_grid]])
+{
+    float4 c = as_type<float4>(uint4(io[i], 0u, 0u, 0x3f800000u));
+    io[i] = as_type<uint>(dm_blend_color(c, dm_test_state, 0u).x);
+}
+"""
+            import math, struct
+
+            def bits_of(value): return struct.unpack('>I', struct.pack('>f', value))[0]
+
+            def truncated(bits):   # the float on the 16-bit float grid, toward zero, as the guard's rule
+                x = struct.unpack('>f', struct.pack('>I', bits))[0]
+                if math.isnan(x) or math.isinf(x): return bits
+                if abs(x) < 2.0 ** -24: return bits & 0x80000000   # below the smallest half: a zero of its sign
+                if abs(x) > 65504.0: return (bits & 0x80000000) | bits_of(65504.0)
+                e = math.floor(math.log2(abs(x)))
+                step = 2.0 ** (e - 10) if e >= -14 else 2.0 ** -24
+                return (bits & 0x80000000) | bits_of(math.floor(abs(x) / step) * step)
+
+            values = []
+            for k in range(-26, 17):   # a power of two, one half ULP above it, and one float ULP above that
+                for factor in (1.0, 1.0 + 2.0 ** -10, 1.0 + 2.0 ** -11, 1.0 + 2.0 ** -22):
+                    values += [math.ldexp(factor, k), -math.ldexp(factor, k)]
+            values += [0.0, -0.0, 65504.0, 65520.0, 1e30, -1e30, struct.unpack('>f', b'\x7f\xc0\x00\x01')[0],
+                       float('inf'), float('-inf'), struct.unpack('>f', b'\x00\x00\x00\x01')[0]]
+            def nearest(bits):   # what Apple's newer GPUs do to the same colour: round to nearest even
+                x = struct.unpack('>f', struct.pack('>I', bits))[0]
+                if math.isnan(x) or math.isinf(x) or abs(x) > 65504.0: return bits
+                return bits_of(struct.unpack('>e', struct.pack('>e', x))[0])
+
+            want = [truncated(bits_of(v)) for v in values]
+            got = metal_kernel.run(source, 'dm_rop_f16', [bits_of(v) for v in values], len(values))[:len(values)]
+            self.assertEqual(got, want)
+            self.assertNotEqual([nearest(bits_of(v)) for v in values], got)   # the rule checked is not Metal's own
+
     def test_the_threadgroup_size_is_named_only_where_a_pipeline_can_refuse_it(self):
         # dmsh_rewrite.max_threads' rule, on the IR: a threadgroup of up to 384 threads fits even a kernel that
         # takes the most registers a thread can have, so the attribute would only change that kernel's code

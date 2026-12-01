@@ -579,10 +579,13 @@ Stage-only and later ones follow the same table.
   `dm_blend_off`, and `BlendFixup` in the typed reflection, which `finish_direct` records as the
   same `blend_zero` key the host already reads
   (`dm/gfx/nvn/nvn_mtl.m`, `nvn_refl.m`).
-- **Verdict:** done, with one thing to verify on the GPU: the reference entry
-  "align color stores with the FP16 rounding ABI" changed the store rounding, so
-  `dm/gfx/tests/test_dmsh_blend_zero.py` and `t_blend_zero` should get a Direct twin before the
-  key is trusted.
+- **Verdict:** done, and the store rounding now has its Direct twin:
+  `test_dmsh_metal_codegen.py`
+  `test_the_direct_blend_guard_truncates_a_16_bit_float_target_toward_zero` runs the emitted
+  `dm_blend_color` F16 class on this Mac's GPU over the power-of-two grid and the half-ULP and
+  edge cases against the CPU rule of `test_dmsh_blend_zero.py` `test_f16_rule`, and shows the
+  result is not nearest-even. `t_blend_zero` and `t_rop_round` keep the host side (the state word,
+  the probe that decides whether the class is used at all).
 
 ### 19. `dmsh_metalwa` - two workarounds for Apple's Metal GPU compiler
 
