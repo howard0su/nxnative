@@ -106,14 +106,20 @@ static void finalized_upload(int write_after_record) {
     mtl_sub_begin(); id<MTLTexture> registered = tex_by_id(1);
     CHECK(registered && registered.width == 4, "finalized registered descriptor resolves a Metal texture");
     CHECK(tex_fit(2, tex_by_id(2), MTLTextureType2DArray, NVN_DPF_FLOAT, &compatible_id), "late compatible view resolves");
+    void *late_view = g_treg[1].view, *late_alt = g_treg[2].alt;
     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "registered descriptor upload completed");
-    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "late descriptor views retire at submission end");
+    // The ghost owner still resolves this finalized serial. Keep its cached views across submissions; pool finalization below
+    // ends that ownership and must release every view. Submission-only retirement applies to views without an owner.
+    CHECK(g_treg[1].view == late_view && late_view && g_treg[2].alt == late_alt && late_alt,
+          "owner-held late descriptor views remain cached after submission end");
     // Resolve again: a retired serial may already hold an NvPkg in the ghost cache.
     mtl_sub_begin(); mtl_exec(nvn_rec_linear(handle, NULL));
     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "recorded snapshot can be replayed again");
     CHECK(!memcmp(mem+131072, pixels, sizeof pixels), "replayed retired snapshot keeps its CPU content");
-    mtl_reg_tex(1,NULL,NULL); mtl_reg_tex(2,NULL,NULL); h_nvnCommandBufferFinalize(&cmd);
+    h_nvnCommandBufferFinalize(&cmd);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool);
+    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "pool finalization releases owner-held late descriptor views");
+    mtl_reg_tex(1,NULL,NULL); mtl_reg_tex(2,NULL,NULL);
     CHECK(!tex_cpu_written(&snap), "pool finalization drops retired CPU classification");
     defer_drain(); munmap(mem,len);
 }

@@ -166,6 +166,8 @@ static void expect_two(unsigned stage,unsigned slot,float x0,float d0,float d1) 
 
 static int run(void) { @autoreleasepool {
     crash_install(); mtl_init();
+    // supportsRaytracing also covers the pre-Apple9 software implementation, which rejects Metal 4 AS descriptors.
+    if (![g_dev supportsFamily:MTLGPUFamilyApple9]) { puts("SKIP: Metal 4 ray tracing requires Apple GPU family 9 or later"); return 0; }
     CHECK(g_dev.supportsRaytracing,"Metal device supports ray tracing");
     if (!g_dev.supportsRaytracing) return 1;
     calculate=as_proc("nvnDeviceCalculateAccelerationStructureMemoryRequirements");

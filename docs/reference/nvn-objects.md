@@ -309,9 +309,25 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 
 - **Symptom:** GPU and resident memory keep growing during texture streaming while pool, residency and serial-object counts stay nearly flat, with no freed pool buffers alive.
 - **Cause:** texture descriptors copy their NVN texture metadata, so they remain readable after the API object's `Finalize`. Their cached Metal views, however, were released only when the descriptor ID was registered again. A game that streams textures into new IDs left those uploads retained indefinitely after their serial and shared-view entries had been removed.
-- **Fix:** index descriptors by texture serial and retire their cached base, compatible-type and image views at `mtl_tex_release`, through deferred release behind the GPU fence. Preserve the descriptor metadata: a late read resolves it through `tex_mtl` and caches its views for that submission, then retires them at commit. `t_cpu_tex` checks multiple descriptors, ID replacement and pixel-correct recorded replay after finalization and API-object reuse.
+- **Fix:** index descriptors by texture serial and retire their cached base, compatible-type and image views at `mtl_tex_release`, through deferred release behind the GPU fence. Preserve the descriptor metadata: a late read resolves it through `tex_mtl`. A view whose backing remains in the resource owner stays cached across submissions until owner invalidation or pool finalization; an unowned late view retires at commit. `t_cpu_tex` checks multiple descriptors, ID replacement, retained late views, their cleanup at pool finalization, and pixel-correct recorded replay after finalization and API-object reuse.
 - **Found on:** [Xenoblade Chronicles: Definitive Edition](../../dm/games/0100FF500E34A000/README.md#memory).
 - **IDs marked gone:** an ID whose memory pool is finalized, or that `mtl_reg_tex_gone` marks, now releases every cached view (`treg_gone` → `treg_drop_views`), as unregistering it does. Before, it released only the primary view, and the image view when the primary existed, so the compatible-type view (`tex_fit`) and the pool tables' views (`pool_fit`) kept their texture (a pool-backed linear texture keeps the whole pool buffer) until the ID was registered with other data. Registering the same data does not drop views. `t_tex_fit_root` (PR #923) watches both views through a descriptor gone, a pool finalize and a gone followed by the same registration: they stay alive and readable until the open submission completes, then go; the old `treg_gone` fails the three gone cases. Found in review, not on a game: the measured Zelda retirements had no compatible views cached, and no game's memory saving has been measured.
+
+### A synthetic completion counter wakes later GPU readbacks early
+
+- **Symptom:** `t_feedback` intermittently fails `the pool copy holds the depth visible at each barrier`; its readback can still contain zero even though a later observation sees the expected depth values.
+- **Cause:** `reuse_tables_case` assigned `g_done = g_fence + 1` to test the pool-table spare cache. A concurrent real completion callback could read that synthetic counter and raise the shared event to it. Restoring the CPU counters did not undo the monotonic event signal, so the next real submission's wait could finish before its GPU writes.
+- **Fix:** the fixture gives the table back during an open submission, verifies that it cannot yet be reused, then commits and waits for that actual fence before checking reuse. It never writes the production completion counters.
+- **Check:** 24 complete feedback-fixture runs on Mac M1, covering the encode thread on/off and cut busy limits 0, 1 and 2, all pass. The original depth pixel checks remain.
+- **Found on:** synthetic graphics tests; no game failure is attributed to it.
+
+### Retirement tests race GPU completion feedback
+
+- **Symptom:** `t_pkg_evict` intermittently fails `the freed copy left the residency set`, although the serial and descriptor have already been evicted.
+- **Cause:** a fast GPU fence wait does not wait for the CPU feedback handler's deferred-release drain. The fixture could submit its next fence before the previous handler destroyed the package; the package's texture then correctly retired behind a later fence than the test expected. A dispatch barrier alone could also precede delivery of that feedback.
+- **Fix:** the fixture's submission helper adds a completion block, waits for its semaphore and joins the serial feedback queue before advancing to the next submission. This waits for the cleanup phase the assertion measures; runtime fence and retirement semantics stay unchanged.
+- **Check:** 48 consecutive Metal-validated eviction runs on Mac M1 pass, retaining the physical residency, reload, pin, GPU-written texture and owner-invariant checks.
+- **Found on:** the synthetic memory-pressure fixture; no game failure is attributed to it.
 
 ### Texture ID views revalidated only for the serials that changed
 

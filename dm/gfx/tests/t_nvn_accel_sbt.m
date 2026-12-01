@@ -107,7 +107,10 @@ static void check_probes(void) {
 }
 
 static int sbt_run(void) { @autoreleasepool {
-    crash_install();mtl_init();CHECK(g_dev.supportsRaytracing,"device supports actual ray queries");if(!g_dev.supportsRaytracing)return 1;
+    crash_install(); mtl_init();
+    // supportsRaytracing also covers the pre-Apple9 software implementation, which rejects Metal 4 AS descriptors.
+    if (![g_dev supportsFamily:MTLGPUFamilyApple9]) { puts("SKIP: Metal 4 ray tracing requires Apple GPU family 9 or later"); return 0; }
+    CHECK(g_dev.supportsRaytracing,"device supports actual ray queries");if(!g_dev.supportsRaytracing)return 1;
     calculate=as_proc("nvnDeviceCalculateAccelerationStructureMemoryRequirements");build_as=as_proc("nvnCommandBufferBuildAccelerationStructures");
     copy_as=as_proc("nvnCommandBufferCopyAccelerationStructure");compact_as=as_proc("nvnCommandBufferCompactAccelerationStructure");
     if(posix_memalign((void **)&memory,getpagesize(),memory_size))return 2;memset(memory,0,memory_size);

@@ -129,7 +129,13 @@ int main(int argc,char **argv) { @autoreleasepool {
     bind(o2,60);state(0,NULL);dw.first=80;tf_draw(pr,&dw,NULL);state(1,NULL);
     mtl_tf_stats(t1);CHECK(on?t1[2]-t0[2]==1&&g_nubd==1:t1[2]-t0[2]==2,"an inline update that no capture reads leaves the capture pass open");
     S.vbuf[0].address=(uint64_t)upd;S.vbuf[0].size=64;   // a vertex stream the update wrote
+    CHECK(!ubd_conflict(pr,&dw,NULL),"an unused vertex stream overlapping an inline update does not require the update to land");
+    // These ordering cases simulate a vertex read: declare it in reflection as
+    // well as binding its range, so precise inline-update tracking sees it.
+    pr->sh[0]->rf.nv=1;pr->sh[0]->rf.v[0].nvn=0;
+    S.nattr=1;S.attr[0].fmt=NVN_FORMAT_R32F;S.attr[0].stream=0;g_vattr_gen++;
     bind(o3,60);state(0,NULL);dw.first=90;tf_draw(pr,&dw,NULL);state(1,NULL);
+    pr->sh[0]->rf.nv=0;S.nattr=0;memset(&S.attr[0],0,sizeof S.attr[0]);g_vattr_gen++;
     mtl_tf_stats(t2);CHECK(t2[2]-t1[2]==1&&!g_nubd,"a capture that reads an inline update deferred in the open pass starts another pass, after the update");
     S.vbuf[0].address=0;S.vbuf[0].size=0;
     mtl_sub_update(bytes,(uint64_t)o4,60);

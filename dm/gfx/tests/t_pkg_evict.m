@@ -9,7 +9,18 @@ void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
-static void finish(void) { CHECK("submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull)); CHECK("GPU has no submission error", !mtl_last_commit_error()); }
+// This fixture checks CPU-side residency after retirement, not only GPU pixels. Fast waits can return before Metal delivers
+// feedback. Join the callback before starting another submission, so NvPkg's dealloc queues its texture retirement behind
+// the next fence rather than whichever later fence the CPU happened to submit while that callback was delayed.
+static void finish(void) {
+    dispatch_semaphore_t feedback = dispatch_semaphore_create(0);
+    [g_commit_blocks addObject:^{ dispatch_semaphore_signal(feedback); }];
+    CHECK("submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull));
+    int arrived = dispatch_semaphore_wait(feedback, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+    CHECK("submission feedback arrives", arrived);
+    if (arrived) dispatch_sync(g_feedback_q, ^{});
+    CHECK("GPU has no submission error", !mtl_last_commit_error());
+}
 static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
 enum { NT = 4, ID0 = 401 };   // 0 idle, 1 used lately, 2 written by the GPU, 3 pinned
 static uint64_t entry(int id_, uint64_t *dummy) {   // the pool table's entry for id_ after a walk, in a submission of its own
