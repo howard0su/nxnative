@@ -182,7 +182,11 @@ class BracketDepth(Tmp):
     def test_the_build_and_ios_take_the_same_depth(self):   # dmsh_build.py is a script, so its value is read from its source
         tree = ast.parse((REPO / 'dm/gfx/tools/dmsh_build.py').read_text())
         mac = next(ast.literal_eval(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign) and [getattr(t, 'id', None) for t in n.targets] == ['METAL_DEPTH'])
+        self.assertEqual(mac, ['-fbracket-depth=1024'])
         self.assertEqual(mac, ios_metal.DEPTH)
+        dryrun = ast.parse((REPO / 'dm/gfx/tools/dmsh_dryrun.py').read_text())
+        survey = next(ast.literal_eval(n.value) for n in ast.walk(dryrun) if isinstance(n, ast.Assign) and [getattr(t, 'id', None) for t in n.targets] == ['BRACKET'])
+        self.assertEqual(mac, survey)
         self.assertNotIn('bracket', ios_metal.RECORD)
 
     def check(self, metal):

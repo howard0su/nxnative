@@ -75,8 +75,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
                 LoopExitCohort.Apply(context.CurrentFunction.MainBlock, callee => callee >= 0 && callee < subgroupFunctions.Length && subgroupFunctions[callee]);
 
-                // nxnative: a tail-nested if ladder is cut into a flat guarded sequence before either backend sees it
-                IfLadderFlattening.Flatten(context.CurrentFunction.MainBlock, context.NewTemp);
+                // Keep tail-nested ifs: the shader chain raises Metal's bracket limit to 1024.
+                // Guarded ladder flattening increased AIR size and synthetic GPU time; see
+                // docs/reference/shaders.md, "Bracket nesting past the front end's 256".
 
                 // nxnative: SPIR-V has no else-if construct; keep nested Else { If } blocks instead of flattening to ElseIf for GLSL syntax.
                 AstOptimizer.Optimize(context, flattenElseIf: targetLanguage != TargetLanguage.Spirv,
