@@ -3,7 +3,7 @@
 // nvn_mtl.m). Include after nvn_mtl.m.
 static id<MTLRenderPipelineState> pass_pso(NSString *fs, MTLPixelFormat pf) {
     NSError *err = nil;
-    NSString *src = [@"#include <metal_stdlib>\nusing namespace metal;\nstruct A { float4 c; uint iters; };\n"
+    NSString *src = [@"#include <metal_stdlib>\nusing namespace metal;\nstruct A { float4 c; uint iters; uint2 center; };\n"
                      "vertex float4 vs(uint v [[vertex_id]]) { return float4(v == 1 ? 3.0f : -1.0f, v == 2 ? 3.0f : -1.0f, 0, 1); }\n" stringByAppendingString:fs];
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
     id<MTL4Compiler> comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
@@ -38,13 +38,14 @@ static int pass_draw(id<MTLRenderPipelineState> ps, id<MTL4ArgumentTable> at, id
     args_dirty_all();
     return 1;
 }
-// A slow pass (iters steps a fragment) that fills t with colour c
+// Delay the center 8x8 pixels (inside every readback region) while filling t with c. The dependency chain stays long enough to expose
+// early scaler reads, without repeating it over half a million fragments and triggering the GPU watchdog on slower devices.
 static int slow_draw(id<MTLTexture> t, const float c[4], uint32_t iters, int bare) {
     static id<MTLRenderPipelineState> ps; static MTLPixelFormat pf;
     if (!ps || pf != t.pixelFormat) { pf = t.pixelFormat;
-        ps = pass_pso(@"fragment float4 fs(constant A &a [[buffer(0)]], float4 p [[position]]) { float x = p.x; for (uint k = 0; k < a.iters; k++) x = fma(x, 1.0000001f, 0.5f);"
+        ps = pass_pso(@"fragment float4 fs(constant A &a [[buffer(0)]], float4 p [[position]]) { float x = p.x; if (all(abs(p.xy - float2(a.center)) < 4.0f)) for (uint k = 0; k < a.iters; k++) x = fma(x, 1.0000001f, 0.5f);"
                        " return x > -1.0f ? a.c : float4(0); }\n", pf); }
-    struct { float c[4]; uint32_t iters, pad[3]; } a = {{c[0], c[1], c[2], c[3]}, iters, {0}};
+    struct { float c[4]; uint32_t iters, pad, center[2]; } a = {{c[0], c[1], c[2], c[3]}, iters, 0, {(uint32_t)t.width / 2, (uint32_t)t.height / 2}};
     return pass_draw(ps, pass_table([g_dev newBufferWithBytes:&a length:sizeof a options:MTLResourceStorageModeShared], nil), t, bare);
 }
 // A pass that copies src into dst texel for texel (the same size)
