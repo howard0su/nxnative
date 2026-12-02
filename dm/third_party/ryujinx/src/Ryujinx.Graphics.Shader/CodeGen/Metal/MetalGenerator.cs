@@ -104,11 +104,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             _writesViewportMask = writesViewportMask;
         }
 
-        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, uint requiredVaryings = 0) =>
+        public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, int[] requiredVaryings = null) =>
             Generate(info, parameters, out _, requiredVaryings);
 
         public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, out MetalReflection reflection,
-            uint requiredVaryings, uint integerInputs = 0, int? meshMemoryId = null, int meshPayloadId = -1, bool meshScratch = false, bool meshStage = false,
+            int[] requiredVaryings, uint integerInputs = 0, int? meshMemoryId = null, int meshPayloadId = -1, bool meshScratch = false, bool meshStage = false,
             (int Location, int Components)[][] transformFeedback = null, bool outputRemap = false)
         {
             if (parameters.Definitions.Stage is not (ShaderStage.Compute or ShaderStage.Vertex or ShaderStage.Fragment) ||
@@ -250,7 +250,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             """;
         }
 
-        private string Generate(out MetalReflection reflection, uint requiredVaryings,
+        private string Generate(out MetalReflection reflection, int[] requiredVaryings,
             (int Location, int Components)[][] transformFeedback, bool outputRemap)
         {
             FindFloatAtomicAdds();
@@ -276,12 +276,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             if (Stage == ShaderStage.Vertex)
             {
-                for (int location = 0; location < 32; location++)
+                foreach (int location in requiredVaryings ?? [])
                 {
-                    if ((requiredVaryings & (1u << location)) != 0)
-                    {
-                        _stageOutputs.TryAdd($"v{location}", (AggregateType.Vector4 | AggregateType.FP32, $"user(locn{location})"));
-                    }
+                    if (location < 0) throw Unsupported("negative paired varying location");
+                    _stageOutputs.TryAdd($"v{location}", (AggregateType.Vector4 | AggregateType.FP32, $"user(locn{location})"));
                 }
             }
             StringBuilder output = new("#include <metal_stdlib>\nusing namespace metal;\n");

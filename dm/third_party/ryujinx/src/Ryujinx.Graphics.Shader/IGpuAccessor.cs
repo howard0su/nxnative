@@ -16,7 +16,7 @@ namespace Ryujinx.Graphics.Shader
         // Fixed VS capture ABI used by the offline Metal geometry path.
         bool QueryGeometryInputFixed() => false;
 
-        uint QueryMetalRequiredVaryings() => 0;
+        int[] QueryMetalRequiredVaryings() => [];
         bool QueryMetalOutputRemap() => false;
         bool QueryMetalMeshScratch() => false;
         bool QueryMetalMeshStage() => false;

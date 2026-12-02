@@ -116,6 +116,22 @@ class MetalCodeGen(unittest.TestCase):
                     self.assertEqual(metal_kernel.run(source, 'main0', [0, value], 1, argument_buffer=True, runtime=True),
                                      [(value * value + 0x80000000) & 0xffffffff, value])
 
+    def test_paired_vertex_locations_keep_high_locations_and_old_mask_jobs(self):
+        header = struct.pack('<32I', 0x000c444a, *([0] * 31))
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for required, expected in (([0, 31, 32, 47], [0, 31, 32, 47]), (0x80000001, [0, 31])):
+                result = self.translate_code(root, 'metal', (ampere.EXIT,), stage='vs', header=header,
+                                             metal_required_varyings=required)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                outputs = json.loads((root / 'metal.res.json').read_text())['metal']['outputs']
+                self.assertEqual(sorted(int(f['attribute'][9:-1]) for f in outputs if f['attribute'].startswith('user(locn')),
+                                 expected)
+                if sys.platform == 'darwin' and shutil.which('xcrun'):
+                    from test_dmsh_alpha import compile_lib
+                    for sdk in ('macosx', 'iphoneos'):
+                        compile_lib((root / 'metal.metal').read_text(), root, f'padding_{sdk}', sdk)
+
     def test_wide_image_min_max_use_one_bounded_native_reduction(self):
         import dmsh_reflect
         import dmsh_chain

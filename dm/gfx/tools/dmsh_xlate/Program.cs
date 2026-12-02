@@ -38,7 +38,13 @@ static partial class SwshXlate
         readonly byte[] _c1;
         public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; }
         public bool QueryRawGlobalMemory() => _job["rt"] != null;
-        public uint QueryMetalRequiredVaryings() => _job["metal_required_varyings"] is JsonNode mask ? (uint)mask : 0;
+        public int[] QueryMetalRequiredVaryings() => _job["metal_required_varyings"] switch
+        {
+            JsonArray locations => locations.Select(n => (int)n).Distinct().Order().ToArray(),
+            // Old standalone jobs used a 32-bit mask. New build jobs carry locations without truncation.
+            JsonNode mask => Enumerable.Range(0, 32).Where(i => ((uint)mask & (1u << i)) != 0).ToArray(),
+            _ => [],
+        };
         public bool QueryMetalOutputRemap() => (bool?)_job["metal_output_remap"] ?? false;
         public bool QueryMetalMeshScratch() => (bool?)_job["metal_mesh_scratch"] == true;
         public bool QueryMetalMeshStage() => (string)_job["mesh_stage"]?["kind"] == "ms";

@@ -306,7 +306,7 @@ static class Program
         HostCapabilities capabilities = new(false, false, false, false, false, false, false, false, false, false, false);
         CodeGenParameters parameters = new(usage, definitions, resources.Properties, capabilities, accessor, TargetApi.Vulkan);
         File.WriteAllText(Path.Combine(directory, vertex ? "direct_vs.metal" : "direct_ps.metal"),
-            MetalGenerator.Generate(info, parameters, requiredVaryings: 1u << 7));
+            MetalGenerator.Generate(info, parameters, requiredVaryings: [7]));
     }
 
     static void CheckVertexInputTypes()

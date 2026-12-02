@@ -1317,7 +1317,7 @@ def build_job(key, wb):
         if j['stage'] == 'ps' and key in BF_WANT:
             j['metal_output_remap'] = True
         if j['stage'] == 'vs':
-            mask = 0
+            locations = set()
             for ps in PAIRS.get(key, ()):
                 if ps not in loc: continue
                 data = output('mac', ps + '_b.json')
@@ -1326,8 +1326,8 @@ def build_job(key, wb):
                     continue
                 for field in json.loads(data)['metal']['inputs']:
                     if m := re.match(r'user\(locn(\d+)\)', field['attribute']):
-                        mask |= 1 << int(m.group(1))
-            j['metal_required_varyings'] = mask
+                        locations.add(int(m.group(1)))
+            j['metal_required_varyings'] = sorted(locations)
     return j, c1
 def translate(batch, translators):
     """A batch's misses translated into a working folder of its own (removed once the batch is finished) → that folder"""

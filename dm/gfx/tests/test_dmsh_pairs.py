@@ -22,10 +22,11 @@ import pso_offline
 
 def builder():
     # Use production functions without the CLI's translator/profile initialization.
-    names = {'load_pairs', 'partner_inputs', 'vs_pad', 'shader_key', 'pair_keyed'}
+    names = {'load_pairs', 'partner_inputs', 'vs_pad', 'shader_key', 'pair_keyed', 'build_job'}
     tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
     import dmsh_entry
-    ns = dict(collections=collections, os=os, re=re, sys=sys, hashlib=hashlib, vs_depth=dmsh_entry.vs_depth)
+    ns = dict(collections=collections, os=os, re=re, sys=sys, hashlib=hashlib, json=json,
+              METAL_DIRECT=False, vs_depth=dmsh_entry.vs_depth)
     exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names],
                             type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
     return ns
@@ -150,6 +151,16 @@ class Pairing(unittest.TestCase):
         self.g.table('geo_pairs.tsv').write_text('5555555555555555\t2222222222222222\n')
         self.assertEqual(dmsh_chain.mesh_pairs(self.g, str(self.package)), {('5555555555555555', '2222222222222222')})   # the profile's table wins
         self.assertNotEqual(dmsh_chain.inputs(self.g), before)
+
+    def test_direct_pair_jobs_preserve_locations_above_the_old_mask(self):
+        locations = {'f0': 0, 'f1': 32, 'f6': 47}
+        self.ns.update(METAL_DIRECT=True, BF_WANT=set(), xerr={},
+                       loc={k: ('pkg.bin', 0) for k in ('v', *locations)},
+                       job_for=lambda *args: ({'stage': 'vs'}, b''), rec_of=lambda key: (None, b''),
+                       output=lambda target, name: json.dumps({'metal': {'inputs': [
+                           {'attribute': f'user(locn{locations[name[:-7]]})'}]}}))
+        job, _ = self.ns['build_job']('v', self.root)
+        self.assertEqual(job['metal_required_varyings'], [0, 32, 47])
 
     def test_vertex_cache_depends_on_extra_pairs_and_pixel_code(self):
         self.ns.update(FACTS={}, MAP_ROWS={}, MAP_CONFLICT_ROWS={}, TOOL_FP=b'tools', CODE_FP='code',
