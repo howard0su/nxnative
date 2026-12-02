@@ -116,6 +116,141 @@ class MetalCodeGen(unittest.TestCase):
                     self.assertEqual(metal_kernel.run(source, 'main0', [0, value], 1, argument_buffer=True, runtime=True),
                                      [(value * value + 0x80000000) & 0xffffffff, value])
 
+    def test_first_invocation_stores_are_removed_and_reflected_together(self):
+        import dmsh_reflect
+        from test_dmsh_nvn2_buffers import ISETP_NE_P0_R5
+
+        group_x = (0x000e260000002500, 0x7919 | 5 << 16)
+        zero = (0x000fc20000000fff, 0x00067802)
+        store = (0x000fe20000000900, 0x0000000608ff7986)
+        guarded = (store[0], (store[1] & ~(15 << 12)) | 8 << 12)  # @!P0
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for name, input_op, local, count, hoist in (
+                ('singleton', group_x, [1, 1, 1], 1, True),
+                ('four', group_x, [1, 1, 1], 4, True),
+                ('overflow', group_x, [1, 1, 1], 5, False),
+                ('lanes', group_x, [32, 1, 1], 1, False),
+                ('every_group', ampere.s2r_tid(5), [32, 1, 1], 1, False),
+            ):
+                with self.subTest(case=name):
+                    stores = [(guarded[0], guarded[1] | (4 * n) << 40) for n in range(count)]
+                    result = self.translate_code(root, 'metal', (
+                        ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, input_op,
+                        ampere.waiting(ISETP_NE_P0_R5), zero, *map(ampere.waiting, stores), ampere.EXIT),
+                        key=name, local=local)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    res = json.loads((root / f'{name}.res.json').read_text())
+                    metal = res['metal']
+                    bindings = dmsh_reflect.reflect(name, 'cs', '', res)
+                    if hoist:
+                        [reset_binding] = [b for b in bindings if b['msl_name'] == metal['first_store'][0]['buffer']]
+                        self.assertEqual((reset_binding['kind'], reset_binding['reg']), ('sbuf', 0))
+                    self.assertEqual([(x['word'], x['value']) for x in metal['first_store']],
+                                     [(n, 0) for n in range(count)] if hoist else [])
+                    source = (root / f'{name}.metal').read_text()
+                    self.assertEqual(bool(re.search(r'cp_s0\[.+\] =', source)), not hoist)
+
+    def test_first_store_does_not_move_before_an_atomic_read(self):
+        from test_dmsh_nvn2_buffers import ISETP_NE_P0_R5
+
+        group_x = (0x000e260000002500, 0x7919 | 5 << 16)
+        atomic = (0x004e680000000000, 0x0007fc0cff0c738c)  # ATOMS.ADD.U32 R12, [RZ + 0x7fc], R12.
+        zero = (0x000fc20000000fff, 0x00067802)
+        reset = (0x000fe20000000900, (0x0000000608ff7986 & ~(15 << 12)) | 8 << 12)
+        use = (0x000fe20000000900, 0x0000040c08ff7986)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = self.translate_code(root, 'metal', (
+                ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, group_x, atomic,
+                ampere.waiting(ISETP_NE_P0_R5), zero, ampere.waiting(reset), ampere.waiting(use), ampere.EXIT),
+                local=[1, 1, 1], shared=0x800)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads((root / 'metal.res.json').read_text())['metal']['first_store'], [])
+
+    def test_flat_first_store_cannot_assume_other_group_coordinates_are_zero(self):
+        from test_dmsh_nvn2_buffers import ISETP_NE_P0_R5
+
+        group_x = (0x000e260000002500, 0x7919 | 5 << 16)
+        reset = (0x000fe20000000900, (0x0000000608ff7986 & ~(15 << 12)) | 8 << 12)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for axis in (1, 2):
+                group_other = (0x000e260000002500 + (axis << 8), 0x7919 | 6 << 16)
+                result = self.translate_code(root, 'metal', (
+                    ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, group_x, group_other,
+                    ampere.waiting(ISETP_NE_P0_R5), ampere.waiting(reset), ampere.EXIT), local=[1, 1, 1])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(json.loads((root / 'metal.res.json').read_text())['metal']['first_store'], [])
+
+    def test_first_store_shifted_coordinates_and_split_constant(self):
+        from test_dmsh_hull_cbe import iadd, isetp_ne, mov32i, s2r, stg
+        from test_dmsh_storage_offset import iadd_c, shl_i, mov_c
+
+        def predicated(op): return (op & ~(15 << 16)) | 8 << 16
+        prefix = (iadd_c(2, 255, 0, 0x310, cc=True), iadd_c(3, 255, 0, 0x314, x=True),
+                  s2r(5, 0x25), s2r(6, 0x21), shl_i(5, 5, 5), iadd(5, 6, 5), isetp_ne(5, 255))
+        zero_store = predicated(stg(2, 255))
+        held = (mov_c(9, 3, 0), predicated(mov32i(9, 1)))
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for name, body, size, expected in (
+                ('shift', (zero_store,), 32, [(0, 0)]),
+                ('wrong_shift', (zero_store,), 16, []),
+                ('held', (*held, zero_store, predicated(stg(2, 9)) | 4 << 20), 32, [(0, 0), (1, 1)]),
+                ('after_barrier', (zero_store, 0xf0a81b8000070000, zero_store | 4 << 20), 32, []),
+                ('first_coordinate', (zero_store, predicated(stg(2, 6)) | 4 << 20), 32, [(0, 0), (1, 0)]),
+                ('unknown_value', (mov_c(9, 3, 0), zero_store, predicated(stg(2, 9)) | 4 << 20), 32, []),
+            ):
+                with self.subTest(case=name):
+                    result = self.translate_code(root, 'metal', (), arch='sm50', local=[size, 1, 1], key=name,
+                                                 header=maxwell.code(*prefix, *body, maxwell.EXIT))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    stores = json.loads((root / f'{name}.res.json').read_text())['metal']['first_store']
+                    self.assertEqual([(x['word'], x['value']) for x in stores], expected)
+
+    def test_first_store_keeps_pointers_the_host_reset_abi_cannot_address(self):
+        from test_dmsh_hull_cbe import isetp_ne, s2r, stg
+        from test_dmsh_storage_offset import iadd_c
+
+        guarded = (stg(2, 255) & ~(15 << 16)) | 8 << 16
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for bank, offset in ((0, 0x210), (3, 0x10), (24, 0x100)):
+                ops = (iadd_c(2, 255, bank, offset, cc=True), iadd_c(3, 255, bank, offset + 4, x=True),
+                       s2r(5, 0x25), isetp_ne(5, 255), guarded, maxwell.EXIT)
+                result = self.translate_code(root, 'metal', (), header=maxwell.code(*ops), arch='sm50', local=[1, 1, 1])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(json.loads((root / 'metal.res.json').read_text())['metal']['first_store'], [])
+                self.assertRegex((root / 'metal.metal').read_text(), r'cp_s0\[.+\] =')
+
+    def test_first_store_row_workgroups_require_both_axes_and_group_z(self):
+        from test_dmsh_hull_cbe import iadd, isetp_ne, s2r, stg
+        from test_dmsh_storage_offset import iadd_c, shl_i
+        from test_dmsh_control_flow import maxwell_address, maxwell_branch
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for z_test, size, hoist in ((True, [8, 8, 1], True), (False, [8, 8, 1], False),
+                                        (True, [8, 4, 1], False), (True, [8, 8, 2], False)):
+                ops = [iadd_c(2, 255, 0, 0x310, cc=True), iadd_c(3, 255, 0, 0x314, x=True)]
+                branches = []
+                for axis in range(3 if z_test else 2):
+                    ops.append(s2r(5, 0x25 + axis))
+                    if axis < 2:
+                        ops.extend((s2r(6, 0x21 + axis), shl_i(5, 5, 3), iadd(5, 6, 5)))
+                    ops.append(isetp_ne(5, 255))
+                    branches.append(len(ops))
+                    ops.append(0)
+                ops.append(stg(2, 255))
+                end = len(ops)
+                ops.append(maxwell.EXIT)
+                for at in branches:
+                    ops[at] = maxwell_branch(0xe24, at, maxwell_address(end), pred=0)
+                result = self.translate_code(root, 'metal', (), header=maxwell.code(*ops), arch='sm50', local=size)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(bool(json.loads((root / 'metal.res.json').read_text())['metal']['first_store']), hoist)
+
     def test_runtime_gather_offsets_compile_for_plain_array_and_shadow_textures(self):
         load0 = (0x000fe20000000f00, 0x0100000000107a02)
         load1 = (load0[0], 0x0100010000117a02)

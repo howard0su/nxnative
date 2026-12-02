@@ -341,6 +341,10 @@ static partial class SwshXlate
                         ["screen_locations"] = new JsonArray((metal.ScreenLocations ?? []).Select(l => (JsonNode)JsonValue.Create(l)).ToArray()),
                         ["fixed_uniform_bytes"] = fixedUniformBytes,
                         ["tg_spill"] = metal.ThreadgroupSpillBytes,
+                        ["first_store"] = new JsonArray((metal.FirstStores ?? []).Select(s => (JsonNode)new JsonObject
+                        {
+                            ["buffer"] = s.Buffer, ["word"] = s.Word, ["value"] = s.Value,
+                        }).ToArray()),
                         ["entry_alpha"] = metal.EntryAlpha,
                         ["entry_early"] = metal.EntryEarly,
                         ["early_read_only"] = metal.EarlyReadOnly,

@@ -1,5 +1,6 @@
 namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 {
+    public sealed record MetalFirstStore(string Buffer, int Word, uint Value);
     public sealed record MetalArgument(int Id, int Binding, string Name, string Type, bool Atomic, string TableElement = null,
         string PoolKind = null, bool TextureDepth = false, int? BorderBit = null);
     public sealed record MetalInterfaceField(string Name, string Type, string Attribute);
@@ -37,7 +38,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         bool VertexPull = false,
         MetalVertexShadow[] VertexShadows = null,
         bool FarPlane = false,
-        int[] ScreenLocations = null);
+        int[] ScreenLocations = null,
+        MetalFirstStore[] FirstStores = null);
 
     public sealed record MetalDriverRead(int[] Vec4Offsets, bool Dynamic);
 }

@@ -1179,6 +1179,9 @@ def finish_direct(key, w, j, c1, msl, lib):
             **({'entry_discard': metal['entry_discard']} if metal['entry_discard'] else {}),
             **({'entry_geometry_capture': metal['entry_geometry_capture']} if metal['entry_geometry_capture'] else {}),
             **({'viewport_mask': True} if metal['viewport_mask'] else {}),
+            **({'first_store': [{'reg': next(b['reg'] for b in binds if b['msl_name'] == s['buffer']),
+                                 'word': s['word'], 'value': s['value']} for s in metal.get('first_store', [])]}
+               if metal.get('first_store') else {}),
             **({'entry_tf': metal['entry_tf'], 'tf_strides': [e['stride'] if e else 0 for e in j['tf']]} if metal['entry_tf'] else {}),
             **({'layer_out': True} if any(f['attribute'] == 'render_target_array_index' for f in metal['outputs']) else {}),
             **({'alpha': {'entries': [alpha]}} if alpha else {}),

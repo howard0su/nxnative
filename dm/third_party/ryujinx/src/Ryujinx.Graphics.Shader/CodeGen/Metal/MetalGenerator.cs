@@ -11,13 +11,14 @@ using System.Text;
 
 namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 {
-    sealed class MetalGenerator
+    sealed partial class MetalGenerator
     {
         // A compute threadgroup of this many threads fits a pipeline that takes the most registers a thread can have
         // (128) on every Apple GPU, so naming the size on the kernel changes its code for no reason below it
         private const int AlwaysFitsThreads = 384;
         private const int MaxThreadgroupThreads = 1024;   // Metal's limit for a compute threadgroup on every Apple GPU
         private readonly CodeGenParameters _parameters;
+        private readonly IReadOnlyList<BufferDescriptor> _storageDescriptors;
         private readonly IReadOnlyList<StructuredFunction> _functions;
         private readonly uint _integerInputs;
         private readonly int? _meshMemoryId;
@@ -91,9 +92,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private ShaderStage Stage => _parameters.Definitions.Stage;
 
         private MetalGenerator(CodeGenParameters parameters, IReadOnlyList<StructuredFunction> functions, uint integerInputs,
-            int? meshMemoryId, int meshPayloadId, bool meshScratch, bool meshStage, bool vertexLayer, bool writesViewportMask)
+            int? meshMemoryId, int meshPayloadId, bool meshScratch, bool meshStage, bool vertexLayer, bool writesViewportMask, IReadOnlyList<BufferDescriptor> storageDescriptors)
         {
             _parameters = parameters;
+            _storageDescriptors = storageDescriptors ?? [];
             _functions = functions;
             _integerInputs = integerInputs;
             _meshMemoryId = meshMemoryId;
@@ -109,7 +111,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         public static string Generate(StructuredProgramInfo info, CodeGenParameters parameters, out MetalReflection reflection,
             int[] requiredVaryings, uint integerInputs = 0, int? meshMemoryId = null, int meshPayloadId = -1, bool meshScratch = false, bool meshStage = false,
-            (int Location, int Components)[][] transformFeedback = null, bool outputRemap = false)
+            (int Location, int Components)[][] transformFeedback = null, bool outputRemap = false, IReadOnlyList<BufferDescriptor> storageDescriptors = null)
         {
             if (parameters.Definitions.Stage is not (ShaderStage.Compute or ShaderStage.Vertex or ShaderStage.Fragment) ||
                 parameters.Definitions.TransformFeedbackEnabled || (transformFeedback != null && parameters.Definitions.Stage != ShaderStage.Vertex))
@@ -122,7 +124,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             bool writesViewportMask = parameters.Definitions.Stage == ShaderStage.Vertex &&
                 info.IoDefinitions.Contains(new IoDefinition(StorageKind.Output, IoVariable.ViewportMask));
             return new MetalGenerator(parameters, info.Functions, integerInputs, meshMemoryId, meshPayloadId,
-                meshScratch, meshStage, vertexLayer, writesViewportMask).Generate(out reflection, requiredVaryings, transformFeedback, outputRemap);
+                meshScratch, meshStage, vertexLayer, writesViewportMask, storageDescriptors).Generate(out reflection, requiredVaryings, transformFeedback, outputRemap);
         }
 
         private bool NativeHmma(StructuredFunction function) =>
@@ -253,6 +255,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private string Generate(out MetalReflection reflection, int[] requiredVaryings,
             (int Location, int Components)[][] transformFeedback, bool outputRemap)
         {
+            FindFirstStores();
             FindFloatAtomicAdds();
             if (Stage == ShaderStage.Vertex)
             {
@@ -1001,7 +1004,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 FarPlane: _farPlane && !_vertexViewportMask,
                 ScreenLocations: _screenLocations,
                 TileFetch: tileFetch ? new(_tileReads.ToArray(), _otherTextureReads.Order(StringComparer.Ordinal).ToArray()) : null,
-                VertexPull: vertexPull, VertexShadows: vertexShadows);
+                VertexPull: vertexPull, VertexShadows: vertexShadows, FirstStores: _firstStores.Values.ToArray());
             EmitEntry(reflection.Entry, remapDepth: reflection.EntryZeroDepth != null);
             if (reflection.EntryEarly != null) EmitEntry(reflection.EntryEarly, remapDepth: false);
             if (reflection.EntryZeroDepth != null) EmitEntry(reflection.EntryZeroDepth, remapDepth: false);
@@ -2385,6 +2388,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     _writesDevice = true;
                     (string buffer, string index, int binding) = Storage(op, 4);
                     _storageWrites.Add(binding);
+                    if (_firstStores.ContainsKey(op))
+                    {
+                        // Typed reflection still reports this descriptor as bounded. Keep its length-table
+                        // argument even when every GPU store moved to the host (dmsh_reflect's ABI check).
+                        _ = StorageBounds(binding);
+                        break;
+                    }
                     string value = As(op.GetSource(3), AggregateType.U32);
                     if (StorageBounds(binding) is { } bounds)
                     {
