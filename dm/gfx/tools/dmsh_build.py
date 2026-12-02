@@ -274,6 +274,9 @@ def cache_outputs(key, digest, cached=False):
                 required.append(key + '_bp.metallib')
             if refl.get('vin'):
                 required.append(key + '_bv.metallib')
+            if refl.get('geometry'):
+                required += [key + suffix + ext for suffix in ('_bg0', '_bg1', '_bg2', '_bg3', '_bg4', '_bgv')
+                             for ext in (('.metal', '.json', '.metallib') if label == 'mac' else ('.json', '.metallib'))]
         names = required + [key + s + ext for s in ('_bg0', '_bg1', '_bg2', '_bg3', '_bg4', '_bgv', '_bl0', '_bl1', '_bl3') for ext in ('.metallib', '.json', '.metal')
                             if (label == 'mac' or ext != '.metal') and (ext != '.metallib' or label in TARGETS)]
         found = [n for n in names if (f'{root}/{label}/{n}' in have if cached else os.path.exists(os.path.join(directory, n)))]
@@ -838,6 +841,67 @@ def _ep_drop(x, ids):   # OpEntryPoint without the given interface IDs: model, f
     y[0] = len(y) << 16 | (x[0] & 0xffff)
     return y
 
+def geometry_finish_direct(key, w, j, c1):
+    """Publish complete typed compute variants and their raster reader, without SPIR-V or MSL rewrites."""
+    with open(j['code'], 'rb') as f: code = f.read()
+    layouts = [dmsh_geometry.output_layout(code, t) for t in range(5)]
+    jobs = [{**j, 'backend': 'metal', 'key': key + '_g' + str(t), 'geometry_topology': t} for t in range(5)]
+    jp = os.path.join(w, key + '_geometry.json'); atomic_json(jp, jobs)
+    result = subprocess.run([XLATE, jp, w], capture_output=True, text=True)
+    if result.returncode: return 'geometry failed', result.stderr.strip()[:160], None
+    products = []
+    for t, job in enumerate(jobs):
+        stem = job['key']
+        with open(os.path.join(w, stem + '.res.json')) as f: res = json.load(f)
+        if 'metal' not in res or os.path.exists(os.path.join(w, stem + '.spv')):
+            raise ValueError('geometry job did not produce only Direct Metal')
+        metal = res['metal']
+        bindings = dmsh_reflect.reflect(key, 'gs', '', res)
+        if any(b['kind'] == abi.KIND_UNKNOWN or ('reg' in b and b['reg'] is None) for b in bindings):
+            raise ValueError('unresolved Direct Metal geometry binding')
+        layout = dict(layouts[t], stride=res['geometry_stride'])
+        meta = {'key': key + '_bg' + str(t), 'route': 'B', 'chain': CHAIN, 'dm_ctl': key,
+                'source': f'{loc[key][0]}#{loc[key][1]}', 'pc_paired': pc_of[key], 'stage': 'gs',
+                'entry': metal['entry'], 'msl_entry_kind': 'kernel', 'threadgroup_size': [32, 1, 1],
+                'geometry': layout, 'c1': c1.hex(), 'notes': res['notes'],
+                'drv_reads': metal['driver_reads'],
+                'drv_unfillable': dmsh_reflect.unfillable(metal['driver_reads'], 'gs', nvn2=j.get('arch') == 'sm86'),
+                'bindings': bindings, 'vertex_inputs': [], 'raster': {}, 'metal': metal}
+        with open(os.path.join(w, stem + '.metal')) as f: source = f.read()
+        products.append(('_bg' + str(t), source, meta))
+        if t == 0:
+            base = {**meta, 'key': key + '_b'}
+            products.append(('_b', source, base))
+            with open(os.path.join(w, stem + '.reader.res.json')) as f: reader_res = json.load(f)
+            reader = reader_res['metal']
+            if j.get('tf') and not reader['entry_tf']:
+                raise ValueError('missing Direct Metal geometry feedback entry')
+            reader_meta = {'key': key + '_bgv', 'route': 'B', 'chain': CHAIN, 'dm_ctl': key,
+                           'stage': 'vs', 'entry': reader['entry'], 'entry_z': reader['entry_z'],
+                           'msl_entry_kind': 'vertex', 'geometry_reader': True,
+                           'geometry_output': layout['output'], 'c1': '', 'notes': [],
+                           'drv_reads': {}, 'drv_unfillable': [], 'vertex_inputs': [], 'raster': {},
+                           'bindings': dmsh_reflect.reflect(key, 'vs', '', reader_res), 'metal': reader,
+                           **({'layer_out': True} if any(f['attribute'] == 'render_target_array_index' for f in reader['outputs']) else {}),
+                           **({'entry_tf': reader['entry_tf'], 'tf_strides': [e['stride'] if e else 0 for e in j['tf']]} if reader['entry_tf'] else {})}
+            with open(os.path.join(w, stem + '.reader.metal')) as f: reader_source = f.read()
+            products.append(('_bgv', reader_source, reader_meta))
+    # Compile every required product before making any of the new libraries visible.
+    with tempfile.TemporaryDirectory(prefix=key + '_geometry_', dir=w) as temporary:
+        for target in ('mac', *(('ios',) if 'ios' in TARGETS else ())):
+            dest = os.path.join(temporary, target); os.makedirs(dest)
+            for suffix, source, meta in products:
+                path = os.path.join(dest, key + suffix + '.metal')
+                with open(path, 'w') as f: f.write(source)
+                if target in TARGETS: MTL.compile(target, path, os.path.join(dest, key + suffix + '.metallib'))
+                atomic_json(os.path.join(dest, key + suffix + '.json'), MTL.with_compiler(target, meta))
+        for target in ('mac', *(('ios',) if 'ios' in TARGETS else ())):
+            destination = out if target == 'mac' else IOSOUT
+            for product in os.scandir(os.path.join(temporary, target)):
+                if target == 'ios' and product.name.endswith('.metal'): continue
+                os.replace(product.path, os.path.join(destination, product.name))
+    return 'ok', '', base
+
 def geometry_finish(key, w, j, c1):
     """Build all five input-topology variants; the draw selects one at replay.
     Resources retain logical NVN stage 2 even though Metal executes a kernel.
@@ -914,6 +978,9 @@ def finish(key, w, j, c1):
     name, k = loc[key]
     msl = os.path.join(w, key + '.metal'); lib = os.path.join(out, key + '_b.metallib')
     if METAL_DIRECT:
+        if j['stage'] == 'gs':
+            try: return geometry_finish_direct(key, w, j, c1)
+            except (ValueError, subprocess.CalledProcessError) as e: return 'geometry failed', str(e)[:160], None
         return finish_direct(key, w, j, c1, msl, lib)
     if j['stage'] == 'gs':   # keep the layer-only fold; other geometry runs as compute
         s = gs_slice(os.path.join(w, key + '.spv')) if not j.get('tf') else None

@@ -218,6 +218,85 @@ static partial class SwshXlate
         public bool QueryHostSupportsShaderFloat64() => !(_job["softfloat64"] is JsonNode n && (bool)n);
     }
 
+    static JsonObject MetalJson(Ryujinx.Graphics.Shader.CodeGen.Metal.MetalReflection metal)
+    {
+        static JsonArray Interface(Ryujinx.Graphics.Shader.CodeGen.Metal.MetalInterfaceField[] fields) =>
+            new(fields.Select(f => (JsonNode)new JsonObject
+            {
+                ["name"] = f.Name, ["type"] = f.Type, ["attribute"] = f.Attribute,
+            }).ToArray());
+        var fixedUniformBytes = new JsonObject();
+        if (metal.FixedUniformBytes != null)
+            foreach (var (name, bytes) in metal.FixedUniformBytes) fixedUniformBytes[name] = bytes;
+        var driverReads = new JsonObject();
+        if (metal.DriverReads != null)
+            foreach (var (bank, read) in metal.DriverReads)
+                driverReads[bank.ToString()] = new JsonObject
+                {
+                    ["vec4_offsets"] = new JsonArray(read.Vec4Offsets.Select(n => (JsonNode)JsonValue.Create(n)).ToArray()),
+                    ["dynamic"] = read.Dynamic,
+                };
+        return new JsonObject
+        {
+            ["entry"] = metal.Entry, ["entry_z"] = metal.EntryZeroDepth, ["entry_u"] = metal.EntryTyped,
+            ["blend_fixup"] = metal.BlendFixup,
+            ["may_discard"] = metal.MayDiscard, ["far_plane"] = metal.FarPlane,
+            ["screen_locations"] = new JsonArray((metal.ScreenLocations ?? []).Select(l => (JsonNode)JsonValue.Create(l)).ToArray()),
+            ["fixed_uniform_bytes"] = fixedUniformBytes,
+            ["tg_spill"] = metal.ThreadgroupSpillBytes,
+            ["first_store"] = new JsonArray((metal.FirstStores ?? []).Select(s => (JsonNode)new JsonObject
+            {
+                ["buffer"] = s.Buffer, ["word"] = s.Word, ["value"] = s.Value,
+            }).ToArray()),
+            ["entry_alpha"] = metal.EntryAlpha,
+            ["entry_early"] = metal.EntryEarly,
+            ["early_read_only"] = metal.EarlyReadOnly,
+            ["entry_u_dual"] = metal.EntryTypedDual,
+            ["entry_u_logic"] = metal.EntryTypedLogic,
+            ["entry_discard"] = metal.EntryDiscard,
+            ["entry_geometry_capture"] = metal.EntryGeometryCapture,
+            ["viewport_mask"] = metal.ViewportMask,
+            ["entry_tf"] = metal.EntryTransformFeedback,
+            ["loop_sites"] = new JsonArray((metal.LoopSites ?? []).Select(site => (JsonNode)new JsonObject
+            {
+                ["site"] = site.Site, ["function"] = site.Function, ["barrier"] = site.Barrier,
+            }).ToArray()),
+            ["driver_reads"] = driverReads,
+            ["arguments"] = new JsonArray(metal.Arguments.Select(a => (JsonNode)new JsonObject
+            {
+                ["arg_id"] = a.Id, ["binding"] = a.Binding, ["msl_name"] = a.Name, ["msl_type"] = a.Type,
+                ["atomic"] = a.Atomic, ["table_element"] = a.TableElement, ["pool_kind"] = a.PoolKind,
+                ["texture_depth"] = a.TextureDepth,
+                ["border_bit"] = a.BorderBit,
+            }).ToArray()),
+            ["inputs"] = Interface(metal.Inputs), ["outputs"] = Interface(metal.Outputs),
+            ["vertex_pull"] = metal.VertexPull,
+            ["vertex_shadows"] = new JsonArray((metal.VertexShadows ?? []).Select(s =>
+            {
+                var shadow = new JsonObject { ["location"] = s.Location, ["float"] = s.Float };
+                if (s.Other is int other) shadow[s.SignedOther ? "sint" : "uint"] = other;
+                return (JsonNode)shadow;
+            }).ToArray()),
+            ["tile_fetch"] = metal.TileFetch is { } tile ? new JsonObject
+            {
+                ["samples"] = new JsonArray(tile.Samples.Select(s =>
+                {
+                    var sample = new JsonObject { ["texture"] = s.Texture };
+                    if (s.Locn >= 0) sample["locn"] = s.Locn;
+                    else sample["frag_pos"] = new JsonArray(new JsonArray(s.X.Select(i => (JsonNode)JsonValue.Create(i)).ToArray()),
+                        new JsonArray(s.Y.Select(i => (JsonNode)JsonValue.Create(i)).ToArray()));
+                    return (JsonNode)sample;
+                }).ToArray()),
+                ["mixed_textures"] = new JsonArray(tile.MixedTextures.Select(s => (JsonNode)JsonValue.Create(s)).ToArray()),
+            } : null,
+            ["mesh_body"] = metal.MeshBody is { } body ? new JsonObject
+            {
+                ["resources"] = body.Resources, ["thread_id"] = body.ThreadId,
+                ["group_id"] = body.GroupId, ["lane_id"] = body.LaneId, ["payload"] = body.Payload,
+            } : null,
+        };
+    }
+
     // True when the SPIR-V declares a 64-bit float type (OpTypeFloat 64): SPIRV-Cross then writes double, which the Metal compiler rejects
     static bool UsesFloat64(byte[] spirv)
     {
@@ -255,6 +334,8 @@ static partial class SwshXlate
             try
             {
                 byte[] code = File.ReadAllBytes((string)job["code"]);
+                if ((string)job["backend"] == "metal" && (string)job["stage"] == "gs" && job["geometry_topology"] == null)
+                    job["geometry_topology"] = 0;
                 var acc = new Accessor(code, job);
                 // Job debug = false: turn off DebugMode (DebugMode skips the AST optimizer and the output is full of temporaries; semantics unchanged)
                 var flags = TranslationFlags.MetalImageAtomics |
@@ -270,13 +351,14 @@ static partial class SwshXlate
                     string backend => throw new ArgumentException($"Unknown shader backend '{backend}'."),
                 };
                 bool geometry = job["geometry_topology"] != null;
-                if (target == TargetLanguage.Metal && ((string)job["stage"] is not ("cs" or "vs" or "ps") || geometry || rt != null))
+                if (target == TargetLanguage.Metal && ((string)job["stage"] is not ("cs" or "vs" or "ps" or "gs") || geometry && (string)job["stage"] != "gs" || rt != null))
                 {
-                    throw new NotSupportedException("Direct Metal only supports ordinary compute, vertex and fragment jobs.");
+                    throw new NotSupportedException($"Direct Metal does not support stage '{(string)job["stage"]}' with this geometry or ray-tracing configuration.");
                 }
                 TranslatorContext Context(Accessor accessor) => rt == null
                     ? Translator.CreateContext(0, accessor, new TranslationOptions(target, TargetApi.Vulkan, flags))
                     : Translator.CreateRayTracingContext(accessor, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags), rt);
+                ShaderProgram geometryReader = null;
                 var ctx = Context(acc);
                 ShaderProgram p = ctx.Translate(geometry);
                 Dictionary<int, SamplerType> imageTypes = null, textureTypes = null;
@@ -297,8 +379,11 @@ static partial class SwshXlate
                 if (geometry)
                 {
                     // A fresh context: translation mutates the decoded program.
-                    var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
-                    File.WriteAllBytes(Path.Combine(outDir, key + ".reader.spv"), reader.GenerateVertexPassthroughForCompute().BinaryCode);
+                    var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes), new TranslationOptions(target, TargetApi.Vulkan, flags));
+                    geometryReader = reader.GenerateVertexPassthroughForCompute();
+                    if (target == TargetLanguage.Metal)
+                        File.WriteAllText(Path.Combine(outDir, key + ".reader.metal"), geometryReader.Code);
+                    else File.WriteAllBytes(Path.Combine(outDir, key + ".reader.spv"), geometryReader.BinaryCode);
                 }
                 if (target == TargetLanguage.Metal)
                 {
@@ -317,81 +402,13 @@ static partial class SwshXlate
                 };
                 if (p.MetalReflection is { } metal)
                 {
-                    static JsonArray Interface(Ryujinx.Graphics.Shader.CodeGen.Metal.MetalInterfaceField[] fields) =>
-                        new(fields.Select(f => (JsonNode)new JsonObject
-                        {
-                            ["name"] = f.Name, ["type"] = f.Type, ["attribute"] = f.Attribute,
-                        }).ToArray());
-                    var fixedUniformBytes = new JsonObject();
-                    if (metal.FixedUniformBytes != null)
-                        foreach (var (name, bytes) in metal.FixedUniformBytes) fixedUniformBytes[name] = bytes;
-                    var driverReads = new JsonObject();
-                    if (metal.DriverReads != null)
-                        foreach (var (bank, read) in metal.DriverReads)
-                            driverReads[bank.ToString()] = new JsonObject
-                            {
-                                ["vec4_offsets"] = new JsonArray(read.Vec4Offsets.Select(n => (JsonNode)JsonValue.Create(n)).ToArray()),
-                                ["dynamic"] = read.Dynamic,
-                            };
-                    res["metal"] = new JsonObject
+                    res["metal"] = MetalJson(metal);
+                    if (geometryReader != null)
                     {
-                        ["entry"] = metal.Entry, ["entry_z"] = metal.EntryZeroDepth, ["entry_u"] = metal.EntryTyped,
-                        ["blend_fixup"] = metal.BlendFixup,
-                        ["may_discard"] = metal.MayDiscard, ["far_plane"] = metal.FarPlane,
-                        ["screen_locations"] = new JsonArray((metal.ScreenLocations ?? []).Select(l => (JsonNode)JsonValue.Create(l)).ToArray()),
-                        ["fixed_uniform_bytes"] = fixedUniformBytes,
-                        ["tg_spill"] = metal.ThreadgroupSpillBytes,
-                        ["first_store"] = new JsonArray((metal.FirstStores ?? []).Select(s => (JsonNode)new JsonObject
-                        {
-                            ["buffer"] = s.Buffer, ["word"] = s.Word, ["value"] = s.Value,
-                        }).ToArray()),
-                        ["entry_alpha"] = metal.EntryAlpha,
-                        ["entry_early"] = metal.EntryEarly,
-                        ["early_read_only"] = metal.EarlyReadOnly,
-                        ["entry_u_dual"] = metal.EntryTypedDual,
-                        ["entry_u_logic"] = metal.EntryTypedLogic,
-                        ["entry_discard"] = metal.EntryDiscard,
-                        ["entry_geometry_capture"] = metal.EntryGeometryCapture,
-                        ["viewport_mask"] = metal.ViewportMask,
-                        ["entry_tf"] = metal.EntryTransformFeedback,
-                        ["loop_sites"] = new JsonArray((metal.LoopSites ?? []).Select(site => (JsonNode)new JsonObject
-                        {
-                            ["site"] = site.Site, ["function"] = site.Function, ["barrier"] = site.Barrier,
-                        }).ToArray()),
-                        ["driver_reads"] = driverReads,
-                        ["arguments"] = new JsonArray(metal.Arguments.Select(a => (JsonNode)new JsonObject
-                        {
-                            ["arg_id"] = a.Id, ["binding"] = a.Binding, ["msl_name"] = a.Name, ["msl_type"] = a.Type,
-                            ["atomic"] = a.Atomic, ["table_element"] = a.TableElement, ["pool_kind"] = a.PoolKind,
-                            ["texture_depth"] = a.TextureDepth,
-                            ["border_bit"] = a.BorderBit,
-                        }).ToArray()),
-                        ["inputs"] = Interface(metal.Inputs), ["outputs"] = Interface(metal.Outputs),
-                        ["vertex_pull"] = metal.VertexPull,
-                        ["vertex_shadows"] = new JsonArray((metal.VertexShadows ?? []).Select(s =>
-                        {
-                            var shadow = new JsonObject { ["location"] = s.Location, ["float"] = s.Float };
-                            if (s.Other is int other) shadow[s.SignedOther ? "sint" : "uint"] = other;
-                            return (JsonNode)shadow;
-                        }).ToArray()),
-                        ["tile_fetch"] = metal.TileFetch is { } tile ? new JsonObject
-                        {
-                            ["samples"] = new JsonArray(tile.Samples.Select(s =>
-                            {
-                                var sample = new JsonObject { ["texture"] = s.Texture };
-                                if (s.Locn >= 0) sample["locn"] = s.Locn;
-                                else sample["frag_pos"] = new JsonArray(new JsonArray(s.X.Select(i => (JsonNode)JsonValue.Create(i)).ToArray()),
-                                    new JsonArray(s.Y.Select(i => (JsonNode)JsonValue.Create(i)).ToArray()));
-                                return (JsonNode)sample;
-                            }).ToArray()),
-                            ["mixed_textures"] = new JsonArray(tile.MixedTextures.Select(s => (JsonNode)JsonValue.Create(s)).ToArray()),
-                        } : null,
-                        ["mesh_body"] = metal.MeshBody is { } body ? new JsonObject
-                        {
-                            ["resources"] = body.Resources, ["thread_id"] = body.ThreadId,
-                            ["group_id"] = body.GroupId, ["lane_id"] = body.LaneId, ["payload"] = body.Payload,
-                        } : null,
-                    };
+                        var readerRes = new JsonObject { ["metal"] = MetalJson(geometryReader.MetalReflection),
+                            ["sbufs"] = new JsonArray(), ["cbufs"] = new JsonArray(), ["textures"] = new JsonArray(), ["images"] = new JsonArray() };
+                        File.WriteAllText(Path.Combine(outDir, key + ".reader.res.json"), readerRes.ToJsonString());
+                    }
                 }
                 if (rt != null) res["rt"] = new JsonObject
                 {

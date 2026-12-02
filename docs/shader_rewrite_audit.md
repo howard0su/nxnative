@@ -45,8 +45,19 @@ legacy gather wrapper too; it remains a translation refusal, not a silently miss
 Still open: `raw_noinline` needs the Ocarina of Time cold-compile measurement before a
 policy change; the original Switch Sports Resort material shader needs real compile-time
 validation of the volatile comparisons; and game-level validation of first-store recognition
-still needs Splatoon Raiders and Mario Kart World. Geometry/domain-stage policies remain
-gated on those stages. The audit does not count unperformed game measurements as passed.
+still needs Splatoon Raiders and Mario Kart World. The audit does not count unperformed game
+measurements as passed.
+
+Geometry landed on the Direct route on 2026-12-02 (chain `f2b7da52ba18`): a `gs` job now emits
+its five input-topology compute kernels and their raster reader from the typed generator, with no
+SPIR-V and no MSL text rewrite, and the host replays those products through the unchanged replay
+ABI. `flatten_sets`, `topology_pointer`, `capture_input` and `reader` are the generator's own
+(`BufferBinding`, the set-2 `trb_data` table read, `QueryGeometryInputFixed` and
+`GenerateVertexPassthroughForCompute`), and the reader's layer and viewport outputs are typed
+(entries 44 and A3). Still open with it: the slice-writer fold with its layer entry points
+(entry 32), the lean passthrough kernel and the mesh composition behind it (entries 44, 45), and
+game validation on a title that ships geometry shaders; hull/domain policies stay gated on
+tessellation.
 
 Nothing is open in `dmsh_atomic` (1), `float_add_msl` (6) or `dmsh_metalwa` (19): the reflection
 now refuses a 64-bit image atomic whose image slot carries another view, the float atomic add is
@@ -62,14 +73,15 @@ word and a swap behind a call.
 `done` rows still need the fixture, not the code: the legacy suite for each (the test named in
 its section) should be pointed at a Direct build of the same program, so a later generator
 change cannot silently drop the behaviour. `moot` rows are gated on the stage they belong to
-(geometry, tessellation, mesh compose, ray tracing) and need nothing until that stage lands.
+(tessellation, mesh compose, ray tracing) and need nothing until that stage lands; geometry is no
+longer one of them.
 
 ## A. Rewrites of the SPIR-V, before SPIRV-Cross
 
 | Policy | Where | Trigger | Why | Direct | Verdict |
 |---|---|---|---|---|---|
-| One-lane subgroups in vertex and domain shaders | `dmsh_build.py:778` `spv_single_lane`, called for `stage in ('vs','ds')` at `dmsh_build.py:927,937` | SPIR-V binary: `OpGroupNonUniform*` (a fixed list), `OpGroupNonUniformBallot`/`OpSubgroupBallotKHR`, and the subgroup builtins (`SubgroupSize`, `SubgroupLocalInvocationId`, the five Eq/Ge/Gt/Le/Lt mask vectors), including a mask component read through an access chain | Metal has no simd functions in a vertex function and SPIRV-Cross emulates only `OpGroupNotUnUniformElect`. A subgroup of one lane is exact for these: the ballot is the lane's own bit, a shuffle returns the lane's own value, all/any are the predicate, the lane id is 0 and the size 1. Monster Hunter Rise's vertex shaders (about 4%) scalarize uniform loads exactly this way | The generator answers the same builtins and operations in IR: `Instruction.Ballot` is the predicate itself in a vertex stage (`MetalGenerator.cs:2015`), `SubgroupLaneId` is `0u` and the mask vectors are constants (`MetalGenerator.cs:2180-2186`) | done for the vertex stage; `port` for a domain shader, which Direct refuses today (`Program.cs:269`). Check the mask-component-through-a-pointer form (Xenoblade 3's prefix ballot) and the operations `spv_single_lane` refuses (`dmsh_build.py:786`), which Direct answers with real simd calls |
-| Auxiliary descriptor sets folded into set 0 | `dmsh_geometry.py:152` `flatten_sets`, called on the geometry kernel's and the reader's `.spv` at `dmsh_build.py:855,887` | SPIR-V binary: `OpDecorate ... DescriptorSet` 1 or 2 on a variable that also has a `Binding`; the binding moves to `+10000` / `+11000` and the set to 0 | The replay ABI gives one descriptor set; sets 1 and 2 are the geometry path's topology table and its stage-in/out records | Geometry shaders are refused by Direct (`Program.cs:269`), so nothing runs. The binding identities must survive when geometry lands: the reader and the five topology variants all depend on them | `moot` until geometry is ported; then `done` only if the typed reflection names the same bindings |
+| One-lane subgroups in vertex and domain shaders | `dmsh_build.py:778` `spv_single_lane`, called for `stage in ('vs','ds')` at `dmsh_build.py:927,937` | SPIR-V binary: `OpGroupNonUniform*` (a fixed list), `OpGroupNonUniformBallot`/`OpSubgroupBallotKHR`, and the subgroup builtins (`SubgroupSize`, `SubgroupLocalInvocationId`, the five Eq/Ge/Gt/Le/Lt mask vectors), including a mask component read through an access chain | Metal has no simd functions in a vertex function and SPIRV-Cross emulates only `OpGroupNotUnUniformElect`. A subgroup of one lane is exact for these: the ballot is the lane's own bit, a shuffle returns the lane's own value, all/any are the predicate, the lane id is 0 and the size 1. Monster Hunter Rise's vertex shaders (about 4%) scalarize uniform loads exactly this way | The generator answers the same builtins and operations in IR: `Instruction.Ballot` is the predicate itself in a vertex stage (`MetalGenerator.cs:2015`), `SubgroupLaneId` is `0u` and the mask vectors are constants (`MetalGenerator.cs:2180-2186`) | done for the vertex stage; `port` for a domain shader, which Direct refuses today (`Program.cs:356`). Check the mask-component-through-a-pointer form (Xenoblade 3's prefix ballot) and the operations `spv_single_lane` refuses (`dmsh_build.py:786`), which Direct answers with real simd calls |
+| Auxiliary descriptor sets folded into set 0 | `dmsh_geometry.py:152` `flatten_sets`, called on the geometry kernel's and the reader's `.spv` at `dmsh_build.py:919,951` | SPIR-V binary: `OpDecorate ... DescriptorSet` 1 or 2 on a variable that also has a `Binding`; the binding moves to `+10000` / `+11000` and the set to 0 | The replay ABI gives one descriptor set; sets 1 and 2 are the geometry path's topology table and its stage-in/out records | `BufferBinding` (`CodeGen/Metal/MetalGenerator.cs:3747`) applies the same `+10000` / `+11000` ranges while naming the resource, recording a storage write and ordering the `resources` struct, and refuses a collision between two names in one slot; nothing scans or rewrites SPIR-V. The typed `arguments` carry the same numbers, and `dmsh_reflect.reflect(key, 'gs', '', res)` reports them as the replay ABI's geometry slots 0..4 | done; `test_dmsh_geometry_direct.py` checks all five topology variants and the reader |
 | Signed integer arithmetic on unsigned bit patterns | `dmsh_wrap.py:15` `wrap_signed_integers`, called from `cross_msl` only under `SOURCE_ONLY` (`dmsh_build.py:905`) | SPIR-V binary: `IAdd`/`ISub`/`IMul`/negate on a signed scalar or vector type, rewritten to the unsigned type and bitcast back | Metal's runtime compiler takes no `-fwrapv`, so a signed overflow can be treated as poisoned; the shift count keeps its original type | Direct emits unsigned-bit arithmetic itself: `UnsignedBinary` (`MetalGenerator.cs:3102`) for the arithmetic and unsigned types in the emitter, checked on the M1 through the runtime compiler by `test_dmsh_metal_codegen.py` `test_runtime_integer_arithmetic_wraps_without_offline_flags` | done |
 
 ### Adjacent, and not a byte rewrite
@@ -79,10 +91,10 @@ them out because a Direct port must answer them in typed IR instead.
 
 | Item | Where | What it does | Direct | Verdict |
 |---|---|---|---|---|
-| Vertex visibility-counter lowering | `dmsh_xlate/Program.cs:303` `VertexCounterLowering.Apply`, only for the SPIR-V backend (the `else` of `Program.cs:297`) | One hash-pinned Tears of the Kingdom 1.4.3 vertex shader: its `OpGroupNonUniformBallot` of a constant true and its lane id become singletons, so each passing vertex contributes one atomic add | Not applied at all: the guard is `target == TargetLanguage.Spirv`. The generator's own one-lane vertex answers (`MetalGenerator.cs:2015,2094`) do the same job for the same program | `moot`, and do not copy the hash patch: the fixture proves the lowering, not the draw |
-| FP64 detection and retranslation | `Program.cs:285-289`; `Translation/Optimizations/Optimizer.cs` | Legacy scans SPIR-V and retranslates with DoubleToFloat | Direct sets `hostSupportsShaderFloat64` false in the optimizer and runs DoubleToFloat on the IR before emission, including when debug mode is on | done; `test_double_reciprocal_lowers_before_direct_metal_emission` checks the resulting value on the GPU |
-| Texture and image type retranslation | `Program.cs:277-283` | A handle whose type was guessed re-runs the translation with the types the shader's own instructions imply | The same code runs for both backends (it is not SPIR-V-specific) | done |
-| Geometry vertex passthrough | `Program.cs:295` `GenerateVertexPassthroughForCompute` | A second translation of the geometry kernel as a vertex function (the reader) | refused with geometry | `moot` until geometry is ported |
+| Vertex visibility-counter lowering | `dmsh_xlate/Program.cs:394` `VertexCounterLowering.Apply`, only for the SPIR-V backend (the `else` of `Program.cs:392`) | One hash-pinned Tears of the Kingdom 1.4.3 vertex shader: its `OpGroupNonUniformBallot` of a constant true and its lane id become singletons, so each passing vertex contributes one atomic add | Not applied at all: the guard is `target == TargetLanguage.Spirv`. The generator's own one-lane vertex answers (`MetalGenerator.cs:2015,2094`) do the same job for the same program | `moot`, and do not copy the hash patch: the fixture proves the lowering, not the draw |
+| FP64 detection and retranslation | `Program.cs:373-377`; `Translation/Optimizations/Optimizer.cs` | Legacy scans SPIR-V and retranslates with DoubleToFloat | Direct sets `hostSupportsShaderFloat64` false in the optimizer and runs DoubleToFloat on the IR before emission, including when debug mode is on | done; `test_double_reciprocal_lowers_before_direct_metal_emission` checks the resulting value on the GPU |
+| Texture and image type retranslation | `Program.cs:364-371` | A handle whose type was guessed re-runs the translation with the types the shader's own instructions imply | The same code runs for both backends (it is not SPIR-V-specific) | done |
+| Geometry vertex passthrough | `Program.cs:383` `GenerateVertexPassthroughForCompute` | A second translation of the geometry kernel as a vertex function (the reader) | A `gs` job translates the reader in the same run and writes `<key>.reader.metal` with its own typed `<key>.reader.res.json` (`Program.cs:379-412`); `geometry_finish_direct` (`dmsh_build.py:844`) publishes it as `<key>_bgv` with a `vs` reflection, its depth entries and, when the kernel writes them, the layer / viewport outputs and the transform-feedback entry | done |
 | Tessellation patch decorations | `dmsh_tess.py:190` `spirv_io` reads the `.spv` a hull or domain shader was translated to | `{variable id: storage / location / patch / builtin}`, feeding the MSL rewrite below | Nothing: hull and domain are refused | `moot` until tessellation is ported |
 
 ## B. Rewrites of the MSL, before the Metal compiler
@@ -131,7 +143,7 @@ Stage-only and later ones follow the same table.
 | 29 | `dmsh_entry.int_inputs` (a second translation) | `dmsh_entry.py:25`, `dmsh_build.py:932` | vertex | done | done |
 | 30 | `dmsh_entry.vs_base_instance` | `dmsh_entry.py:65` | vertex | done | done |
 | 31 | `dmsh_entry.vs_layer` and `drop_point_size` | `dmsh_entry.py:93,78` | vertex | done | done |
-| 32 | `dmsh_entry.vs_layer_entry` (`main0_l`, `main0_lz`) | `dmsh_entry.py:113` | vertex of a slice-writing pair | absent | `port` with geometry |
+| 32 | `dmsh_entry.vs_layer_entry` (`main0_l`, `main0_lz`) | `dmsh_entry.py:113` | vertex of a slice-writing pair | the reader's layer output is typed; the fold's own layer entries are absent | `port` (geometry itself is entry 44) |
 | 33 | `vs_pad` in `dmsh_build.py:734` | via the profile's pair tables | vertex | location set | done |
 | 34 | `dmsh_entry.vs_viewport_mask` | `dmsh_entry.py:162` | vertex | fixed UBO words included | done |
 | 35 | `dmsh_entry.vs_depth` (the two depth conventions) | `dmsh_entry.py:207` | vertex, domain, mesh | done | done |
@@ -143,8 +155,8 @@ Stage-only and later ones follow the same table.
 | 41 | `dmsh_pull.variant` (pulled vertex inputs) | `dmsh_pull.py:126` | vertex | done | done |
 | 42 | `dmsh_fetch.fold` (readable-tile `main0_f`) | `dmsh_fetch.py:188` | pixel, vertex | the two forms the host proves | done |
 | 43 | `dmsh_side.cut` (cut entry points out of one metallib) | `dmsh_side.py:244` | vertex, pixel | still used | keep |
-| 44 | `dmsh_geometry.capture`, `reader`, `lean`, `topology_pointer`, `capture_input` | `dmsh_geometry.py:80,39,228,177,199` | geometry | refused | `moot` |
-| 45 | `dmsh_mesh.compose` (passthrough geometry as a mesh shader) | `dmsh_mesh.py:82` | vertex + geometry pairs | not built (`dmsh_build.py:1513`) | `moot` |
+| 44 | `dmsh_geometry.capture`, `reader`, `topology_pointer`, `capture_input` (`lean` open) | `dmsh_geometry.py:80,39,177,199,228` | geometry | the typed generator emits the kernels and the reader | done except `lean`, which the host treats as a fast path |
+| 45 | `dmsh_mesh.compose` (passthrough geometry as a mesh shader) | `dmsh_mesh.py:82` | vertex + geometry pairs | not built (`dmsh_build.py:1588`) | `port`, behind 44's `lean` |
 | 46 | `dmsh_rt_compile` / `dmsh_rt_build` (the universal RT library) | `dmsh_rt_compile.py`, `dmsh_rt_build.py` | ray tracing | refused (`dmsh_build.py:1196`) | `moot` |
 
 ### 1. `dmsh_atomic.check_msl` — image atomics must be native, and 64-bit ones one call
@@ -422,7 +434,13 @@ Stage-only and later ones follow the same table.
   `test_raw_vector_load_preserves_word_alignment` and
   `test_bounded_four_word_load_shares_bounds_without_a_branch` (the latter compares the Direct
   and legacy GPU result), and `test_dmsh_metal_codegen.py`
-  `test_private_wide_load_preserves_guest_width_and_lane_order` for thread-private width.
+  `test_private_wide_load_preserves_guest_width_and_lane_order` for thread-private width. Since
+  2026-12-02 the address also carries what GlobalToStorage's coalesced helpers give it - a byte
+  offset, and for a sub-word group the word mask that brings two reads onto one word
+  (`RawOffsetAddress`) - which Direct had refused outright, costing Ocarina of Time its whole
+  library ([the reference entry](reference/shaders.md#a-coalesced-raw-read-reached-the-direct-route-as-an-unknown-access));
+  `test_coalesced_raw_reads_fold_their_offset_and_mask_like_the_legacy_route` compares both routes'
+  arithmetic for the B128, B64 and masked B16 groups.
 - **Verdict:** done.
 
 ### 12. `dmsh_wide.constant_reads` — read-only storage buffers as `const device`
@@ -625,9 +643,10 @@ removed their subgroups.
 - **Why:** Metal has no tessellation-control stage in the form Horizon uses, and the host replays
   a patch draw as capture kernel -> expansion kernel -> domain vertex function
   (`dm/gfx/nvn/nvn_tess.inc`).
-- **Direct:** refused (`Program.cs:269`: only ordinary compute, vertex and fragment jobs;
-  `test_dmsh_metal_codegen.py` `test_unsupported_stage_has_no_fallback` checks that no legacy
-  output is substituted).
+- **Direct:** refused (`Program.cs:356`, "Direct Metal does not support stage 'hs' with this
+  geometry or ray-tracing configuration"; `test_dmsh_metal_codegen.py`
+  `test_unsupported_stage_has_no_fallback` checks that no legacy output is substituted. Geometry,
+  refused by that same check until 2026-12-02, is entry 44).
 - **Verdict:** `moot` while tessellation stays on the legacy route. When it is ported, do it on
   typed stage inputs, not by rewriting kernel text: the patch / location / builtin map must come
   from the IR, and Mario Golf (tessellation feeding geometry) is the coverage named in
@@ -849,10 +868,14 @@ removed their subgroups.
   volume texture per instance (DRAGON QUEST XI S's 32x32x32 colour-grading LUT; without it the
   screen came out flat blue). Metal has no geometry stage, so the host drops such a shader and
   draws with these entry points.
-- **Direct:** absent. There is no `entry_layer` in the typed reflection, and the classification
-  half (`gs_slice`) reads SPIRV-Cross's GLSL, which Direct never produces.
-- **Verdict:** `port` together with geometry: classify the pair from the IR, and emit the layer
-  entries with the rest of the entries. `test_dmsh_geometry.py`'s slice cases are the fixture.
+- **Direct:** the reader half landed with geometry: a Direct geometry reader that writes the
+  layer declares `[[render_target_array_index]]` in its typed outputs and `geometry_finish_direct`
+  records `layer_out` from it (`dmsh_build.py:885`, entry 44). What is still absent is the pair's
+  other half: there is no `entry_layer` in the typed reflection of an ordinary vertex shader, and
+  the classification (`gs_slice`) reads SPIRV-Cross's GLSL, which Direct never produces.
+- **Verdict:** `port`: classify the pair from the IR, and emit the layer entries with the rest of
+  the entries. `test_dmsh_geometry.py`'s slice cases are the fixture. Until then a slice-writing
+  pair on the Direct route takes entry 44's compute kernel, which is slower but draws it.
 
 ### 33. `vs_pad` in `dmsh_build.py:734` - outputs the paired pixel shader reads
 
@@ -1052,14 +1075,36 @@ removed their subgroups.
 
 - **Where:** `dmsh_geometry.py:39` (`reader`), `:80` (`capture`), `:177` (`topology_pointer`),
   `:199` (`capture_input`), `:216` (`passthrough`), `:228` (`lean`), driven by `geometry_finish`
-  (`dmsh_build.py:840-903`) for all five input topologies.
+  (`dmsh_build.py:905-975`) for all five input topologies, and by `geometry_finish_direct`
+  (`dmsh_build.py:844-903`) on the Direct route.
 - **Why:** Metal has no geometry stage. The kernel writes 144-word capture records, the host
   replays the primitives, and a passthrough geometry shader instead becomes a lean kernel (one
   mask word per output vertex) or a mesh library (entry 45).
-- **Direct:** refused (`Program.cs:269`), with no fallback output.
-- **Verdict:** `moot`. When geometry is ported, the pieces to carry are the typed output layout
-  (`output_layout`), the capture record ABI and the topology table binding (entry A3's set
-  flattening). `docs/geometry-metal-research.md` is the Metal-side study already in the repo.
+- **Direct:** the same product, built without SPIR-V or MSL text (`geometry_finish_direct`,
+  `dmsh_build.py:844`). The job runs five times, once per input topology, and each run also
+  translates the raster reader; the builder publishes `<key>_bg0..4`, `<key>_bgv` and `<key>_b`,
+  compiling every product in a temporary directory before any of them becomes visible, and it
+  refuses a job that wrote a `.spv`, left a geometry binding unresolved, or asked for transform
+  feedback without a feedback entry. What the Python passes used to do is the generator's own:
+  `flatten_sets` is `BufferBinding` (entry A3), `topology_pointer` is a set-2 `trb_data` sample
+  lowered to a typed buffer read (`MetalGenerator.cs:3147`), `capture_input` is
+  `QueryGeometryInputFixed` (`Program.cs:196`) reading the fixed 144-word records, `reader` is
+  `GenerateVertexPassthroughForCompute`, and the viewport-zero mask, the layer and the viewport
+  index come from the typed outputs. The `geometry` layout still comes from the shader header
+  (`dmsh_geometry.output_layout`) and the record stride from the translator's output reservations,
+  so the host ABI is byte for byte the one `t_geometry.m` already checks.
+- **Verdict:** done except `lean`: the Direct route emits no `_bl*` product, so `geo_lean_pick`
+  (`nvn_mtl.m` / `nvn_geometry.inc:362`) declines and a passthrough draw takes the full kernel -
+  correct, and the thing that gates entry 45's mesh composition. Fixtures:
+  `dm/gfx/tests/test_dmsh_geometry_direct.py` translates all five topologies and their readers
+  with no `.spv` written, checks the distinct typed auxiliary bindings and their reflection to
+  geometry slots 0..4, the viewport-mask and transform-feedback readers, Mac and iOS compilation,
+  and that the builder publishes every product or none; `geometry_direct/gpu.m` runs the kernel
+  and the reader on the GPU (capture records, restart indices, both depth entries, viewport-mask
+  visibility, feedback order); and `DirectComputeSplitPrimitiveId` runs the legacy primitive-id
+  fixture through `t_geometry_primitive_id`, 40 GPU cases of production splitting and feedback over
+  Direct products. Game validation is open: no game library was rebuilt for this.
+  `docs/geometry-metal-research.md` is the Metal-side study already in the repo.
 
 ### 45. `dmsh_mesh.compose` - a passthrough geometry pair drawn as a mesh shader
 
@@ -1071,13 +1116,15 @@ removed their subgroups.
 - **Why:** the cheapest faithful replay of `GpPassthrough` geometry (Donkey Kong Bananza's
   388-byte vertex record is the size case); the host draws the pair as a mesh draw and falls back
   to the compute path without one.
-- **Direct:** not built: `_mesh = []` when `metal_direct` (`dmsh_build.py:1513`).
+- **Direct:** not built: `_mesh = []` when `metal_direct` (`dmsh_build.py:1588`). Entry 44 landed
+  underneath it, so a Direct profile now draws such a pair through the full compute kernel rather
+  than not at all; the cheap mesh draw is still missing.
 - **Verdict:** `port`, behind entry 44 rather than independently: `compose` takes the vertex library
   source and the lean kernel source as text (`dmsh_mesh.py:82`), and today both of those texts are
   spirv-cross shaped (`spvDescriptorSet0.vertex_output`, `trb_data[`). The Direct form is the Direct
   vertex library (which a Direct profile already builds) plus a Direct lean kernel and its capture reads
-  taken from typed metadata; until 44 lands a Direct profile has no geometry-to-mesh product at all, so
-  its passthrough geometry draws would take the compute path, which it does not have either.
+  taken from typed metadata; with 44 landed the Direct route has the compute path, so what is missing
+  here is only the composition and the lean kernel it composes.
 
 ### 46. `dmsh_rt_compile` / `dmsh_rt_build` - the universal ray-tracing library
 
@@ -1111,6 +1158,38 @@ silently costs the host an optimisation rather than failing the build.
 What backs the Direct column above. Reproduce with the pinned tools
 (`dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate`, `dm/gfx/tools/spirv_cross_bin/spirv-cross`, the chain's
 `metal` in `dmsh_chain.lock`).
+
+- **2026-12-02, geometry on the Direct route, chain `f2b7da52ba18`.** Decoded Maxwell geometry
+  programs (a general kernel over a 144-word input map, and passthrough kernels carrying a viewport
+  mask or a viewport index, with 1 and 3 invocations and transform feedback) translate as `gs` jobs
+  for all five input topologies, each with its raster reader: 30 kernel sources and 6 readers, every
+  one with no `.spv` beside it, all compiling with the pinned `metal` for `macosx` and `iphoneos`.
+  Their auxiliary buffers keep the replay ABI's numbers (set 1 at `+10000`, set 2 at `+11000`,
+  distinct per variant, the capture records read through a `const volatile device uint*`), and
+  `dmsh_reflect` reports them as geometry slots 0..4 for the kernels and slot 1 for the reader. On
+  the GPU (`geometry_direct/gpu.m`, debug layer on) one kernel writes the three capture records and
+  the restart indices of a triangle draw, the reader draws them through both depth entries, the
+  mask selects visibility for the six masks a guest can write, and the feedback entry re-emits the
+  compacted order; `t_geometry_primitive_id` replays Direct products through the host's own
+  splitting, index and feedback path: 40 GPU cases. The builder publishes all six variants plus
+  `_b`, keeps the Mac sources on an iOS-only run, reports a cache as incomplete when one `_bg*` is
+  missing, and publishes nothing when one variant fails to compile. What this does not cover: a
+  game library rebuilt with geometry on the Direct route, and the lean passthrough kernel and mesh
+  composition (entries 44, 45), which stay open.
+
+- **2026-12-02, coalesced raw reads on the Direct route, chain `c6bf03956cca`.** [Ocarina of
+  Time](../dm/games/0400486024DEC000/README.md) v131072 stopped a `--seen-shaders` Mac library at
+  `direct Metal built 13917/14856 shaders; no library published`: 863 keys refused with
+  `Load (GlobalMemoryVector)` or `mapped global memory access shape`, and five vertex shaders
+  failed as `missing direct Metal reflection for paired pixel shader` because their pair was one of
+  them. With `RawOffsetAddress` all 863 translate, and a Direct survey of the whole 42,847-shader
+  package refuses nothing (the 6,661 keys of a first survey that raced on one job file were
+  re-run one batch per directory: all ok). The 7,279 playtested keys compile with the chain's
+  Mac library step itself (`own_compilers.py` over those keys, `DMSH_TARGETS=mac`) builds
+  `shaders 14856: ok 14856`, nothing lost. The geometry fixtures of the row above were
+  re-run on this chain: `test_dmsh_geometry_direct.py` and `test_dmsh_geometry.py` with
+  `DMSH_TEST_GPU=1`, 40 GPU replay cases for each backend. What this does not cover: this game's
+  rebuilt library and a playtest on it, which the player runs.
 
 - **2026-12-02 follow-up, chain `4f00ce30618e`.** The remaining applicable policies were
   checked with 176 focused tests (two skipped), decoded Maxwell/Ampere fixtures, and the native translator rebuilt for arm64

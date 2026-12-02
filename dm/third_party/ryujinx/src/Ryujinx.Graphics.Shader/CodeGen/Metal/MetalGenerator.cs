@@ -62,6 +62,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
         private readonly HashSet<int> _dynamicDriverReads = new();
         private bool _threadId;
         private bool _groupId;
+        private bool _globalId;
+        private bool GeometryReader => Stage == ShaderStage.Vertex && _parameters.Properties.StorageBuffers.Values.Any(b => b.Set == 1 && b.Name == "vb_input");
         private bool _laneId;
         private bool _swizzleAdd;
         private bool _mwaBallot;
@@ -263,7 +265,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 _farPlane = StoresOneValueInPositionDepthAndW();
                 _screenLocations = ScreenLocations();
             }
-            if (Stage == ShaderStage.Compute && !_meshMemoryId.HasValue)
+            // Logical geometry kernels use the geometry dispatch ABI, which has no ordinary-compute loop-state binding.
+            if (Stage == ShaderStage.Compute && !_meshMemoryId.HasValue &&
+                !_parameters.Properties.StorageBuffers.Values.Any(b => b.Set == 1 && b.Name == "vertex_output"))
                 FindLoopSites();
             if (Stage != ShaderStage.Vertex) // Metal has no simd function in a vertex function, and a vertex stage answers subgroups one lane at a time
                 FindSubgroupFunctions();
@@ -533,12 +537,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     output.AppendLine($"struct DmHandleTable_{name} {{ uint n;{bias} ulong seen; array<{element}, 1> e; }};");
                 }
                 output.AppendLine("struct spvDescriptorSetBuffer0\n{");
-                foreach (BufferDefinition buffer in _buffers.Values.OrderBy(b => !_parameters.Properties.ConstantBuffers.ContainsKey(b.Binding)).ThenBy(b => b.Binding))
+                foreach (BufferDefinition buffer in _buffers.Values.OrderBy(b => b.Set != 0 || !_parameters.Properties.ConstantBuffers.ContainsKey(b.Binding)).ThenBy(BufferBinding))
                 {
                     // A storage slot the shader never writes is const: the compiler may keep its reads in registers (shader_rewrite_audit.md 12).
-                    string pointer = _parameters.Properties.ConstantBuffers.ContainsKey(buffer.Binding) ? "constant uint4*" :
-                        _storageWrites.Contains(buffer.Binding) ? "device uint*" : "const device uint*";
-                    resources.Add(new(resources.Count, buffer.Binding, buffer.Name, pointer, false));
+                    bool uniform = buffer.Set == 0 && _parameters.Properties.ConstantBuffers.ContainsKey(buffer.Binding);
+                    string pointer = uniform ? "constant uint4*" : buffer.Set == 1 && buffer.Name == "vertex_output" ? "const volatile device uint*" :
+                        _storageWrites.Contains(BufferBinding(buffer)) ? "device uint*" : "const device uint*";
+                    resources.Add(new(resources.Count, BufferBinding(buffer), buffer.Name, pointer, false));
                 }
                 foreach (var ((binding, part), (type, name)) in _images)
                 {
@@ -561,6 +566,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             if (_threadId) args.Add("uint3 tid [[thread_position_in_threadgroup]]");
             if (_groupId) args.Add("uint3 gid [[threadgroup_position_in_grid]]");
             else if (_spillShared) args.Add("uint3 dm_tgid [[threadgroup_position_in_grid]]");
+            if (_globalId) args.Add("uint3 globalId [[thread_position_in_grid]]");
             if (_spillShared)
             {
                 args.Add("uint3 dm_ntg [[threadgroups_per_grid]]");
@@ -693,6 +699,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 output.AppendLine("    uint3 gid;");
                 state.Add("gid");
+            }
+            if (_globalId)
+            {
+                output.AppendLine("    uint3 globalId;");
+                state.Add("globalId");
             }
             if (_laneId)
             {
@@ -900,6 +911,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     output.AppendLine("    if (v >= geom.info.y || i >= geom.info.w) return;");
                     output.AppendLine("    device uint* dst = geom.dst + (ulong(i) * geom.info.y + v) * geom.stride;");
                 }
+                if (feedback && GeometryReader)
+                {
+                    output.AppendLine("    uint dm_geometry_linear = (instance_id - tf.base_instance) * tf.count + vertex_id - tf.first;");
+                    output.AppendLine("    if (dm_geometry_linear >= tf.args.x) return;");
+                    output.AppendLine("    vertex_id = tf.order[dm_geometry_linear];");
+                }
                 int sharedOffset = 0;
                 if (_spillShared)
                 {
@@ -1030,7 +1047,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private void EmitFeedbackWords(StringBuilder output, (int Location, int Components)[][] streams)
         {
-            output.AppendLine("    uint linear = (instance_id - tf.base_instance) * tf.count + vertex_id - tf.first;");
+            output.AppendLine(GeometryReader ? "    uint linear = dm_geometry_linear;" :
+                "    uint linear = (instance_id - tf.base_instance) * tf.count + vertex_id - tf.first;");
             output.AppendLine("    if (linear >= tf.args.x) return;");
             for (int stream = 0; stream < streams.Length; stream++)
             {
@@ -1672,7 +1690,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case StorageKind.StorageBuffer when firstValue == 3:
                     _writesDevice = true;
                     var (words, offset, binding) = Storage(swap, 3 + 2);
-                    _storageWrites.Add(binding);
+                    _storageWrites.Add(BufferBinding(_parameters.Properties.StorageBuffers[binding]));
                     target = $"(device atomic_float*)&{words}[{offset}]";
                     if (StorageBounds(binding) is { } limits)
                         guard = $"as_type<uint>({offset}) + {limits.Before} < {limits.Total}";
@@ -2336,7 +2354,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     {
                         if (_vertexViewportMask || _function != _functions[0] || depth != 1 || _mayHaveReturned ||
                             op.SourcesCount != 3 || op.GetSource(1) is not AstOperand { Type: OperandType.Constant, Value: 0 } ||
-                            !IsViewportUniform(op.GetSource(2)))
+                            (!GeometryReader && !IsViewportUniform(op.GetSource(2))))
                             throw Unsupported("vertex viewport mask requires one unconditional draw-uniform element-zero store");
                         _vertexViewportMask = true;
                         Line(depth, $"ctx.viewportMask = {As(op.GetSource(2), AggregateType.S32)};");
@@ -2388,7 +2406,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case Instruction.Store when op.StorageKind == StorageKind.StorageBuffer:
                     _writesDevice = true;
                     (string buffer, string index, int binding) = Storage(op, 4);
-                    _storageWrites.Add(binding);
+                    _storageWrites.Add(BufferBinding(_parameters.Properties.StorageBuffers[binding]));
                     if (_firstStores.ContainsKey(op))
                     {
                         // Typed reflection still reports this descriptor as bounded. Keep its length-table
@@ -2658,6 +2676,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         case IoVariable.ThreadId:
                             _threadId = true;
                             return ($"ctx.tid[{As(op.GetSource(1), AggregateType.S32)}]", AggregateType.U32);
+                        case IoVariable.GlobalId:
+                            _globalId = true;
+                            return ($"ctx.globalId[{As(op.GetSource(1), AggregateType.S32)}]", AggregateType.U32);
                         case IoVariable.CtaId:
                             _groupId = true;
                             return ($"ctx.gid[{As(op.GetSource(1), AggregateType.S32)}]", AggregateType.U32);
@@ -2679,7 +2700,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 return (GlobalWord(op, 2), AggregateType.U32);
             }
-            if (op.StorageKind == StorageKind.GlobalMemoryVector && op.SourcesCount == 4)
+            if (op.StorageKind == StorageKind.GlobalMemoryVector && op.SourcesCount is (4 or 5))
             {
                 int width = Constant(op.GetSource(2));
                 int id = Constant(op.GetSource(3));
@@ -2691,7 +2712,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 }
                 _private[id] = memory;
                 _rawVectorWidths.Add(width);
-                return ($"dm_raw_load{width}({GlobalAddress(op)}, ctx.local{id})", AggregateType.U32);
+                // A coalesced vector load reached through one of GlobalToStorage's raw helpers carries its byte
+                // offset after the local memory; the helper's own address check already chose which mapping to read.
+                string address = op.SourcesCount == 4 ? GlobalAddress(op) : RawOffsetAddress(op, 4);
+                return ($"dm_raw_load{width}({address}, ctx.local{id})", AggregateType.U32);
             }
             if (op.StorageKind == StorageKind.SharedMemory)
             {
@@ -2707,7 +2731,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 int field = Constant(op.GetSource(1));
                 var props = _parameters.Properties;
                 BufferDefinition buffer = props.ConstantBuffers[binding];
-                if (buffer.Name == "support_buffer" && binding == SupportBuffer.Binding && buffer.Layout == BufferLayout.Std140)
+                if ((buffer.Name == "support_buffer" && binding == SupportBuffer.Binding || buffer.Name == "vb_info") && buffer.Layout == BufferLayout.Std140)
                 {
                     return LoadSupport(op, buffer, field);
                 }
@@ -2854,6 +2878,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         ("position", "position", AggregateType.FP32 | AggregateType.Vector4),
                     (ShaderStage.Vertex, true, IoVariable.PointSize, 1) =>
                         ("pointSize", "point_size", AggregateType.FP32),
+                    (ShaderStage.Vertex, true, IoVariable.ViewportIndex, 1) =>
+                        ("viewport", "viewport_array_index", AggregateType.U32),
                     (ShaderStage.Vertex, true, IoVariable.Layer, 1) =>
                         ("layer", "render_target_array_index", AggregateType.U32),
                     (ShaderStage.Vertex, true, IoVariable.ClipDistance, 2) =>
@@ -3113,7 +3139,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             bool queryLod = op.Inst == Instruction.Lod;
             bool sampled = query || queryLod || op.Inst == Instruction.TextureSample;
             bool write = op.Inst == Instruction.ImageStore;
-            if (op.Set != 0)
+            if (op.Set != 0 && !(op.Set == 2 && sampled && _parameters.Properties.Textures[op.GetTextureSetAndBinding()].Name == "trb_data"))
             {
                 throw Unsupported($"texture descriptor set {op.Set}");
             }
@@ -3121,6 +3147,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             var props = _parameters.Properties;
             var key = op.GetTextureSetAndBinding();
             TextureDefinition def = sampled ? props.Textures[key] : props.Images[key];
+            if (sampled && def.Set == 2 && def.Name == "trb_data")
+            {
+                if (op.Inst != Instruction.TextureSample || op.Type != SamplerType.TextureBuffer ||
+                    op.SourcesCount != 1 || op.Index != 1 || op.Flags != TextureFlags.IntCoords)
+                    throw Unsupported("geometry topology table access");
+                var table = new BufferDefinition(BufferLayout.Std430, def.Set, def.Binding, def.Name,
+                    new StructureType([new(AggregateType.Array | AggregateType.U32, "data", 0)]));
+                return ($"as_type<float>({UseBuffer(table)}[{As(op.GetSource(0), AggregateType.U32)}])", AggregateType.FP32);
+            }
             bool bufferImage = !sampled && op.Type == SamplerType.TextureBuffer;
             bool bufferTexture = sampled && (query ? def.Type : op.Type) == SamplerType.TextureBuffer;
             if (!sampled && _wideAtomicImages.Contains(def.Binding))
@@ -3549,8 +3584,25 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private string GlobalWord(AstOperation op, int count)
         {
-            if (op.SourcesCount != count) throw Unsupported("mapped global memory access shape");
-            return $"(*reinterpret_cast<device uint*>({GlobalAddress(op)}))";
+            // A raw load folded into one of GlobalToStorage's coalesced helpers names its byte offset after the
+            // address, and a non-zero word mask when two of them share a word: the pair then reads that word.
+            bool offset = op.Inst == Instruction.Load && count < op.SourcesCount && op.SourcesCount <= count + 2;
+            if (op.SourcesCount != count && !offset) throw Unsupported("mapped global memory access shape");
+            string address = offset ? RawOffsetAddress(op, count) : GlobalAddress(op);
+            return $"(*reinterpret_cast<device uint*>({address}))";
+        }
+
+        // address (low, high) + the helper's byte offset, brought down to a word boundary when its mask says the
+        // accesses were folded onto one word (Spirv/Instructions.cs GetStoragePointer, GenerateRawVectorLoad).
+        private string RawOffsetAddress(AstOperation op, int offsetSource)
+        {
+            string address = $"({GlobalAddress(op)} + (ulong){As(op.GetSource(offsetSource), AggregateType.U32)})";
+            if (op.SourcesCount > offsetSource + 1 &&
+                op.GetSource(offsetSource + 1) is AstOperand { Type: OperandType.Constant, Value: not 0 })
+            {
+                address = $"({address} & ~3UL)";
+            }
+            return address;
         }
 
         private string GlobalAddress(AstOperation op)
@@ -3592,7 +3644,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 case StorageKind.StorageBuffer when firstValue == 3:
                     _writesDevice = true;
                     var (words, offset, binding) = Storage(op, 3 + operands);
-                    _storageWrites.Add(binding);
+                    _storageWrites.Add(BufferBinding(_parameters.Properties.StorageBuffers[binding]));
                     target = $"&{words}[{offset}]";
                     if (StorageBounds(binding) is { } limits)
                     {
@@ -3645,7 +3697,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             }
             int binding = Constant(op.GetSource(0));
             BufferDefinition buffer = _parameters.Properties.StorageBuffers[binding];
-            if (buffer.Type.Fields.Length != 1 || buffer.Type.Fields[0].Type != (AggregateType.Array | AggregateType.U32))
+            if (buffer.Type.Fields.Length != 1 || (buffer.Type.Fields[0].Type != (AggregateType.Array | AggregateType.U32) &&
+                !(buffer.Set == 1 && buffer.Type.Fields[0].Type == (AggregateType.Array | AggregateType.FP32))))
             {
                 throw Unsupported("storage buffer layout");
             }
@@ -3710,10 +3763,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             return buffer;
         }
 
+        // Match the replay ABI's legacy flatten_sets ranges without changing or scanning SPIR-V.
+        private static int BufferBinding(BufferDefinition buffer) => buffer.Set switch
+        {
+            0 => buffer.Binding, 1 => checked(10000 + buffer.Binding), 2 => checked(11000 + buffer.Binding),
+            _ => throw Unsupported($"descriptor set {buffer.Set}"),
+        };
+
         private string UseBuffer(BufferDefinition buffer)
         {
-            if (buffer.Set != 0) throw Unsupported($"descriptor set {buffer.Set}");
-            _buffers[buffer.Binding] = buffer;
+            int binding = BufferBinding(buffer);
+            if (_buffers.TryGetValue(binding, out var previous) && previous.Name != buffer.Name)
+                throw Unsupported($"buffer binding collision at {binding}");
+            _buffers[binding] = buffer;
             return $"ctx.resources->{buffer.Name}";
         }
 

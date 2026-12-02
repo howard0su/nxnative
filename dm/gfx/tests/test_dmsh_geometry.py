@@ -554,6 +554,7 @@ class MeshPassthrough(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'requires the offline translator')
 class ComputeSplitPrimitiveId(unittest.TestCase):
+    backend = 'spirv'
     def test_real_primitive_ids_survive_compute_splits(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from test_dmsh_reflect import REFLECT
@@ -576,18 +577,22 @@ class ComputeSplitPrimitiveId(unittest.TestCase):
                     struct.pack_into('<5I', header, 0, (1 << 24) | (4 << 10) | (3 << 5) | 1, 0, inv << 24, 7 << 24, 1)
                     code = work / (key + '.bin')
                     code.write_bytes(header + struct.pack('<8Q', 0, *ops[:3], 0, ops[3], 0, 0))
-                    jobs.append(dict(key=key, stage='gs', code=str(code), geometry_topology=t, tex={}, img={}, attr={}, fout={}, debug=True, reduced=True))
+                    jobs.append(dict(key=key, backend=self.backend, stage='gs', code=str(code), geometry_topology=t, tex={}, img={}, attr={}, fout={}, debug=True, reduced=True))
             (work / 'jobs.json').write_text(json.dumps(jobs))
             subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), directory], check=True, capture_output=True)
             sources = []
             for job in jobs:
-                key = job['key']; spv = work / (key + '.spv'); dmsh_geometry.flatten_sets(spv)
-                result = subprocess.run([str(root / 'dm/gfx/tools/spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, '--msl-argument-buffers', '--msl-texture-buffer-native', str(spv)], check=True, capture_output=True, text=True)
-                source = dmsh_geometry.capture_input(dmsh_geometry.topology_pointer(result.stdout))
-                # ABI check also runs on CI hosts without a Metal device and
-                # catches a stale translator DLL that omits the primitive base.
-                self.assertTrue('(*spvDescriptorSet0.vb_info)._m1.y' in source,
-                                'translated PrimitiveID must read the base from geometry_counts.y')
+                key = job['key']
+                if self.backend == 'metal':
+                    source = (work / (key + '.metal')).read_text()
+                    self.assertFalse((work / (key + '.spv')).exists())
+                    self.assertIn('vb_info[1]', source, 'PrimitiveID must include geometry_counts.y')
+                else:
+                    spv = work / (key + '.spv'); dmsh_geometry.flatten_sets(spv)
+                    result = subprocess.run([str(root / 'dm/gfx/tools/spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, '--msl-argument-buffers', '--msl-texture-buffer-native', str(spv)], check=True, capture_output=True, text=True)
+                    source = dmsh_geometry.capture_input(dmsh_geometry.topology_pointer(result.stdout))
+                    self.assertTrue('(*spvDescriptorSet0.vb_info)._m1.y' in source,
+                                    'translated PrimitiveID must read the base from geometry_counts.y')
                 metadata = json.loads((work / (key + '.res.json')).read_text())
                 layout = dmsh_geometry.output_layout(Path(job['code']).read_bytes(), job['geometry_topology'])
                 (work / (key + '.json')).write_text(json.dumps(dict(route='B', bindings=REFLECT(key, 'gs', source, metadata), geometry=dict(layout, stride=metadata['geometry_stride']))))

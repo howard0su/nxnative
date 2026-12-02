@@ -805,6 +805,53 @@ kernel void k(device uint* data [[buffer(0)]])
                     self.assertEqual(metal_kernel.run(kernel, 'k', words, 1),
                                      words[1:width + 1] + words[width:])
 
+    def test_coalesced_raw_reads_fold_their_offset_and_mask_like_the_legacy_route(self):
+        """A raw global read that GlobalToStorage folds into its coalesced helpers (test_dmsh_raw_last.py RawCoalesced)
+        names its byte offset after the address, and a word mask when two of them share a word. Direct emits the same
+        address arithmetic the legacy route compiles; it refused these shapes until 2026-12-02, which left 863 of
+        Ocarina of Time's shaders unbuilt."""
+        from dmsh_chain import CROSS_MSL, SPIRV_CROSS
+        from test_dmsh_raw_last import LDG_PT, sts
+
+        def loads(size, offsets):   # the LDG size field: 3 B16, 4 B32, 5 B64, 6 B128
+            def ldg(rd, off):
+                return ((LDG_PT[0] & ~(7 << 9)) | size << 9,
+                        (LDG_PT[1] & ~(0xff << 16) & ~(0xffffff << 40)) | rd << 16 | off << 40)
+            ops, rd = [ampere.s2r_tid(9), ampere.s2r_tid(5)], 12
+            for off in offsets:
+                ops.append(ldg(rd, off))
+                rd += {6: 4, 5: 2}.get(size, 1)
+            ops += [sts(r, 4 * i) for i, r in enumerate(range(12, rd))]
+            return tuple(ampere.waiting(op) for op in ops) + (ampere.EXIT,)
+
+        for size, offsets, direct, legacy, mask in (
+                (6, (0, 16), 'dm_raw_load4((', 'reinterpret_cast<const device uint4*>(', False),
+                (5, (0, 8, 16), 'dm_raw_load2((', 'reinterpret_cast<const device uint2*>(', False),
+                (3, (0, 4, 16, 32), '*reinterpret_cast<device uint*>(', 'reinterpret_cast<const device uint*>(', True)):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                code = loads(size, offsets)
+                direct_run = self.translate_code(root, 'metal', code, shared=0x1000, nvn2_cs=[0, 0, 3, 0x40, 0])
+                self.assertEqual(direct_run.returncode, 0, direct_run.stdout + direct_run.stderr)
+                source = (root / 'metal.metal').read_text()
+                self.assertIn(direct, source)
+                self.assertIn(') + (ulong)', source)
+                self.assertEqual('& ~3UL' in source, mask)
+                self.assertFalse((root / 'metal.spv').exists())
+                legacy_run = self.translate_code(root, 'spirv', code, shared=0x1000, nvn2_cs=[0, 0, 3, 0x40, 0])
+                self.assertEqual(legacy_run.returncode, 0, legacy_run.stdout + legacy_run.stderr)
+                cross = subprocess.run([SPIRV_CROSS, *CROSS_MSL, str(root / 'spirv.spv')], capture_output=True, text=True)
+                self.assertEqual(cross.returncode, 0, cross.stderr)
+                self.assertIn(legacy, cross.stdout)
+                self.assertIn(') + ulong(', cross.stdout)
+                self.assertEqual('& 18446744073709551612ul' in cross.stdout, mask)
+                if sys.platform == 'darwin' and shutil.which('xcrun'):
+                    for sdk in ('macosx', 'iphoneos'):
+                        air = root / f'raw.{sdk}.air'
+                        run = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', str(root / 'metal.metal'), '-o', str(air)],
+                                             capture_output=True, text=True)
+                        self.assertEqual(run.returncode, 0, run.stderr[-3000:])
+
     def test_bounded_four_word_load_shares_bounds_without_a_branch(self):
         from test_dmsh_storage_bounds import LDG_R8_R5_UR4
 
@@ -1333,9 +1380,9 @@ kernel void dm_rop_f16(device uint* io [[buffer(0)]], uint i [[thread_position_i
     def test_unsupported_stage_has_no_fallback(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            result = self.translate(root, 'metal', stage='gs')
+            result = self.translate(root, 'metal', stage='hs')
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('Direct Metal only supports ordinary compute, vertex and fragment jobs', result.stderr)
+            self.assertIn("Direct Metal does not support stage 'hs'", result.stderr)
             self.assertFalse((root / 'metal.spv').exists())
             self.assertFalse((root / 'metal.metal').exists())
 

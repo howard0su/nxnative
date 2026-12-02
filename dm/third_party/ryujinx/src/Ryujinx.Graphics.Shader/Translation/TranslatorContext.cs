@@ -447,7 +447,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                     GpuAccessor.QueryMetalRequiredVaryings(), integerInputs,
                     GpuAccessor.QueryAmpereStageMemory() != null ? resourceManager.SharedMemoryId : null,
                     resourceManager.StageInputMemoryId, GpuAccessor.QueryMetalMeshScratch(), GpuAccessor.QueryMetalMeshStage(),
-                    GpuAccessor.QueryMetalTransformFeedback(), GpuAccessor.QueryMetalOutputRemap(), info.SBuffers);
+                    definitions.Stage == ShaderStage.Vertex ? GpuAccessor.QueryMetalTransformFeedback() : null, GpuAccessor.QueryMetalOutputRemap(), info.SBuffers);
                 return new ShaderProgram(info, code, reflection);
             }
 
@@ -629,7 +629,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                     context.Store(StorageKind.Output, ioDefinition.IoVariable, null, Const(ioDefinition.Location), Const(ioDefinition.Component), value);
                     attributeUsage.SetOutputUserAttribute(ioDefinition.Location);
                 }
-                else if (ResourceReservations.IsVectorOrArrayVariable(ioDefinition.IoVariable))
+                else if (ResourceReservations.IsVectorOrArrayVariable(ioDefinition.IoVariable) ||
+                    Options.TargetLanguage == TargetLanguage.Metal && ioDefinition.IoVariable == IoVariable.ViewportMask)
                 {
                     context.Store(StorageKind.Output, ioDefinition.IoVariable, null, Const(ioDefinition.Component), value);
                 }
