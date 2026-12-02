@@ -294,6 +294,30 @@ class MetalCodeGen(unittest.TestCase):
                     for sdk in ('macosx', 'iphoneos'):
                         compile_lib((root / 'metal.metal').read_text(), root, f'padding_{sdk}', sdk)
 
+    def test_repeated_uniform_comparisons_read_volatile_only_for_game_banks(self):
+        from test_dmsh_nvn2_buffers import ISETP_NE_P0_R5
+
+        store = (0x000fe20000000900, 0x0000000608ff7986)
+        guarded = (store[0], store[1] & ~(15 << 12))
+        mov = (0x000fc20000000fff, 0x00067802)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for bank, repeated in ((3, True), (3, False), (2, True)):
+                load = (0x000fe20000000f00, 0x7a02 | 5 << 16 | 0x10 << 38 | bank << 54)
+                compare = ISETP_NE_P0_R5
+                other = (compare[0], (compare[1] & ~0xfff) | 0x80c | 7 << 32)
+                ops = [ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, load,
+                       ampere.waiting(compare), mov, ampere.waiting(guarded)]
+                if repeated:
+                    ops += [other, (guarded[0], guarded[1] | 4 << 40)]
+                result = self.translate_code(root, 'metal', (*ops, ampere.EXIT))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / 'metal.metal').read_text()
+                self.assertEqual(source.count('const volatile constant uint*'), 2 if bank == 3 and repeated else 0)
+                if sys.platform == 'darwin' and shutil.which('xcrun'):
+                    from test_dmsh_alpha import compile_lib
+                    compile_lib(source, root, 'uniform_tests', 'macosx')
+
     def test_wide_image_min_max_use_one_bounded_native_reduction(self):
         import dmsh_reflect
         import dmsh_chain

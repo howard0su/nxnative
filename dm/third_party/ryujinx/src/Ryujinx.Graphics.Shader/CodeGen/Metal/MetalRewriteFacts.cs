@@ -8,7 +8,49 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 {
     sealed partial class MetalGenerator
     {
+        private readonly Dictionary<(AstOperation, int), int[]> _uniformTests = new();
         private readonly Dictionary<AstOperation, MetalFirstStore> _firstStores = new();
+
+        // Break the switch reconstruction that makes Apple's GPU compiler explode on nested fall-through tests.
+        // Read at each comparison, even if the AST shares one SSA load. Driver banks keep their ordinary reads.
+        private void FindUniformTests()
+        {
+            var tests = new List<(AstOperation Op, int Side, int[] Word)>();
+            void Visit(IAstNode node)
+            {
+                if (node is AstBlock block)
+                {
+                    if (block.Condition != null) Visit(block.Condition);
+                    foreach (var child in block) Visit(child);
+                }
+                else if (node is AstAssignment assignment) Visit(assignment.Source);
+                else if (node is AstOperation op)
+                {
+                    if (op.Inst is Instruction.CompareEqual or Instruction.CompareNotEqual)
+                        for (int i = 0; i < 2; i++)
+                            if (op.GetSource(1 - i) is AstOperand { Type: OperandType.Constant } &&
+                                UniformWordRead(Resolve(op.GetSource(i))) is int[] word &&
+                                _parameters.Properties.ConstantBuffers.TryGetValue(word[0], out BufferDefinition buffer) &&
+                                int.TryParse(buffer.Name[(buffer.Name.LastIndexOf("_c", StringComparison.Ordinal) + 2)..], out int bank) && bank >= 3)
+                                tests.Add((op, i, word));
+                    for (int i = 0; i < op.SourcesCount; i++) Visit(op.GetSource(i));
+                }
+            }
+            foreach (var function in _functions) Visit(function.MainBlock);
+            foreach (var group in tests.GroupBy(t => (t.Word[0], t.Word[1], t.Word[2])).Where(g => g.Count() > 1))
+                foreach (var test in group) _uniformTests[(test.Op, test.Side)] = test.Word;
+        }
+
+        private static IAstNode Resolve(IAstNode node)
+        {
+            for (int i = 0; i < 64; i++)
+            {
+                IAstNode next = SingleDefinition(node);
+                if (next == node) return node;
+                node = next;
+            }
+            return node;
+        }
 
         // The guest's reset races other workgroups on Apple GPUs; the host orders it before dispatch, as on the
         // legacy route. A small abstract interpreter for the compute preamble. Linear expressions prove the same singleton

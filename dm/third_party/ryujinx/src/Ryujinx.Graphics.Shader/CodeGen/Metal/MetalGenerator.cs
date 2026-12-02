@@ -256,6 +256,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             (int Location, int Components)[][] transformFeedback, bool outputRemap)
         {
             FindFirstStores();
+            FindUniformTests();
             FindFloatAtomicAdds();
             if (Stage == ShaderStage.Vertex)
             {
@@ -2462,7 +2463,16 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 return ($"({vector})[{As(op.GetSource(1), AggregateType.S32)}]", type & AggregateType.ElementTypeMask);
             }
 
-            string Arg(int i) => As(op.GetSource(i), InstructionInfo.GetSrcVarType(op.Inst, i));
+            string Arg(int i)
+            {
+                AggregateType type = InstructionInfo.GetSrcVarType(op.Inst, i);
+                if (_uniformTests.TryGetValue((op, i), out int[] word))
+                {
+                    _ = Load((AstOperation)Resolve(op.GetSource(i))); // Keep the ordinary fixed-extent validation and accounting.
+                    return Cast($"((const volatile constant uint*){UseBuffer(GetUniform(word[0]))})[{word[1] * 4 + word[2]}]", AggregateType.U32, type);
+                }
+                return As(op.GetSource(i), type);
+            }
             string Binary(string symbol) => $"({Arg(0)} {symbol} {Arg(1)})";
             string Compare(string symbol)
             {
