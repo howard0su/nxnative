@@ -242,6 +242,18 @@ static class Program
         Operand msaaSample = Local();
         main.TextureSample(msaa, TextureFlags.IntCoords, new(0, 24), 1, [msaaSample], [Const(0), Const(0), Const(2)]);
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(20), msaaSample);
+        Operand component = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(21));
+        Operand dynamicGather = Local();
+        main.TextureSample(SamplerType.Texture2D, TextureFlags.Gather, new(0, 20), 8, [dynamicGather],
+            [ConstF(0.5f), ConstF(0.5f), component]);
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(22), dynamicGather);
+        Operand[] dynamicOffsets = [Local(), Local(), Local(), Local()];
+        main.TextureSample(SamplerType.Texture2D, TextureFlags.Gather | TextureFlags.Offsets,
+            new(0, 20), 15, dynamicOffsets,
+            [ConstF(0.5f), ConstF(0.5f), Const(1), Const(0), Const(0), Const(0),
+                Const(0), Const(0), Const(1), Const(0), component]);
+        for (int i = 0; i < 4; i++)
+            main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(23 + i), dynamicOffsets[i]);
         main.Return();
 
         StructuredProgramInfo info = StructuredProgram.MakeStructuredProgram([Finish(main, "main", false, 0, 0)],

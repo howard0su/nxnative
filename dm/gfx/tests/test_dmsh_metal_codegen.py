@@ -116,6 +116,33 @@ class MetalCodeGen(unittest.TestCase):
                     self.assertEqual(metal_kernel.run(source, 'main0', [0, value], 1, argument_buffer=True, runtime=True),
                                      [(value * value + 0x80000000) & 0xffffffff, value])
 
+    def test_runtime_gather_offsets_compile_for_plain_array_and_shadow_textures(self):
+        load0 = (0x000fe20000000f00, 0x0100000000107a02)
+        load1 = (load0[0], 0x0100010000117a02)
+        reference = (0x000fe20000000f00, 0x3f00000000127802)
+        use = (0x020ea200001ee000, 0x00000c18030c7593)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for dim, shadow in ((1, False), (5, False), (1, True), (5, True)):
+                # Non-scalarized TLD4.PTP: two coordinates (plus array layer), two packed offsets,
+                # and optionally a depth reference. Keep all four results live through image atomics.
+                gather = (0x000f4600001e2f0e | (int(shadow) << 14),
+                          (0x3000041006189b63 & ~((7 << 61) | (1 << 60))) | dim << 61)
+                uses = [(use[0], (use[1] & ~(255 << 32)) | reg << 32) for reg in (24, 25, 14, 15)]
+                result = self.translate_code(root, 'metal', (load0, load1, reference, gather, *uses, ampere.EXIT),
+                                             nvn2_cs=[0, 0, 3, 0x40, 0])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                source = (root / 'metal.metal').read_text()
+                self.assertEqual(source.count('.gather_compare(' if shadow else '.gather('), 4)
+                self.assertIn(('depth2d' if shadow else 'texture2d') + ('_array' if dim == 5 else ''), source)
+                if sys.platform == 'darwin' and shutil.which('xcrun'):
+                    import dmsh_chain
+                    from dm.ios.tools import ios_metal
+                    for command in (dmsh_chain.MAC_METAL, ios_metal.METAL):
+                        compiled = subprocess.run([*command, str(root / 'metal.metal'), '-o', str(root / 'out.air')],
+                                                  capture_output=True, text=True)
+                        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
     def test_paired_vertex_locations_keep_high_locations_and_old_mask_jobs(self):
         header = struct.pack('<32I', 0x000c444a, *([0] * 31))
         with tempfile.TemporaryDirectory() as work:

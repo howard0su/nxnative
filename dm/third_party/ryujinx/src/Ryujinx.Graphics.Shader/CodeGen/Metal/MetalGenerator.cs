@@ -3386,7 +3386,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                         }
                         if (op.GetSource(componentIndex) is not AstOperand { Type: OperandType.Constant, Value: >= 0 and <= 3 } component)
                         {
-                            throw Unsupported("dynamic gather component");
+                            string selector = As(op.GetSource(componentIndex), AggregateType.U32);
+                            // Metal requires a literal component. Keep the four choices explicit; the guest
+                            // component selects one gather, including the per-offset form below.
+                            string Choice(int c) => $"{image}.gather({args}, {d}, component::{"xyzw"[c]})";
+                            return $"(({selector}) == 0u ? {Choice(0)} : ({selector}) == 1u ? {Choice(1)} : ({selector}) == 2u ? {Choice(2)} : {Choice(3)})";
                         }
                         return $"{image}.gather({args}, {d}, component::{"xyzw"[component.Value]})";
                     }

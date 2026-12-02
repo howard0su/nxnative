@@ -133,10 +133,17 @@ class AstOptimizer(unittest.TestCase):
         import metal_kernel
         source = (self.work / 'direct_textures.metal').read_text()
         initial = [0, 0, 0x7fc00000, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0] + [0] * 4 + [1, 0xffffffff, 0]
-        self.assertEqual(metal_kernel.run(source, 'main0', initial, 1, per_group=1, texture_fixture=True),
-                         [0x3f400000, 0x3e800000, 0x7fc00000, 0x3e800000, 0x3f400000, 1234, 0, 2,
-                          0, 0x3f800000, 0x3f800000, 0xfffffffc, 0, 0x3ee00000,
-                          0x3f400000, 0x3e800000, 0x3e800000, 0x3f400000, 0x3e800000, 0x3f000000, 0x3f800000])
+        expected = [0x3f400000, 0x3e800000, 0x7fc00000, 0x3e800000, 0x3f400000, 1234, 0, 2,
+                    0, 0x3f800000, 0x3f800000, 0xfffffffc, 0, 0x3ee00000,
+                    0x3f400000, 0x3e800000, 0x3e800000, 0x3f400000, 0x3e800000, 0x3f000000, 0x3f800000]
+        results = metal_kernel.run_cases(source, 'main0', [initial + [c] + [0] * 5 for c in range(4)],
+                                         1, per_group=1, texture_fixture=True)
+        for component, result in enumerate(results):
+            with self.subTest(component=component):
+                value = 0x3e800000 if component == 0 else 0x3f800000 if component == 3 else 0
+                offsets = expected[14:18] if component == 0 else [value] * 4
+                self.assertEqual(result, expected + [component, value, *offsets])
+
 
 
 if __name__ == '__main__':
