@@ -2169,8 +2169,10 @@ kernel void probe(device uint* words [[buffer(0)]], uint i [[thread_position_in_
         self.assertEqual(out[1], 0)
 
     def test_a_half_pair_add_keeps_its_swap_loop(self):
-        # Open in shader_rewrite_audit.md 6: RED.ADD.F16x2 (EmitAtomicAddF16x2) adds each half of the word, which is not
-        # one atomic of a whole word, so Direct leaves the loop. Donkey Kong Bananza's muck normal pass is that shape.
+        # RED.ADD.F16x2 (EmitAtomicAddF16x2) adds each half of the word, and Metal has no atomic of a half: MSL's atomic
+        # types are atomic_int / _uint / _ulong / _float / _bool, and no fetch_add is offered for a threadgroup float
+        # either (metal_atomic, toolchain 32023.922, MSL 3.1 and 4.0). So the pair add keeps its loop on both routes,
+        # and the loop is Metal's own compare-and-swap. Donkey Kong Bananza's muck normal pass is that shape.
         ops = (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.HalfRed.LDG_R6,
                ampere.waiting(ampere.HalfRed.RED_E_PT))
         with tempfile.TemporaryDirectory() as work:
@@ -2179,7 +2181,36 @@ kernel void probe(device uint* words [[buffer(0)]], uint i [[thread_position_in_
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             source = (root / 'metal.metal').read_text()
             self.assertIn('atomic_compare_exchange_weak_explicit', source)
+            self.assertIn('dm_storage_cas(', source)   # the retry sits on Metal's intrinsic, not on an emulation
             self.assertNotIn('dm_atomic_add_f32', source)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_a_half_pair_add_sums_on_gpu_like_legacy(self):
+        # The same pair add both ways on this Mac's GPU, on the word every thread contends for: 1,024 threads each add
+        # the half pair (1.0, 0.5) held in storage word 1 into word 0, which starts at zero and ends exactly at
+        # (1024.0, 512.0); one thread adds (3.0, 1.5) to (2048.0, 2048.0), where 2051 is a tie and rounds to the even
+        # 2052. test_dmsh_ampere_alu.py HalfRed checks those two values on the translator's spirv route.
+        import dmsh_chain
+        import metal_kernel
+
+        ops = (ampere.ULDC_SB0, ampere.MOV_R8_UR4, ampere.MOV_R9_UR5, ampere.HalfRed.LDG_R6,
+               ampere.waiting(ampere.HalfRed.RED_E_PT))
+        for backend in ('metal', 'spirv'):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                result = self.translate_code(root, backend, (*ops, ampere.EXIT))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if backend == 'metal':
+                    source = (root / 'metal.metal').read_text()
+                else:
+                    cross = subprocess.run([dmsh_chain.SPIRV_CROSS, *dmsh_chain.CROSS_MSL, str(root / 'spirv.spv')],
+                                           check=True, capture_output=True, text=True)
+                    source = cross.stdout
+                for word, value, threads, expected in ((0, 0x38003c00, 1024, 0x60006400),
+                                                       (0x68006800, 0x3e004200, 1, 0x68016802)):
+                    with self.subTest(word=word, value=value, threads=threads):
+                        self.assertEqual(metal_kernel.run(source, 'main0', [word, value], threads,
+                                                          argument_buffer=True)[0], expected)
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'needs offline translator')

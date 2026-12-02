@@ -66,9 +66,11 @@ drops that loop's containment site, and both Metal compiler workarounds are emit
 generator, KK3's ballot form behind the same `dm_mwa3_fc` the host already knows (entry 19).
 
 The signed min/max reduction of entry 6 is folded too (`dm_storage_min_s32`,
-`docs/reference/shaders.md#a-signed-min-or-max-on-a-storage-word-was-a-compare-and-swap-loop`), so
-the only compare-and-swap loops left on the Direct route are the `F16x2` pair add, a threadgroup
-word and a swap behind a call.
+`docs/reference/shaders.md#a-signed-min-or-max-on-a-storage-word-was-a-compare-and-swap-loop`).
+The compare-and-swap loops still left on the Direct route are the ones Metal cannot say: the
+`F16x2` pair add, a threadgroup float and a swap behind a call. MSL's atomic types are
+`atomic_int`, `atomic_uint`, `atomic_ulong`, `atomic_float` and `atomic_bool` - no half, and no
+`fetch_add` for a threadgroup float - so those three stay loops and nothing is open on them.
 
 `done` rows still need the fixture, not the code: the legacy suite for each (the test named in
 its section) should be pointed at a Direct build of the same program, so a later generator
@@ -117,7 +119,7 @@ Stage-only and later ones follow the same table.
 | 3 | `bit0_mask` | `dmsh_rewrite.py:52` | every stage | in the generator | done |
 | 4 | `select_guards` | `dmsh_rewrite.py:221` | every stage | done | done |
 | 5 | `mul_extended` | `dmsh_rewrite.py:154` | every stage | done | done |
-| 6 | `float_add_msl` | `dmsh_rewrite.py:131` | every stage | done in the generator, with the signed min/max reduction | done, F16x2 open |
+| 6 | `float_add_msl` | `dmsh_rewrite.py:131` | every stage | done in the generator, with the signed min/max reduction | done; the `F16x2` pair add and a threadgroup float stay loops, which Metal has no atomic for |
 | 7 | `gather_offsets` | `dmsh_rewrite.py:805` | every stage | typed gathers, array and component selection | done; 3D remains refused |
 | 8 | `hmma_msl` | `dmsh_rewrite.py:545` | compute and mesh | done | done |
 | 9 | `shared_store_msl` | `dmsh_rewrite.py:669` | every stage | done | done |
@@ -323,11 +325,17 @@ Stage-only and later ones follow the same table.
   `atomic_fetch_min` / `atomic_fetch_max` on a `device atomic_int` (`dm_storage_min_s32` /
   `dm_storage_max_s32` behind the same bounds guard), and the gate lets them through for the Metal
   target. Tears of the Kingdom's `c7830fac6bbcb5b7` is that loop, 1 of its 28,669 shaders.
-- **Verdict:** done for `GlobalMemory` and `StorageBuffer`. Open, both left as the loop on
-  purpose: the `F16x2` form of `InstEmitMemory.cs:256` (Donkey Kong Bananza's muck normal pass,
-  `test_a_half_pair_add_keeps_its_swap_loop` pins it), whose two half sums are not one atomic of
-  a whole word, and a threadgroup word, where Metal's `atomic_float` is not offered for every
-  shape and no game adds a float there. The memory-pool form (`RED.F32` without `.E`, whose
+- **Verdict:** done for `GlobalMemory` and `StorageBuffer`; nothing open on the rest. What stays
+  a loop is what Metal has no atomic for. The `F16x2` form of `InstEmitMemory.cs:256` (Donkey Kong
+  Bananza's muck normal pass) adds each half of a whole word: MSL's atomic types are `atomic_int`,
+  `atomic_uint`, `atomic_ulong`, `atomic_float` and `atomic_bool`, there is no `atomic_half` in
+  toolchain 32023.922 at MSL 3.1 or 4.0, and `atomic_fetch_add_explicit` takes a `_atomic<float>`
+  only in `device` - a threadgroup float gets no overload at all. A pair of half atomics would not
+  be the same operation either: Horizon's is one reduction of the word. So the `F16x2` add and a
+  threadgroup float keep the loop, which on both routes is Metal's own
+  `atomic_compare_exchange_weak_explicit`: `test_a_half_pair_add_keeps_its_swap_loop` pins the
+  shape and `test_a_half_pair_add_sums_on_gpu_like_legacy` the sums, 1,024 threads on one word
+  through Direct and through spirv-cross. The memory-pool form (`RED.F32` without `.E`, whose
   address comes from a helper) keeps the loop as well: the swap is behind a `Call` there.
 
 ### 7. `gather_offsets` — four gathers instead of a loop over the offsets
