@@ -27,39 +27,26 @@ audit and the rollout gate) and [the work plan](shader_work_plan.md).
 
 ## What to port, and in which order
 
-Of section B's 46 policies: 33 `done`, 2 `port` (one of them only once geometry lands), 4
-`port` for coverage only, 1 `host`, 1 measure-first, 4 `moot` and 1 to keep as it is. Section A's three SPIR-V rewrites are 2
-`done` (one for the vertex stage only) and 1 `moot`; the five host-facing analyses of section
-C are 4 `done` and 1 `port`. `metal_direct` is the default of every profile
-(`dmsh_chain.py` `metal_direct`, 2026-11-30), so a row below reaches every game's libraries
-rather than one; the reach figures quoted below are measured on the largest Direct library
-built here, [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md), 28,669 shaders
-([Evidence](#evidence)):
+The remaining applicable policies are implemented in the typed generator (2026-12-02):
+`first_store` now removes proved preamble resets and reports their buffer, word and value;
+`uniform_tests` reads a repeated game-uniform equality test through a volatile pointer at each
+comparison; and vertex padding takes a set of locations instead of a 32-bit mask. Gather
+components can select among Metal's four literal-component calls. The new fixtures in
+`test_dmsh_metal_codegen.py` exercise decoded guest programs, reflection, rejected reset
+shapes, and Mac/iOS compilation of high-location padding.
 
-1. **`first_store`'s metadata** (entry 22, section C), the one host-facing read left. The
-   bindings, the driver-segment reads and the `c1` / `cb` extent tables are typed
-   (`fixed_uniform_bytes`, which `cb_extent.py` and `c1_guard.py` both read), and the pool early
-   depth entry, the far-plane fact (`far`) and the clip → screen varyings of the projective tile
-   read (`screen`, chain `c9af2799eea0`) are the generator's own. The other vertex facts of
-   `raster_facts` - `pos_attr`, `pos_w`, `uv_from_attr`, `uv_affine` - answer proofs the host no
-   longer runs: the full-coverage first-draw load elision and the interpolated-output
-   tile-addressing proof went with the tile memory mode (2026-11-15, `first_draw_covers`), and
-   `nvn_refl.m` still fills fields nothing reads; the legacy route proved `pos_attr` for none of
-   the 1,000 sampled vertex shaders. `first_store` is live and unported, and none of this game's
-   257 compute shaders has the store its pattern names, so it stays measured on the games it was
-   found on (Splatoon Raiders, Mario Kart World).
-2. **`uniform_tests`** (15): a compile-time blow-up (Switch Sports Resort's 42-switch pixel
-   shader) whose exposure on Direct is unmeasured but whose shape the structurizer shares; none of
-   this game's compute shaders tests a game uniform word against a constant. Its partner in the
-   old list, `bit0_mask` (3), is the generator's own since (`TestedBitMask`).
-3. **Coverage gaps where Direct does part of the job**: `gather_offsets` (7), `frag_z_snap`
-   (17), `vs_pad` (33), `vs_viewport_mask` (34). A shape Direct misses falls back to nothing -
-   the shader compiles and draws wrong - so each needs the missing shape in the generator plus
-   the legacy fixture's cases. None of the four shows on this game's library.
-4. **`raw_noinline`** (26): measure on a real build before porting; it may be a SPIRV-Cross
-   artifact that Direct does not have. Its partner here, `max_threads` under 384 (25), is settled:
-   Direct leaves a kernel of 384 threads or fewer as it was, which is what rebuilding
-   [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md)'s 257 compute kernels shows.
+Rechecking the code also closed stale findings: Direct already lowers FP64 in
+`Translation/Optimizations/Optimizer.cs` before code generation; `IsViewportUniform` already
+accepts fixed UBO words; and a 2D-array gather already uses the 2D shape with its array flag.
+The legacy depth-snap pass accepts neither helper-returned texture values nor shadow samples,
+so those are not missing ports. A 3D gather is unsupported by Metal's texture API and by the
+legacy gather wrapper too; it remains a translation refusal, not a silently missing rewrite.
+
+Still open: `raw_noinline` needs the Ocarina of Time cold-compile measurement before a
+policy change; the original Switch Sports Resort material shader needs real compile-time
+validation of the volatile comparisons; and game-level validation of first-store recognition
+still needs Splatoon Raiders and Mario Kart World. Geometry/domain-stage policies remain
+gated on those stages. The audit does not count unperformed game measurements as passed.
 
 Nothing is open in `dmsh_atomic` (1), `float_add_msl` (6) or `dmsh_metalwa` (19): the reflection
 now refuses a 64-bit image atomic whose image slot carries another view, the float atomic add is
@@ -93,7 +80,7 @@ them out because a Direct port must answer them in typed IR instead.
 | Item | Where | What it does | Direct | Verdict |
 |---|---|---|---|---|
 | Vertex visibility-counter lowering | `dmsh_xlate/Program.cs:303` `VertexCounterLowering.Apply`, only for the SPIR-V backend (the `else` of `Program.cs:297`) | One hash-pinned Tears of the Kingdom 1.4.3 vertex shader: its `OpGroupNonUniformBallot` of a constant true and its lane id become singletons, so each passing vertex contributes one atomic add | Not applied at all: the guard is `target == TargetLanguage.Spirv`. The generator's own one-lane vertex answers (`MetalGenerator.cs:2015,2094`) do the same job for the same program | `moot`, and do not copy the hash patch: the fixture proves the lowering, not the draw |
-| FP64 detection and retranslation | `Program.cs:285-289` | The SPIR-V is scanned for FP64; found, the job is retranslated with `softfloat64` (DoubleToFloat), because the Metal compiler refuses double | The generator refuses any FP64 operation instead (`MetalGenerator.cs:1891-1894`, the message from `MetalGenerator.cs:3128`), and the SPIR-V scan is behind the SPIR-V branch, so Direct rejects the shader outright | `port`: move the decision before emission, on the typed IR, so the same second pass happens; `test_dmsh_metal_codegen.py` `test_double_reciprocal_lowers_before_direct_metal_emission` already checks a double reciprocal lowered before emission |
+| FP64 detection and retranslation | `Program.cs:285-289`; `Translation/Optimizations/Optimizer.cs` | Legacy scans SPIR-V and retranslates with DoubleToFloat | Direct sets `hostSupportsShaderFloat64` false in the optimizer and runs DoubleToFloat on the IR before emission, including when debug mode is on | done; `test_double_reciprocal_lowers_before_direct_metal_emission` checks the resulting value on the GPU |
 | Texture and image type retranslation | `Program.cs:277-283` | A handle whose type was guessed re-runs the translation with the types the shader's own instructions imply | The same code runs for both backends (it is not SPIR-V-specific) | done |
 | Geometry vertex passthrough | `Program.cs:295` `GenerateVertexPassthroughForCompute` | A second translation of the geometry kernel as a vertex function (the reader) | refused with geometry | `moot` until geometry is ported |
 | Tessellation patch decorations | `dmsh_tess.py:190` `spirv_io` reads the `.spv` a hull or domain shader was translated to | `{variable id: storage / location / patch / builtin}`, feeding the MSL rewrite below | Nothing: hull and domain are refused | `moot` until tessellation is ported |
@@ -119,7 +106,7 @@ Stage-only and later ones follow the same table.
 | 4 | `select_guards` | `dmsh_rewrite.py:221` | every stage | done | done |
 | 5 | `mul_extended` | `dmsh_rewrite.py:154` | every stage | done | done |
 | 6 | `float_add_msl` | `dmsh_rewrite.py:131` | every stage | done in the generator, with the signed min/max reduction | done, F16x2 open |
-| 7 | `gather_offsets` | `dmsh_rewrite.py:805` | every stage | done, narrower | `port` (coverage) |
+| 7 | `gather_offsets` | `dmsh_rewrite.py:805` | every stage | typed gathers, array and component selection | done; 3D remains refused |
 | 8 | `hmma_msl` | `dmsh_rewrite.py:545` | compute and mesh | done | done |
 | 9 | `shared_store_msl` | `dmsh_rewrite.py:669` | every stage | done | done |
 | 10 | `dmsh_reflect.pool_arrays` | `dmsh_reflect.py:423` | every stage | done | done |
@@ -127,14 +114,14 @@ Stage-only and later ones follow the same table.
 | 12 | `dmsh_wide.constant_reads` | `dmsh_wide.py:132` | every stage | `const device` | done |
 | 13 | `tg_fence` | `dmsh_rewrite.py:80` | every stage | done | done |
 | 14 | `border_emu` | `dmsh_rewrite.py:862` | every stage | done | done |
-| 15 | `uniform_tests` | `dmsh_rewrite.py:254` | every stage | absent | `port` |
+| 15 | `uniform_tests` | `dmsh_rewrite.py:254` | every stage | volatile reads at repeated typed comparisons | done; original-shader timing open |
 | 16 | `per_vertex` | `dmsh_rewrite.py:20` | pixel | done | done |
-| 17 | `frag_z_snap` | `dmsh_rewrite.py:904` | pixel | done, narrower | `port` (coverage) |
+| 17 | `frag_z_snap` | `dmsh_rewrite.py:904` | pixel | same scalar non-shadow scope proof | done |
 | 18 | `blend_zero` | `dmsh_rewrite.py:1008` | pixel | done | done |
 | 19 | `dmsh_metalwa` KK3, KK9 | `dmsh_metalwa.py:183` | not `vs` / `ds` | KK3 and KK9 in the generator | done |
 | 20 | `dmsh_tess.hull`, `domain` | `dmsh_tess.py:257,323` | hull, domain | refused | `moot` |
 | 21 | `dmsh_meshstage.to_stage` | `dmsh_meshstage.py:228` | task / mesh | `direct_stage` | done, check |
-| 22 | `first_store` | `dmsh_rewrite.py:610` | compute | absent | `host` |
+| 22 | `first_store` | `dmsh_rewrite.py:610` | compute | typed preamble proof and metadata | done; game validation open |
 | 23 | `tg_spill` | `dmsh_rewrite.py:723` | compute | done | done |
 | 24 | `compute_loops` | `dmsh_rewrite.py:371` | compute | done | done |
 | 25 | `max_threads` | `dmsh_rewrite.py:706` | compute | done | done |
@@ -145,8 +132,8 @@ Stage-only and later ones follow the same table.
 | 30 | `dmsh_entry.vs_base_instance` | `dmsh_entry.py:65` | vertex | done | done |
 | 31 | `dmsh_entry.vs_layer` and `drop_point_size` | `dmsh_entry.py:93,78` | vertex | done | done |
 | 32 | `dmsh_entry.vs_layer_entry` (`main0_l`, `main0_lz`) | `dmsh_entry.py:113` | vertex of a slice-writing pair | absent | `port` with geometry |
-| 33 | `vs_pad` in `dmsh_build.py:734` | via the profile's pair tables | vertex | done, narrower | `port` (coverage) |
-| 34 | `dmsh_entry.vs_viewport_mask` | `dmsh_entry.py:162` | vertex | done, narrower | `port` (coverage) |
+| 33 | `vs_pad` in `dmsh_build.py:734` | via the profile's pair tables | vertex | location set | done |
+| 34 | `dmsh_entry.vs_viewport_mask` | `dmsh_entry.py:162` | vertex | fixed UBO words included | done |
 | 35 | `dmsh_entry.vs_depth` (the two depth conventions) | `dmsh_entry.py:207` | vertex, domain, mesh | done | done |
 | 36 | `dmsh_entry.vs_writes` and `vs_discard` | `dmsh_entry.py:10,16` | vertex | done | done |
 | 37 | `dmsh_entry.fs_uint` (typed colour outputs) | `dmsh_entry.py:219` | pixel | done | done |
@@ -340,14 +327,12 @@ Stage-only and later ones follow the same table.
 - **Why:** the wrapper's loop costs a runtime loop and hides the four independent gathers; the
   offsets also wrap wide on Metal, which the reference entry
   [Runtime per-texel gathers wrap wide offsets on Metal](reference/shaders.md) records.
-- **Direct:** the generator writes the four gathers itself: `TextureFlags.Offsets` with
-  `Gather` emits `float4(gather(...)…, gather(...)…)` with `OffsetAt` per corner
-  (`MetalGenerator.cs:2769-2772`). It is narrower: only `SamplerType.Texture2D` gathers are
-  allowed at all, and an `Offsets` flag without `Gather`, or with a separate `Offset`, is
-  refused (`MetalGenerator.cs:2569-2575`).
-- **Verdict:** done for the shape the legacy pass handles. `port` the coverage: 2D-array and 3D
-  gathers, and a gather with a component that is not a constant. Add the legacy pass's offset
-  forms to `test_dmsh_gather_offsets.py` and run them Direct.
+- **Direct:** the generator emits each gather itself, including `TextureFlags.Offsets`' four
+  footprints. Array textures already work: `SamplerType.Mask` gives the 2D shape, and the array
+  flag supplies the layer. Dynamic components select among four calls whose Metal component is
+  literal. A 3D gather remains refused: neither Metal nor the legacy wrapper supplies that API.
+- **Verdict:** done for legacy's supported shapes. Runtime-offset decoded fixtures are in
+  `test_dmsh_ampere_mem.py` `GatherOffsets`; Direct compilation is covered by the codegen suite.
 
 ### 8. `hmma_msl` — Ampere HMMA through `simdgroup_matrix`
 
@@ -513,17 +498,14 @@ Stage-only and later ones follow the same table.
   13 GB where it had taken 7 s, and the Mac app's pipeline archive spent 15 hours on four
   pipelines. The driver's banks `c0`-`c2` are left alone because later passes and the host read
   them.
-- **Direct:** nothing. Direct writes the same nested tests (the structurizer runs before code
-  generation, so the shape is shared) and its uniform reads are plain - `UniformWord`
-  (`MetalGenerator.cs:2998`) emits `buffer[row].comp`, and `grep volatile` over the generator
-  finds none. Measured on the same Ampere program set, no op in that set has the idiom, so the
-  exposure is unmeasured rather than ruled out.
-- **Verdict:** `port`, and reproduce it first: translate `692008b305ce264f` with
-  `backend=metal` and time `metal` and `metal-tt` on the result. If it blows up the same way,
-  emit the volatile word read in `MetalGenerator` for a word tested more than once -  Direct bounds
-  its own reads (entry 4), which keeps a guard inside the read and so out of the test's shape,
-  but reads at fixed offsets are plain in both backends, and those are what this pass rewrites,
-  so the two must be checked together on the same shader.
+- **Direct:** `FindUniformTests` in `MetalRewriteFacts.cs` groups equality/inequality tests by
+  fixed (binding, row, component), follows single-assignment locals, and excludes banks c0-c2.
+  Each comparison of a repeatedly tested word emits a `const volatile constant uint*` read,
+  even when the AST shares one SSA load. `UniformWord` still records the binding's extent and
+  driver reads; indexed loads retain their existing bounds checks.
+- **Verdict:** implemented. `test_repeated_uniform_comparisons_read_volatile_only_for_game_banks`
+  checks repeated, single and driver-bank cases and compiles the result. Timing the original
+  Sports Resort shader remains open because that game's files are unavailable here.
 
 ### 16. `per_vertex` - an attribute each vertex of the triangle holds
 
@@ -555,14 +537,13 @@ Stage-only and later ones follow the same table.
   `dm_zw = fwidth(gl_FragCoord.z)`.
 - **Why:** a shader that reads back the surface it is drawing and compares its own depth to it
   loses pixels where the two differ by an ulp, on an `EQUAL` draw.
-- **Direct:** done: `FindDepthSnap` / `_depthSnap` (`MetalGenerator.cs:1333,1815-1818`) with
-  `dm_depth_snap` and `dm_depth_width`, snapping only against a scalar non-shadow texture read in
-  scope, with the width computed before a branch.
-  `test_dmsh_metal_codegen.py` `test_fragment_depth_snaps_only_against_an_available_texture_read`
-  is the negative case.
-- **Verdict:** done, narrower. `port` only coverage: the shapes the Python pass accepts that the
-  generator refuses (a read through a helper, a shadow texture) should each get a case in
-  `test_dmsh_zsnap.py` run Direct.
+- **Direct:** `FindDepthSnap` / `_depthSnap` pairs a scalar non-shadow texture result with a
+  fragment-depth read only when the sample dominates it in scope and order. The derivative
+  width is computed before branches.
+- **Verdict:** done. The previously claimed helper/shadow gap was a source-audit error: the
+  Python pass requires a local scalar expression containing `.sample(` or `.read(`; a helper
+  call or `.sample_compare(` is not a match. Both routes leave those cases alone.
+  `test_fragment_depth_snaps_only_against_an_available_texture_read` checks availability.
 
 ### 18. `blend_zero` - a zero blend weight makes 0 of a NaN colour
 
@@ -674,16 +655,26 @@ removed their subgroups.
 ### 22. `first_store` - the first invocation's constant store, hoisted to the host
 
 - **Where:** `dmsh_rewrite.py:610`; compute shaders with a 1-deep local size
-  (`dmsh_build.py:994`). It rewrites nothing and records metadata: `first_store` in the
+  (`dmsh_build.py:994`). It removes the reset stores and records metadata: `first_store` in the
   reflection names the buffer register, word and value.
 - **Trigger:** a store of a constant that only the invocation at index 0 of a 1D or 2D workgroup
   performs, either plain or guarded by the storage-bounds test.
-- **Why:** the host writes the word before the dispatch instead of running an invocation for it.
-- **Direct:** not emitted and not reflected: `res["metal"]` has no `first_store` field and
-  `finish_direct` sets no key, so the host always runs the store in the kernel
-  (`dm/gfx/nvn/nvn_refl.m` finds no `first_store`).
-- **Verdict:** `host`: recognize the shape on the IR and report it through typed metadata; the
-  host reads one JSON key and needs no change.
+- **Why:** the reset must finish before other workgroups append to the same counter; the host
+  orders it before dispatch. The rest of the kernel still runs for every invocation.
+- **Direct:** `FindFirstStores` in `MetalRewriteFacts.cs` interprets the structured preamble's
+  integer expressions and singleton conditions. It handles flat and row-shaped local sizes,
+  tracks constants held across split guarded blocks, stops hoisting at resource reads, calls
+  and barriers, and rejects partial reset lists or more than the host's four stores. The
+  flat-dispatch assumption matches the legacy policy. Only canonical NVN storage-register
+  descriptors qualify: the host's reset ABI cannot address uniform/push-block pointers. A
+  preceding atomic read also closes the proof. Bounds stay the generator's own store
+  guards; the host applies the reflected reset before dispatch as on the legacy route.
+  `MetalFirstStore` reports buffer identity, word and value; `finish_direct` resolves the buffer
+  to its replay storage register and emits the existing `first_store` JSON key.
+- **Verdict:** implemented. `test_first_invocation_stores_are_removed_and_reflected_together`
+  checks singleton/four-store cases and rejects lane-only, wrong-local-size and five-store
+  cases. Recognition on the original Splatoon Raiders and Mario Kart World programs remains
+  open until those game files are available.
 
 ### 23. `tg_spill` - shared memory past Metal's 32 KB
 
@@ -871,13 +862,11 @@ removed their subgroups.
   that this vertex shader does not write gets an output of (0,0,0,1).
 - **Why:** Metal will not link a pixel input no stage wrote, and the hardware would have given the
   pixel shader (0,0,0,1).
-- **Direct:** done through metadata instead of reading the partner's MSL: the build collects the
-  partners' typed input locations into a mask (`dmsh_build.py:1312-1325`) and the generator adds
-  those varyings (`MetalGenerator.cs:256-266`).
-- **Verdict:** done, narrower: the mask is 32 bits (`uint requiredVaryings`,
-  `TranslatorContext.cs:444`), so a location 32 or above is silently dropped, where the legacy
-  pass pads it. `port` the coverage (widen the mask or pass a set) and add a pair with a high
-  location to `test_dmsh_pairs.py` run Direct.
+- **Direct:** `build_job` collects the partners' typed input locations into a sorted set;
+  `QueryMetalRequiredVaryings` passes the locations to the generator without truncating them.
+  Standalone jobs using the previous 32-bit mask remain accepted.
+- **Verdict:** done. `test_paired_vertex_locations_keep_high_locations_and_old_mask_jobs`
+  checks locations 0, 31, 32 and 47, reflection, old masks, and Mac/iOS compilation.
 
 ### 34. `dmsh_entry.vs_viewport_mask` - `ViewportMaskNV` without a Metal mask output
 
@@ -888,13 +877,12 @@ removed their subgroups.
   includes fixed UBO words.
 - **Why:** Metal has no viewport-mask output; the final VTG stage's bit 0 is what Horizon means
   (`NV_viewport_array2`, 11.4).
-- **Direct:** `writesViewportMask` / `ViewportMask`
-  (`MetalGenerator.cs:112,938,2183`).
-- **Verdict:** done, narrower: the Direct proof accepts only unconditional uniform stores
-  (`test_dmsh_metal_codegen.py`
-  `test_vertex_viewport_mask_accepts_only_unconditional_uniform_stores`), where the Python proof
-  also follows fixed UBO words. Add those shaders to `test_vertex_viewport_mask.py` run Direct,
-  and keep a fallback that records the unprovable case rather than losing the mask.
+- **Direct:** `IsViewportUniform` already accepts a fixed constant-buffer word with a valid
+  row/lane, directly or through one-definition locals; the store must still be unconditional
+  and precede every return. Unprovable masks fail translation instead of losing culling.
+- **Verdict:** done. `test_vertex_viewport_mask_accepts_only_unconditional_uniform_stores`
+  includes a c3 fixed-word mask and rejects varying, predicated and multiple stores; it also
+  compiles raster and unculled entries for Mac and iOS. The earlier verdict was stale.
 
 ### 35. `dmsh_entry.vs_depth` - the two depth conventions
 
@@ -1115,7 +1103,7 @@ silently costs the host an optimisation rather than failing the build.
 | `dmsh_reflect.raster_facts` (vertex `pos_attr`, `pos_w`, `uv_from_attr`, `uv_affine`), `far_plane`, `dmsh_fetch.screen_varyings` | `dmsh_reflect.py:56,40`, `dmsh_fetch.py:178`, at `dmsh_build.py:1076` | far-plane depth clamping (`nvn_refl.m:211`), the clip → screen varying proof of a projective sample's tile read (`nvn_mtl.m scr_proof`, `fb_tile_plan`), and, until 2026-11-15, the full-coverage first-draw load elision and the interpolated-output tile-addressing proof (`first_draw_covers`, removed with the tile memory mode) | `far_plane` is the generator's own since: `StoresOneValueInPositionDepthAndW` (`MetalGenerator.cs`) proves on the structured AST that the last stores of position z and w are one value - one constant word other than zero, one local written once, or the same fixed uniform word - in a program that cannot branch or return early, and `finish_direct` reports it as `raster.far`. Measured on [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md): 47 of its 14,766 Direct vertex shaders. The pixel-side facts are typed (entry, discard, `sample_mask`, the colour classes, `omap` read from the SPH as ever). Since chain `c9af2799eea0` `ScreenLocations` proves the same fact on the structured IR and `finish_direct` reports it as `raster.screen`, which gives the projective tile read of entry 42 its `scr_locn`. `pos_attr`, `pos_w`, `uv_from_attr` and `uv_affine` answer the proofs that were removed: `nvn_refl.m` still parses them into fields nothing reads, and a legacy build of a 1,000-vertex-shader sample of this game proved `pos_attr` for none of them | done for the live facts (`far` on 47 and `screen` on 2,388 of its 14,766 Direct vertex shaders). The other four need no port; their host fields are dead and go with the next pass over `nvn_refl.h` |
 | `dmsh_reflect.pool_early_variant` (`'standard'` / `'read_only'`) | `dmsh_reflect.py:408`, used at `dmsh_build.py:1030`, reported as `entry_early` and `early_read_only` (`dmsh_build.py:1079-1081`) | the host picks the `[[early_fragment_tests]]` entry per draw state and keys the PSO cache on it (`nvn_mtl.m:9135-9140,14090-14102`) | `poolEarly` is the generator's own (`MetalGenerator.cs`): a fragment shader that reads the texture pool, holds no guest device write (storage store, image store or atomic) and outputs no depth or coverage gets `main0_early`, reported as `entry_early`. A shader that may discard now takes the entry too, and the generator marks it: `EarlyReadOnly`, reported as `early_read_only`, which is the host's gate for a read-only depth compare (`nvn_mtl.m:14090-14093`). The typed proof is narrower than the legacy text match in one way and wider in another - it also refuses a shader whose stage outputs coverage, and it allows a device pointer the shader never writes, which the legacy `\bdevice\b` test refused | done, since 2026-11-30: `test_dmsh_metal_codegen.py` `test_fragment_pool_marks_preserve_early_depth_only_without_guest_side_effects` (both forms, one decoded pixel shader, with the guest-side-effect cases still refused) and `test_the_direct_build_carries_the_read_only_flag_with_the_early_entry`; `t_feedback.m` and `test_pso_offline.py` keep the host gates and the prewarm of both entries; see [the texture-pool entry](reference/shaders.md) for why the host needs the test at all |
 | `dmsh_reflect.reflect` (bindings, kinds, registers), `attributes`, `drv_reads`, `index_range`, `unfillable`, `gptr_sites`, the handle-name decoders | `dmsh_reflect.py:523,22,712,674,729,653,106-176` | the whole replay ABI: which argument is which NVN resource, which driver-segment words the shader reads, the raw memory-pool sites | `reflect` is called with an empty source for Direct (`dmsh_build.py:1104`) and reads `res["metal"]["arguments"]` (binding, `msl_name`, `atomic`, `table_element`, `pool_kind`, `texture_depth`, `border_bit`); driver reads come from `driver_reads`, with `unfillable(..., nvn2=…)` | done. Keep `test_dmsh_reflect.py`'s cases on the typed path, and keep the unresolved-binding refusal (`dmsh_build.py:1105-1108`) |
-| `first_store`'s metadata | see entry 22 | a pre-dispatch write instead of an invocation | absent | `port` |
+| `first_store`'s metadata | see entry 22 | a pre-dispatch write instead of an invocation | `MetalFirstStore` → `finish_direct` → existing host key | done; original-game validation open |
 | The `c1_full.tsv` and `cb_extent.tsv` writers | `c1_guard.py:23` (`\b[a-z]+_c1\)\._m0\[index\]`) and `cb_extent.py:48,71-75` (`(*spvDescriptorSet0.<name>)._m0[…]`), run by `dmsh_build.py:1573` after every full build | how the host sizes each shader's c1 span (`nvn_mtl.m c1_store`) and how much of a uniform binding it copies (`cb_ext`, `ubp_get`), plus which storage slots the shader never writes (`sbw_note`): Breath of the Wild's 64 KiB block updated 221 times a frame is copied 544 bytes because of this table | the two read shapes are never parsed. Both answers come from the reflection: `cb_extent.py` takes the uniform extents and the unwritten storage slots from `metal.fixed_uniform_bytes` and the binding list's `reg` / `rw`, and `c1_guard.py` proves the c1 span the same way (`proven_direct`: the binding's extent against `c1_span`, the c1 data rounded up to 256 bytes plus the host's 256-byte zero gap), keeping the guard for a binding whose extent is `-1` (an index the generator cannot pin to a constant) or missing, or past the span | done, since 2026-11-30: `test_table_scans.py` `test_direct_c1_is_packed_when_codegen_bounds_its_reads`; measured on [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md), where the Direct build had guarded 16,824 of its 28,669 shaders (each an exclusive 64 KiB: 1,103 MB) and now guards 89 (the whole library packs into 8.6 MB) |
 
 ## Evidence
@@ -1123,6 +1111,26 @@ silently costs the host an optimisation rather than failing the build.
 What backs the Direct column above. Reproduce with the pinned tools
 (`dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate`, `dm/gfx/tools/spirv_cross_bin/spirv-cross`, the chain's
 `metal` in `dmsh_chain.lock`).
+
+- **2026-12-02 follow-up, chain `4f00ce30618e`.** The remaining applicable policies were
+  checked with 176 focused tests (two skipped), decoded Maxwell/Ampere fixtures, and the native translator rebuilt for arm64
+  and x86_64. `test_dmsh_metal_codegen.py` now covers first-store removal and metadata,
+  shifted and row-shaped singleton proofs, split-block constants, the four-store host limit,
+  barriers and atomic reads, pointer kinds the host reset ABI cannot address, and unconstrained
+  workgroup coordinates. It also checks repeated/single/driver-bank uniform tests,
+  high-location padding with Mac/iOS compilation, and runtime gather offsets on plain, array
+  and shadow textures. `test_dmsh_pairs.py` checks the builder's high-location job data.
+  `DMSH_TEST_GPU=1 python3 -m unittest dm.gfx.tests.test_dmsh_ast_optimizer` passes all five
+  tests, including all four dynamic gather components with and without four offsets on the
+  GPU. The final host build, pinned-tool check, 35 documentation/chain checks and ABI agreement
+  checks pass. The broad graphics run has one failure on this M1: `t_vk_cmds`' scaled
+  depth-only blit does not preserve destination stencil. It repeats in isolation; that test
+  compiles its own Metal and bypasses this translator. All 19 check targets after it pass,
+  including the five IR/GPU tests and two native-function tests. FP64 and viewport-mask
+  fixtures remain on the existing implementations. These are synthetic checks: they do not establish original-game recognition, Sports Resort compile
+  times, Ocarina of Time raw-lookup timing, or a full shader-library/game regression pass.
+  `regress.py check` could not start without `REGRESS_ROOT` / `REGRESS_GAMES`; game library
+  rebuilds and five-game runtime validation remain open.
 
 - **Backend differential, whole fixture set.** `AMPERE_ORIN_BACKEND_REPORT=… AMPERE_ORIN_ONLY=…
   python3 dm/gfx/tests/test_dmsh_ampere_orin.py BackendDifferential` with
@@ -1150,7 +1158,7 @@ What backs the Direct column above. Reproduce with the pinned tools
   `ACTIVEMASK` / `MATCH_ANY` / `REDUX` give plain `simd_ballot` / `simd_any` / `simd_all` /
   `simd_shuffle` in the Direct MSL. Measured there (chain `2adf08816745`), neither the KK3
   function-constant alternative nor the KK9 loop-break guard was present (entry 19); both are
-  emitted now, and `volatile` uniform reads (entry 15) are still absent. The same probe found no `const device` storage buffer (entry 12), which the generator
+  emitted now. Volatile uniform reads (entry 15) were absent at that measurement and are now emitted for repeated tests. The same probe found no `const device` storage buffer (entry 12), which the generator
   now emits.
 - **Which ports the shipped Direct libraries actually reach.** Tears of the Kingdom 1.4.3, the profile that runs the backend end to end, holds 28,669 cached shaders and every one of them is Direct output (no legacy-shaped source among them). Counted over that library image by text, not by re-translating: 6,114 shaders carry storage slots, 8,206 slots with 4,896 never written through their binding (entry 12); 21 hold a `simd_*` call and none has a `break` inside a loop, so the KK9 guard (19b) changes nothing on it; 8 of them hold a `simd_ballot` (5 pixel, 3 compute) with 17 ballot calls between them, and those 8 are the only shaders that gain the KK3 helper (19a): rebuilt with the new rule each calls `dm_mwa_ballot` once per ballot with one helper and the `dm_mwa3_fc` constant, and 104 ballot-free controls (705 products, 15 s) gained neither; 1 holds a compare-and-swap float-add loop, now one native atomic add (entry 6), and 1 holds a signed-min compare-and-swap reduction, now one `dm_storage_min_s32` with no loop site (same family); 70 store one value into position z and w, and the 47 of them with no branch in the body are the far-plane draws the generator now marks (section C: rebuilt 110 of the library's own shaders with the new rule, and it marked exactly those 47, no other of the 110); 607 gather, 663 of their files on `texture2d` and the 8 on `texture2d_array` all with a zero offset; none reads a texture pool, so the pool early-depth entry of section C has no reach here: no `dm_pool_mark` in any of its 13,646 Direct pixel shaders (8,232 of which discard), and `entry_early` / `early_read_only` are absent from all of them - that row is for the pool games, [Mario Party Superstars](../dm/games/01006FE013472000/README.md) with 6,370 of them (rebuilt 695 of this library's own shaders through the Direct build on the new chain: every one of their MSL byte-identical, none taking `main0_early`); and none snaps a fragment depth (17). Refused shapes fail closed - the generator throws `Unsupported` - and no shader of this library was refused, which is why the coverage rows (7, 17, 33, 34) show nothing on it. The library also builds end to end on this route: `dmsh_build.py` over all 28,669 of its shaders gives `ok 28,669`, nothing lost, and the tables it writes are the ones the host reads (2026-11-30, chain `806bd27e6b95`). The first full run of this session's chain threw in the translator on one of them, `588e242a52f5f7aa`, which reduces a storage word with `ATOMG.E.OR`: the intrinsic name was taken as a three-letter prefix of the reduction's, and `or` is two letters ([the signed-reduction entry](reference/shaders.md#a-signed-min-or-max-on-a-storage-word-was-a-compare-and-swap-loop)); fixed the same day, so a partial rebuild is no evidence that a whole library compiles.
 - **The legacy route over a sample of the same library, to size the coverage rows.** A random
