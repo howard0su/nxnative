@@ -439,7 +439,7 @@ class MetalCodeGen(unittest.TestCase):
 
         hmma = (0x041ff0000000082c, TranslatorFlags.HMMA0[1])  # HMMA.16816.F16 R46, R36, R4, R44.
         exit_if_not_lane_zero = (ampere.EXIT[0], ampere.EXIT[1] & ~(0xf << 12))
-        store = (0x000fe20000000900, 0x0000002e08ff7986)
+        store = (0x000fe20000000b00, 0x0000002e08ff7986)  # STG.64: both D words, including the helper's out argument
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             result = self.translate_code(root, 'metal', (
@@ -452,7 +452,7 @@ class MetalCodeGen(unittest.TestCase):
             source = (root / 'metal.metal').read_text()
             self.assertIn('simdgroup_multiply_accumulate(', source)
             # Each block adds half an ULP to 1.0 and ties to even. Rounding just once adds a full ULP.
-            self.assertEqual(metal_kernel.run(source, 'main0', [0], 32, argument_buffer=True), [0x3c003c00])
+            self.assertEqual(metal_kernel.run(source, 'main0', [0, 0], 32, argument_buffer=True), [0x3c003c00] * 2)
 
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
     def test_hmma_chain_keeps_packed_accumulator(self):
@@ -464,7 +464,7 @@ class MetalCodeGen(unittest.TestCase):
             return 0x000fc20000000fff, word << 32 | 0xff007802 | reg << 16
 
         exit_if_not_lane_zero = (ampere.EXIT[0], ampere.EXIT[1] & ~(0xf << 12))
-        store = (0x000fe20000000900, 0x0000002e08ff7986)
+        store = (0x000fe20000000b00, 0x0000002e08ff7986)
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             result = self.translate_code(root, 'metal', (
@@ -478,7 +478,7 @@ class MetalCodeGen(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             source = (root / 'metal.metal').read_text()
             self.assertIn('dm_hmma_acc', source)
-            self.assertEqual(metal_kernel.run(source, 'main0', [0], 32, argument_buffer=True), [0x46004600])
+            self.assertEqual(metal_kernel.run(source, 'main0', [0, 0], 32, argument_buffer=True), [0x46004600] * 2)
 
     def test_shared_fragment_reciprocal_and_directed_multiply(self):
         import dmsh_chain

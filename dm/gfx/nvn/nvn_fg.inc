@@ -136,6 +136,11 @@ enum { FGW_LUMA0, FGW_DOWN2, FGW_SEARCH, FGW_MEDIAN, FGW_CONF, FGW_PIN, FGW_PICK
 static id<MTLComputePipelineState> g_fgw_ps[8]; static id<MTL4ArgumentTable> g_fgw_args; static int g_fgw_ok = -1;
 static NSUInteger g_fgw_key[3], g_fgw_lw[FGW_LEVELS], g_fgw_lh[FGW_LEVELS];
 static id<MTLTexture> g_fgw_mv[FGW_LEVELS], g_fgw_mvf, g_fgw_conf, g_fgw_mvp, g_fgw_msel;
+// The synthesizer's scratch of one size change ago, kept alive and reusable. The ring slots' snapshot and display command buffers of the frames just past still
+// sample the scratch of the size the picture had then; freeing it at the size change faults those command buffers (an MMU interrupt on an Apple GPU), after which
+// macOS runs none of the process's GPU work again. The ring textures keep their predecessors the same way (snap_take's .old / .gen_old / .pyr_old)
+static id<MTLTexture> g_fgw_old_mv[FGW_LEVELS], g_fgw_old_mvf, g_fgw_old_conf, g_fgw_old_mvp, g_fgw_old_msel;
+static NSUInteger g_fgw_old_key[3];
 static id<MTLBuffer> g_fgw_params[SNAP_MAX];   // per ring slot: 8 fgw_params structs (zero CPU/GPU race)
 
 static int fgw_init(void) {
@@ -168,18 +173,50 @@ static id<MTLTexture> fgw_tex(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
     return t;
 }
 
+// The motion pyramid sizes for a picture of w x h (the levels halve from a quarter of it)
+static void fgw_levels(NSUInteger w, NSUInteger h) {
+    NSUInteger lw = MAX((w + 3) / 4, 1), lh = MAX((h + 3) / 4, 1);
+    for (int l = 0; l < FGW_LEVELS; l++) { g_fgw_lw[l] = lw; g_fgw_lh[l] = lh; lw = MAX((lw + 1) / 2, 1); lh = MAX((lh + 1) / 2, 1); }
+}
+// Let go of the scratch two size changes ago: no command buffer of the last frames reaches it any more
+static void fgw_retire_old(void) {
+    if (!g_fgw_old_key[0]) return;
+    for (int l = 0; l < FGW_LEVELS; l++) if (g_fgw_old_mv[l]) { [g_snap_res removeAllocation:g_fgw_old_mv[l]]; g_fgw_old_mv[l] = nil; }
+    if (g_fgw_old_mvf) { [g_snap_res removeAllocation:g_fgw_old_mvf]; g_fgw_old_mvf = nil; }
+    if (g_fgw_old_conf) { [g_snap_res removeAllocation:g_fgw_old_conf]; g_fgw_old_conf = nil; }
+    if (g_fgw_old_mvp) { [g_snap_res removeAllocation:g_fgw_old_mvp]; g_fgw_old_mvp = nil; }
+    if (g_fgw_old_msel) { [g_snap_res removeAllocation:g_fgw_old_msel]; g_fgw_old_msel = nil; }
+    g_fgw_old_key[0] = 0;
+}
+
 static int fgw_for(id<MTLTexture> col) {
     if (!fgw_init() || !fg_write_fmt(col.pixelFormat)) return 0;
     NSUInteger key[3] = {col.pixelFormat, col.width, col.height};
     if (!memcmp(key, g_fgw_key, sizeof key)) return g_fgw_msel != nil;
-    memcpy(g_fgw_key, key, sizeof key); g_fgw_msel = nil; g_fg_warm = 0;
+    g_fg_warm = 0;
+    // Back to the size of one change ago (a window dragged to a size it had just had, a full-screen toggle): take that generation back, whose textures are still
+    // resident, and keep the ones being replaced a while longer instead of making a third set.
+    if (g_fgw_old_key[0] && !memcmp(key, g_fgw_old_key, sizeof key)) {
+        for (int l = 0; l < FGW_LEVELS; l++) { id<MTLTexture> t = g_fgw_mv[l]; g_fgw_mv[l] = g_fgw_old_mv[l]; g_fgw_old_mv[l] = t; }
+        id<MTLTexture> t = g_fgw_mvf; g_fgw_mvf = g_fgw_old_mvf; g_fgw_old_mvf = t;
+        t = g_fgw_conf; g_fgw_conf = g_fgw_old_conf; g_fgw_old_conf = t;
+        t = g_fgw_mvp; g_fgw_mvp = g_fgw_old_mvp; g_fgw_old_mvp = t;
+        t = g_fgw_msel; g_fgw_msel = g_fgw_old_msel; g_fgw_old_msel = t;
+        memcpy(g_fgw_old_key, g_fgw_key, sizeof g_fgw_old_key); memcpy(g_fgw_key, key, sizeof g_fgw_key);
+        fgw_levels(col.width, col.height);
+        return g_fgw_msel != nil;
+    }
+    fgw_retire_old();
+    for (int l = 0; l < FGW_LEVELS; l++) { g_fgw_old_mv[l] = g_fgw_mv[l]; g_fgw_mv[l] = nil; }
+    g_fgw_old_mvf = g_fgw_mvf; g_fgw_old_conf = g_fgw_conf; g_fgw_old_mvp = g_fgw_mvp; g_fgw_old_msel = g_fgw_msel;
+    g_fgw_mvf = g_fgw_conf = g_fgw_mvp = g_fgw_msel = nil;
+    memcpy(g_fgw_old_key, g_fgw_key, sizeof g_fgw_old_key);
+    memcpy(g_fgw_key, key, sizeof key);
     uint64_t t0 = now_ns();
-    NSUInteger lw = MAX((col.width + 3) / 4, 1), lh = MAX((col.height + 3) / 4, 1);
+    fgw_levels(col.width, col.height);
     for (int l = 0; l < FGW_LEVELS; l++) {
-        g_fgw_lw[l] = lw; g_fgw_lh[l] = lh;
-        g_fgw_mv[l] = fgw_tex(MTLPixelFormatRG16Float, lw, lh);
+        g_fgw_mv[l] = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[l], g_fgw_lh[l]);
         if (!g_fgw_mv[l]) { RED_ONCE(185, "frame generation: no motion textures"); return 0; }
-        lw = MAX((lw + 1) / 2, 1); lh = MAX((lh + 1) / 2, 1);
     }
     g_fgw_mvf = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);
     g_fgw_mvp = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);

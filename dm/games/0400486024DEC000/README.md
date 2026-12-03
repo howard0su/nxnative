@@ -41,6 +41,8 @@ One [NUP container](../../../docs/development.md#the-packing-script-in-detail) o
 
 ## Shaders
 
+- **Direct Metal white lines and GPU faults, resolved on the tested route (M1):** shader `d99fbeeb53d38847` (`agl_ndsr_vr_light.pck`, `NDSR@0x850f0`) isolated the failure: replacing only that compute library with its legacy translation removed the lines while the other shaders remained Direct. The original log recorded five segment and three final-command-buffer hangs, subsequent ignored submissions, revoked GPU access, three failed frame-generation buffers and two snapshot timeouts. The root fix is [Direct HMMA output and planning flags](../../../docs/reference/shaders.md#direct-hmma-output-and-planning-flags); CPU-reference GPU fixtures pass for all seven matrix cases. The full Mac library built all 42,847 shaders (71 HMMA libraries recompiled); the patched app on chain `cc68b010d457` passed frame 10,500 with frame generation and dynamic resolution enabled, no GPU execution errors and no broad white lines. The player still reported bright white flower flashes; this remains open, alongside the earlier nearby-flower findings below. These findings are separate from the historical native mesh reports below.
+
 - Resolved in the compiler: [NVN2 compute private memory past 4 KiB](../../../docs/reference/shaders.md#nvn2-compute-private-memory-past-4-kib). The terrain kernel was not observed on the sampled save routes; this is not a diagnosis of the graphics command-buffer faults.
 - [Wide private accesses retain their width in Direct Metal IR](../../../docs/reference/shaders.md#wide-private-accesses-retain-their-width-in-direct-metal-ir): the terrain kernel's wide `LDL` and `STL` preserve their width through Metal lowering.
 - [Redundant checks in Direct Metal generated code](../../../docs/reference/shaders.md#redundant-checks-in-direct-metal-generated-code): 8 dynamic uniform reads in `1e4d2630d24846d0` and 17 in `2a712d1a62f11442` keep only the binding-size check. Both fragments, two smaller shadow fragments, and the terrain kernel compiled on macOS and iOS. This was an offline check, not a gameplay run.
@@ -466,6 +468,8 @@ The prewarm built the 551 specialized bases of that scene in 11 s at the start, 
 Its 37 kernels that correct samples, NDSR's network among them, gave about 0.25 ms more (GPU per frame 25.09 and 25.24 ms with their corrections, 24.97 and 24.86 ms without, interleaved runs; their compute encoders 0.3 ms faster in the profiled frames). Chain `da29694f3f98` contains the change for every stage; a full shader conversion with it is pending, and so is the target of at least 55 fps at these settings.
 
 ## Found on this game
+
+- [Direct HMMA output and planning flags](../../../docs/reference/shaders.md#direct-hmma-output-and-planning-flags): white lines and GPU memory faults in the Direct upscaler.
 
 - [A stale or CPU-poisoned GPU ratio keeps the frame step at a longer hold](../../../docs/reference/frame-rate.md#a-stale-or-cpu-poisoned-gpu-ratio-keeps-the-frame-step-at-a-longer-hold): CPU-failed probes (`GPU 1.48` / `1.30` against hold `2` ticks on M5 Max clean `main` at 60 fps, [issue #3083](https://github.com/seedds/nxnative/issues/3083)) poisoned `nvn_fgpu.ratio_at`, and constant-occupancy (~78% busy) GPU DVFS trapped loads at hold 2 indefinitely; fixed in `nvn_fstep.h` (`g->post > kmin` isolation with `uhold` backoff, bounded 16–120 s ratio re-probes, and clearing contradicted ratios after 8 s at `kmin`). M5 Max gameplay retest open.
 

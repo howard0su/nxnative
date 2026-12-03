@@ -158,6 +158,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 Line(1, "simdgroup_half8x8 dm_hmma_a[4];");
                 Line(1, $"simdgroup_half8x8 dm_hmma_acc[{TensorPass.Slots * 2}];");
+                Line(1, $"simdgroup_half8x8 dm_hmma_keep[{TensorPass.KeepSlots * 2}];");
             }
             foreach (AstOperand local in function.Locals)
             {
@@ -178,40 +179,78 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
 
         private string EmitHmmaBody(StructuredFunction function)
         {
+            if (function.InArguments.Length != TensorPass.HmmaInArguments || function.OutArguments.Length != 1)
+                throw Unsupported("HMMA helper argument layout");
             var (id, memory) = _parameters.Properties.SharedMemories.Single(m => m.Value.Name == "hmma_scratch");
             _shared[id] = memory;
+            var shared = _parameters.Properties.SharedMemories.Where(m => m.Key != id).ToArray();
+            string sharedWords = "((threadgroup uint*)nullptr)";
+            if (shared.Length == 1)
+            {
+                _shared[shared[0].Key] = shared[0].Value;
+                sharedWords = $"ctx.shared{shared[0].Key}";
+            }
             string Word(int i) => $"as_type<uint>(a{i})";
             string d0 = TypeName(function.ReturnType);
             string d1 = TypeName(function.OutArguments[0]);
+            string output = $"a{function.InArguments.Length}";
             return $$"""
                 threadgroup uint* s = ctx.shared{{id}} + {{Word(1)}};
                 threadgroup half* h = (threadgroup half*)s;
                 uint g = {{Word(0)}} >> 2, t = {{Word(0)}} & 3u;
-                const uint flags = {{Word(10)}}, slot = (flags >> 8) * 2;
+                const uint flags = {{Word(10)}}, slot = ((flags >> 8) & {{TensorPass.Slots - 1}}u) * 2;
+                const uint xs = ((flags >> 12) & 31u) * 2, ys = ((flags >> 17) & 31u) * 2, ks = ((flags >> 22) & 31u) * 2;
                 const bool reuse = flags & {{TensorPass.FlagAReuse}}, from_slot = flags & {{TensorPass.FlagCSlot}};
                 const bool to_slot = flags & {{TensorPass.FlagDSlot}}, zero = flags & {{TensorPass.FlagCZero}};
-                if (!reuse) {
+                const bool direct = {{(shared.Length == 1 ? "(flags & " + TensorPass.FlagADirect + "u) != 0" : "false")}};
+                const bool gather = {{(shared.Length == 1 ? "(flags & " + TensorPass.FlagAGather + "u) != 0" : "false")}};
+                const bool from_d = flags & {{TensorPass.FlagAFromD}}, keep_d = flags & {{TensorPass.FlagDKeep}};
+                const bool keep_only = flags & {{TensorPass.FlagDKeepOnly}}, bmovm = flags & {{TensorPass.FlagBMovm}};
+                if (!reuse && gather) {
+                    uint matrix = {{Word(0)}} >> 3, row = {{Word(0)}} & 7u;
+                    uint q = {{Word(12)}} == matrix ? 0u : {{Word(13)}} == matrix ? 1u : {{Word(14)}} == matrix ? 2u : 3u;
+                    threadgroup uint* src = {{sharedWords}} + ({{Word(11)}} >> 2);
+                    threadgroup uint* dst = s + (row + 8u * (q & 1u)) * 8u + 4u * (q >> 1);
+                    uint w0 = src[0], w1 = src[1], w2 = src[2], w3 = src[3];
+                    dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
+                } else if (!reuse && !direct && !from_d) {
                     s[g * 8 + t] = {{Word(2)}};
                     s[(g + 8) * 8 + t] = {{Word(3)}};
                     s[g * 8 + 4 + t] = {{Word(4)}};
                     s[(g + 8) * 8 + 4 + t] = {{Word(5)}};
                 }
-                s[128 + g * 8 + t] = {{Word(6)}};
-                s[128 + g * 8 + 4 + t] = {{Word(7)}};
+                s[128 + g * 8 + t] = bmovm ? {{Word(17)}} : {{Word(6)}};
+                s[128 + g * 8 + 4 + t] = bmovm ? {{Word(18)}} : {{Word(7)}};
                 if (!from_slot && !zero) {
                     s[192 + g * 4 + t] = {{Word(8)}};
                     s[192 + (g + 8) * 4 + t] = {{Word(9)}};
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_half8x8 b0, b1, c0, c1;
-                if (!reuse) {
+                if (!reuse && direct) {
+                    threadgroup half* x = (threadgroup half*){{sharedWords}} + (int(simd_broadcast({{Word(11)}}, ushort(0))) >> 1);
+                    ulong stride = ulong({{Word(16)}} >> 1);
+                    bool transpose = flags & {{TensorPass.FlagATrans}};
+                    simdgroup_load(am[0], x + (int({{Word(12)}}) >> 1), stride, ulong2(0, 0), transpose);
+                    simdgroup_load(am[1], x + (int({{Word(14)}}) >> 1), stride, ulong2(0, 0), transpose);
+                    simdgroup_load(am[2], x + (int({{Word(13)}}) >> 1), stride, ulong2(0, 0), transpose);
+                    simdgroup_load(am[3], x + (int({{Word(15)}}) >> 1), stride, ulong2(0, 0), transpose);
+                } else if (!reuse && from_d) {
+                    am[0] = dk[xs]; am[2] = dk[xs + 1]; am[1] = dk[ys]; am[3] = dk[ys + 1];
+                } else if (!reuse && gather) {
+                    bool transpose = flags & {{TensorPass.FlagATrans}};
+                    simdgroup_load(am[0], h, 16, ulong2(0, 0), transpose);
+                    simdgroup_load(am[1], h + 8, 16, ulong2(0, 0), transpose);
+                    simdgroup_load(am[2], h + 128, 16, ulong2(0, 0), transpose);
+                    simdgroup_load(am[3], h + 136, 16, ulong2(0, 0), transpose);
+                } else if (!reuse) {
                     simdgroup_load(am[0], h, 16, ulong2(0, 0));
                     simdgroup_load(am[1], h, 16, ulong2(8, 0));
                     simdgroup_load(am[2], h, 16, ulong2(0, 8));
                     simdgroup_load(am[3], h, 16, ulong2(8, 8));
                 }
-                simdgroup_load(b0, h + 256, 16, ulong2(0, 0), true);
-                simdgroup_load(b1, h + 256, 16, ulong2(8, 0), true);
+                simdgroup_load(b0, h + 256, 16, ulong2(0, 0), !bmovm);
+                simdgroup_load(b1, h + 256, 16, ulong2(8, 0), !bmovm);
                 if (zero) {
                     c0 = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
                     c1 = c0;
@@ -240,7 +279,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                     acc[slot] = c0;
                     acc[slot + 1] = c1;
                     simdgroup_barrier(mem_flags::mem_threadgroup);
-                    a17 = as_type<{{d1}}>(0u);
+                    {{output}} = as_type<{{d1}}>(0u);
+                    return as_type<{{d0}}>(0u);
+                }
+                if (keep_d) { dk[ks] = c0; dk[ks + 1] = c1; }
+                if (keep_only) {
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    {{output}} = as_type<{{d1}}>(0u);
                     return as_type<{{d0}}>(0u);
                 }
                 simdgroup_store(c0, h + 384, 8, ulong2(0, 0));
@@ -248,7 +293,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 uint lo = s[192 + g * 4 + t], hi = s[192 + (g + 8) * 4 + t];
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                a17 = as_type<{{d1}}>(hi);
+                {{output}} = as_type<{{d1}}>(hi);
                 return as_type<{{d0}}>(lo);
 
             """;
@@ -1277,6 +1322,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 args.Add("thread simdgroup_half8x8 (&am)[4]");
                 args.Add($"thread simdgroup_half8x8 (&acc)[{TensorPass.Slots * 2}]");
+                args.Add($"thread simdgroup_half8x8 (&dk)[{TensorPass.KeepSlots * 2}]");
                 attribute = "__attribute__((always_inline)) ";
             }
             return $"{attribute}{TypeName(function.ReturnType)} dm_func{index}({string.Join(", ", args)})";
@@ -1301,6 +1347,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Metal
             {
                 args.Add("dm_hmma_a");
                 args.Add("dm_hmma_acc");
+                args.Add("dm_hmma_keep");
             }
             return ($"dm_func{index}({string.Join(", ", args)})", callee.ReturnType);
         }

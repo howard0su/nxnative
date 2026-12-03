@@ -562,6 +562,61 @@ class HmmaOnGpu(unittest.TestCase):
         compile_and_run(self, hmma_msl(HEAD + HELPER + CLOBBER_KERNEL), SEQ_RUNNER)
 
 
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE') and sys.platform == 'darwin', 'needs translator and Metal')
+class DirectHmmaOnGpu(unittest.TestCase):
+    """Run the emitted Direct helper against the same CPU references as the legacy helper.
+
+    Only the argument names and shared-memory context are adapted to the fixtures;
+    the matrix operations, flags, and output assignment come from the translator.
+    """
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_dmsh_metal_codegen import MetalCodeGen
+        t = TranslatorFlags
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            result = MetalCodeGen.translate_code(root, 'metal', tuple(waiting(i) for i in (
+                t.S2R, t.IMAD, t.LDSM, t.HMMA0, t.HMMA1, t.STS, t.STS1, t.EXIT)), shared=0x1000)
+            if result.returncode:
+                raise AssertionError(result.stdout + result.stderr)
+            source = (root / 'metal.metal').read_text()
+        helper = re.search(r'dm_func\d+\([^;\n]*\(&dk\)\[48\]\)\n\{', source)
+        if not helper:
+            raise AssertionError('missing Direct HMMA helper')
+        start = helper.end() - 1
+        cls.body = source[start + 1:dmsh_rewrite.block_end(source, start)]
+
+    def check_fixture(self, kernel, runner):
+        msl = hmma_msl(HEAD + HELPER + kernel)
+        helper = re.search(r'int dmsh_hmma16816_f16\(([^\n]*)\)\n\{', msl)
+        params = dmsh_rewrite.split_params(HELPER.split('dmsh_hmma16816_f16(', 1)[1].split(')\n{', 1)[0])
+        names = [re.search(r'(\w+)$', p)[1] for p in params]
+        body = re.sub(r'\ba(\d+)\b', lambda m: names[int(m[1])], self.body)
+        scratch = re.search(r'ctx\.shared\d+(?= \+ as_type<uint>\(' + names[1] + r'\))', body)[0]
+        body = body.replace(scratch, '(threadgroup uint*)&' + names[-1] + '[0]')
+        shared = '(threadgroup uint*)&dm_shm[0]' if 'dm_shm' in helper[1] else '((threadgroup uint*)nullptr)'
+        body = re.sub(r'ctx\.shared\d+', shared, body)
+        start = helper.end() - 1
+        msl = msl[:start + 1] + body + msl[dmsh_rewrite.block_end(msl, start):]
+        compile_and_run(self, msl, runner)
+
+    def test_matrix_modes_match_reference(self):
+        for name, kernel, runner in (
+            ('registers', KERNEL, RUNNER),
+            ('direct_transpose_slots', SEQ_KERNEL, SEQ_RUNNER),
+            ('upper_flags_last_slot', SEQ_KERNEL.replace('f1 = 16 | 4, f2 = 1 | 2 | 16,',
+                'f1 = 16 | 4 | 7 << 8 | 23 << 22, f2 = 1 | 2 | 16 | 7 << 8 | 23 << 22,'), SEQ_RUNNER),
+            ('gather_transpose', GATHER_KERNEL, SEQ_RUNNER),
+            ('retained_d_and_high_flags', FROMD_KERNEL, FROMD_RUNNER),
+            ('b_before_movm', MOVM_KERNEL, RUNNER),
+            ('unrelated_calls_preserve_slot', CLOBBER_KERNEL, SEQ_RUNNER),
+        ):
+            with self.subTest(mode=name):
+                self.check_fixture(kernel, runner)
+
+
 def inst(hi, lo): return struct.pack('<QQ', lo, hi)
 def waiting(i): return (i[0] | 0x3f << 52, i[1])   # waits on every scoreboard (control bits 116..121)
 
